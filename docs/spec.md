@@ -13,13 +13,13 @@
 - [What protects the data](#what-protects-the-data)
 - [Key custody and trust](#key-custody-and-trust)
 
-[Wire encodings](../wire/README.md) · [Test invariants](../tests/README.md) · [Release runbook](../xtask/README.md) · [Gateway contract](../gateway/openapi.json)
+[Wire encodings](../wire/README.md) · [Deployment](deployment.md) · [Test invariants](../tests/README.md) · [Release runbook](../xtask/README.md) · [Gateway contract](../gateway/openapi.json)
 
 ## Abstract
 
 A sender can encrypt an SPR note to a Solana address before that address has a shielded wallet. The owner already has an Ed25519 key. The enclave holds a stable viewing key for the address and returns plaintext only after that owner, or a grantee they named, signs the request.
 
-The wallet builds each request from the signed release pin. The pin names the Quorum key, PCR0–3, and the manifest set that may approve an image. The gateway forwards the ciphertext and returns the Boot Proof of the replica that signed the reply. The wallet checks that the pinned set approved the manifest in that proof, then checks the Nitro document and the App Proof, before it opens the result. It repeats those checks on every reply. A later call may reach a replica running a newer image approved by the same set. A client release is required when the Quorum key, PCR0–3, or the manifest set changes.
+The wallet pins an immutable trust root (the Quorum key, security domain, AWS Nitro root CA, release authority keys, and maximum policy lifetime) plus a bundled fallback policy, and fetches the current signed release policy from `GET /v1/decryption/release-policy`. The signed policy names the allowed PCR0–3 sets, the manifest set that may approve an image, the minimum manifest nonce, and the validity window. The gateway forwards the ciphertext and returns the Boot Proof of the replica that signed the reply. The wallet checks that the policy's manifest set approved the manifest in that proof, then checks the Nitro document against an allowed PCR0–3 set and checks the App Proof, before it opens the result. It repeats those checks on every reply. A later call may reach a replica running a newer image approved by the same set, with no policy or SDK update. Policy renewals, nonce-floor revocations, and QOS PCR upgrades roll out through newly signed policies without requiring a client release. A client release is required only when the Quorum key or immutable trust root changes.
 
 This document specifies that path, the two operations inside the encrypted envelope, the checks a client and the enclave perform, and the custody and visibility assumptions.
 
@@ -37,7 +37,7 @@ flowchart LR
 
 The public hosts are `https://devnet.helius-rpc.com` and `https://mainnet.helius-rpc.com`. A wallet sends `x-api-key`, or the `api-key` query parameter. The edge proxy resolves the Helius project and calls the gateway with `Authorization` set to the shared origin credential and `x-helius-project-id` set to that project. The committed gateway config binds `127.0.0.1:8940`.
 
-The gateway calls `POST /v1/operations` and asks Turnkey for the Boot Proof of the replica that signed the reply. `GET /v1/info` and `POST /v1/ping` stay on the enclave for the release tool. A loopback test dials the enclave directly and skips the edge proxy, the gateway, and the Boot Proof.
+The gateway calls `POST /v1/operations` and asks Turnkey for the Boot Proof of the replica that signed the reply, and serves the authority-signed release policy at `GET /v1/decryption/release-policy`. `GET /v1/info` and `POST /v1/ping` stay on the enclave for operator release verification. A loopback test dials the enclave directly and skips the edge proxy, the gateway, and the Boot Proof.
 
 A request that reaches the gateway without the edge proxy's `Authorization` header can still present an API key. The gateway resolves the project itself. Production wallets use the public edge hosts.
 
@@ -46,10 +46,11 @@ A request that reaches the gateway without the edge proxy's `Authorization` head
 | Term | Definition |
 | --- | --- |
 | Edge proxy | The public Helius edge. Admits an API key and forwards `/v1/decryption/*` to the gateway. |
-| Gateway | The private process that calls the enclave and Turnkey, and stores a replay of the first answer. |
+| Gateway | The private process that calls the enclave and Turnkey, stores a replay of the first answer, and serves the signed release policy. |
 | Enclave | The decryption process inside a Turnkey Nitro replica. Holds the Quorum seed and the viewing secrets. |
 | Quorum key | The release's P-256 key pair. Clients encrypt requests to its encryption half. The enclave proves it can use that key. |
-| Release pin | A threshold of release authorities signs the policy: the Quorum key, the namespace, the manifest set, and a minimum manifest nonce. PCR0–3 sit beside that policy. The SDK checks the signatures, the network, and the validity window before the first request, and checks each reply against the same pin. |
+| Trust root | The immutable mainnet anchors compiled into the SDK: network, security domain, Quorum public key, AWS Nitro root CA, release authority keys and threshold, revocation epoch floor, and maximum policy lifetime, paired with a bundled fallback policy. |
+| Release policy | A short-lived document signed by a threshold of release authorities: the Quorum key, namespace, manifest set, minimum manifest nonce, 1–2 allowed PCR0–3 sets, validity window, and revocation epoch. Served at `GET /v1/decryption/release-policy` and verified offline against the trust root. |
 | Boot Proof | Turnkey's Nitro attestation for one replica, plus the QOS manifest and the manifest-set approvals. The document carries the COSE signature, certificate chain, PCR0–3, PCR17, and the ephemeral public key. |
 | App Proof | The replica's P-256 signature over the request id, the operation, and the request and result digests. |
 | Response key | A fresh P-256 key the wallet creates for one call and keeps. The enclave seals the reply to it. |
@@ -71,7 +72,7 @@ Both calls are the `operation` inside one `POST /v1/decryption/operations`. The 
 
 The gateway forwards the operations ciphertext unchanged. It keys a replay ledger by project and request envelope under the prefix `/v1/decryption`. The configured window is 360 seconds. A repeat returns the first answer and sets `Idempotent-Replayed: true`. The current admission limits are a 10 MiB body and 16 in-flight calls per project (`gateway/configs/config.yaml`).
 
-The enclave's own ceiling is 10 MiB for the encrypted request and the encrypted result, the same cap as the indexer. It rejects a larger body before opening any ciphertext. The SDK splits a decrypt on the pin's ceiling, before signing. There is no item cap. The enclave has no separate in-flight limit, so concurrent connections can multiply that ceiling by the connection count.
+The enclave's own ceiling is 10 MiB for the encrypted request and the encrypted result, the same cap as the indexer. It rejects a larger body before opening any ciphertext. The SDK splits a decrypt on the verified policy's ceiling, before signing. There is no item cap. The enclave has no separate in-flight limit, so concurrent connections can multiply that ceiling by the connection count.
 
 ### Operations
 
@@ -102,7 +103,7 @@ sequenceDiagram
 
 `response` is the enclave's `EncryptedResponse`: `version`, `request_id`, `encrypted_result`, and `tvc_app_proof`. The client checks the Boot Proof of `tvc_app_proof.public_key` and then the App Proof, and only then opens `encrypted_result` with the response private key. The App Proof must name this request id, this operation, this request digest, and this result digest.
 
-The plaintext inside `ciphertext` is a `ServiceRequest`. It names the Quorum key from the pin. Field layout, digest domains, and the QOS frame are in the [wire reference](../wire/README.md).
+The plaintext inside `ciphertext` is a `ServiceRequest`. It names the Quorum key from the verified release policy. Field layout, digest domains, and the QOS frame are in the [wire reference](../wire/README.md).
 
 ```json
 {
@@ -115,7 +116,7 @@ The plaintext inside `ciphertext` is a `ServiceRequest`. It names the Quorum key
 }
 ```
 
-A client opens the service with the release pin it trusts:
+A client opens the service with its trust root and fallback release policy:
 
 ```ts
 import { createDecryptionService } from "@heliuslabs/spr-decryption-service";
@@ -135,15 +136,15 @@ const keys = await service.keys(owner);
 
 ## Establish trust before sending
 
-An operator does not pin a URL. The release tool compares a Turnkey deployment with the reviewed image digest, the executable, the launch arguments, and the Quorum key. Operators approve that manifest and provision the Quorum key in Turnkey.
+An operator does not pin a URL. A single network-agnostic enclave image is built reproducibly from protected `main` with SLSA provenance; `--network` and `--security-domain-id` are measured launch arguments in the QOS manifest. Before signing with their hardware key, each operator locally verifies the Turnkey deployment's manifest against the reviewed commit, `/tvc_app` SHA-256, launch arguments, QOS version, and Quorum key, then approves the manifest and forwards their Quorum key share onto the network's Turnkey app. See [Deployment](deployment.md).
 
-On boot, Quorum OS writes `/qos.manifest`. The envelope is QOS schema `manifest.version = "v2"` plus the approval signatures. The process refuses to start unless those approvals meet the manifest threshold, pivot debug mode is off, and the pivot environment is empty. Its arguments must be the launch arguments in the manifest, and the Quorum key it loaded must be the key the manifest names. `GET /v1/info` then reports that public key, the digest of the inner manifest, and the executable digest. The release tool checks this live replica before it writes a signed SDK pin.
+On boot, Quorum OS writes `/qos.manifest`. The envelope is QOS schema `manifest.version = "v2"` plus the approval signatures. The process refuses to start unless those approvals meet the manifest threshold, pivot debug mode is off, and the pivot environment is empty. Its arguments must be the launch arguments in the manifest, and the Quorum key it loaded must be the key the manifest names. `GET /v1/info` then reports that public key, the digest of the inner manifest, and the executable digest. Operators verify this live replica immediately after promotion and before signing a new release policy.
 
-The signed policy names the Quorum key, the namespace, the manifest-set keys, the threshold, and a minimum manifest nonce. PCR0–3 sit beside that policy. The floor starts at zero. Raising it is how a later client drops old manifests. A client that has not taken that update stops accepting an old image when that deployment is shut down.
+The signed release policy names the Quorum key, the namespace, the manifest-set keys, the threshold, a minimum manifest nonce, 1–2 allowed PCR0–3 sets, a validity window, and a revocation epoch. The nonce floor starts at zero; raising it drops older manifests. Allowing up to two PCR0–3 sets lets release authorities roll out a QOS runtime upgrade with zero downtime without requiring a client SDK release.
 
-The SDK checks the pin before it builds a request. It verifies the authority signatures, the network, and the validity window. On mainnet the authority set, the revocation floor, PCR0–3, the Quorum key, the security domain, and the maximum policy lifetime are pinned in the SDK. A policy cannot choose them. The request names the Quorum key id and epoch. A replica that holds that key can open the request.
+The SDK pins an immutable trust root (the authority set, baseline revocation floor, Quorum key, security domain, AWS Nitro root CA, and short maximum policy lifetime) plus a bundled fallback policy, and fetches the current signed policy from `GET /v1/decryption/release-policy`. The SDK verifies the policy completely offline against the trust root before building any request: threshold signatures, network, Quorum key, security domain, validity window, and strict monotonicity (`revocationEpoch` and `minimumManifestNonce` never decrease below the bundled fallback or the highest valid policy already observed). On transient fetch failure, an unexpired cached or bundled policy remains usable; once expired, the SDK fails closed. A policy cannot override the pinned trust root. The request names the Quorum key id and epoch, and any replica holding that key can open it.
 
-A wallet does not read `/v1/info` or `/v1/ping`. The release tool does, before it writes the pin, to compare the live deployment with the approved image. The wallet's proof is the reply. The request is encrypted to the Quorum key, so a replica that cannot decrypt it cannot answer. The App Proof binds the answer to this request. The Boot Proof carries the manifest and the operator approvals. The client requires the manifest's set to be the pinned set, and a threshold of those keys to have signed it. The namespace, the Quorum key, PCR0–3, and the nonce floor must match the pin. The client hashes the manifest and requires that hash to equal the attested user data. It then checks the Nitro document: the COSE signature, the certificate chain to the pinned AWS Nitro root, PCR0–3, and PCR17 over that manifest hash and the replica's ephemeral public key. The client opens the reply only after every one of these checks has passed. Skipping any of them trusts the operator who holds the Quorum key. An image upgrade is a new manifest approved by the same set and key-forwarded onto the same Quorum key. It needs no client release.
+A wallet does not read `/v1/info` or `/v1/ping`. Operators do, during post-promote and policy checks, to compare the live deployment with the approved image. The wallet's proof is the reply. The request is encrypted to the Quorum key, so a replica that cannot decrypt it cannot answer. The App Proof binds the answer to this request. The Boot Proof carries the manifest and the operator approvals. The client requires the manifest's set to be the policy's manifest set, and a threshold of those keys to have signed it. The namespace, the Quorum key, an allowed PCR0–3 set, and the nonce floor must match the verified policy; if PCR0–3 or the manifest set mismatches a cached policy, the client performs one rate-limited refresh of `GET /v1/decryption/release-policy` and re-checks before failing. The client hashes the manifest and requires that hash to equal the attested user data. It then checks the Nitro document: the COSE signature, the certificate chain to the pinned AWS Nitro root, an allowed PCR0–3 tuple, and PCR17 over that manifest hash and the replica's ephemeral public key. The client opens the reply only after every one of these checks has passed. Skipping any of them trusts the operator who holds the Quorum key. An image upgrade is a new manifest approved by the same set and key-forwarded onto the same Quorum key on the network's Turnkey app; it needs neither a policy ceremony nor a client release.
 
 ## Send, claim, and sweep
 
@@ -173,7 +174,7 @@ The gateway forwards that response and adds the Boot Proof of the replica that s
 
 ### Send
 
-A sender whose recipient has no registry record calls `PublicKeys(address)` on the service in its pin. The call returns the service viewing key and the nullifier public key. The enclave accepts on-curve Ed25519 addresses and rejects small-order keys. A program-derived address cannot authorize a decrypt.
+A sender whose recipient has no registry record calls `PublicKeys(address)` on the service verified against its trust root and release policy. The call returns the service viewing key and the nullifier public key. The enclave accepts on-curve Ed25519 addresses and rejects small-order keys. A program-derived address cannot authorize a decrypt.
 
 The sender encrypts the note with an ephemeral X25519 secret and the recipient's service viewing key. The plaintext is the asset id, the amount, the blinding, and any ring or application data. The chain publishes the ciphertext, the sender's ephemeral public key, the salt, the output position, and the note commitment. The owner tag is the recipient's Solana address. The commitment binds that address and the service nullifier public key through `owner_hash`.
 
