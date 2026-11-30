@@ -1,6 +1,16 @@
-//! Release staging provenance, immutable image digest, and live deployment continuity tests (INV-21).
+//! Operator staging provenance, immutable image resolution, readiness, and review-gate tests (INV-21).
 
-use crate::stage::{image_digest, provenance_command, require_candidate};
+use std::io::Cursor;
+
+use serde_json::json;
+use spr_tvc_wire::types::Network;
+
+use crate::policy::DeploymentSummary;
+use crate::stage::{
+    check_candidate_nonce, confirm_operator_approval, format_review_diff, image_digest,
+    normalize_deployment_image, parse_deployment_ready, parse_repo_digest, provenance_command,
+    rollback_hint,
+};
 
 #[test]
 fn image_tag_and_digest_are_bound_to_reviewed_commit() {
@@ -48,9 +58,129 @@ fn image_tag_and_digest_are_bound_to_reviewed_commit() {
 }
 
 #[test]
-fn staging_can_resume_its_candidate_but_cannot_replace_the_live_deployment() {
-    require_candidate(None, None).unwrap();
-    require_candidate(Some("candidate"), Some("candidate")).unwrap();
-    assert!(require_candidate(Some("live"), Some("candidate")).is_err());
-    assert!(require_candidate(Some("live"), None).is_err());
+fn normalize_deployment_image_handles_tagged_and_canonical_digest_refs() {
+    let repo = "ghcr.io/helius-labs/spr-tvc-decryption-service";
+    let commit = "c".repeat(40);
+    let digest = "d".repeat(64);
+    let expected = format!("{repo}:{}@sha256:{digest}", &commit[..12]);
+    assert_eq!(
+        normalize_deployment_image(&expected, repo, &commit).as_deref(),
+        Some(expected.as_str())
+    );
+    let canonical = format!("{repo}@sha256:{digest}");
+    assert_eq!(
+        normalize_deployment_image(&canonical, repo, &commit).as_deref(),
+        Some(expected.as_str())
+    );
+    assert!(normalize_deployment_image(
+        &format!("{repo}:{}@sha256:{digest}", "e".repeat(12)),
+        repo,
+        &commit,
+    )
+    .is_none());
+    assert!(normalize_deployment_image(
+        &format!("ghcr.io/other/repo@sha256:{digest}"),
+        repo,
+        &commit,
+    )
+    .is_none());
+    assert!(
+        normalize_deployment_image(&format!("{repo}:{}", &commit[..12]), repo, &commit).is_none()
+    );
+}
+
+#[test]
+fn parse_repo_digest_requires_one_exact_repository_digest() {
+    let repo = "ghcr.io/helius-labs/spr-tvc-decryption-service";
+    let digest = "f".repeat(64);
+    let ok = serde_json::to_vec(&vec![format!("{repo}@sha256:{digest}")]).unwrap();
+    assert_eq!(parse_repo_digest(&ok, repo).unwrap(), digest);
+
+    let duplicate = serde_json::to_vec(&vec![
+        format!("{repo}@sha256:{digest}"),
+        format!("{repo}@sha256:{digest}"),
+    ])
+    .unwrap();
+    assert_eq!(parse_repo_digest(&duplicate, repo).unwrap(), digest);
+
+    let ambiguous = serde_json::to_vec(&vec![
+        format!("{repo}@sha256:{digest}"),
+        format!("{repo}@sha256:{}", "0".repeat(64)),
+    ])
+    .unwrap();
+    assert!(parse_repo_digest(&ambiguous, repo).is_err());
+
+    let wrong_repo =
+        serde_json::to_vec(&vec![format!("ghcr.io/other/repo@sha256:{digest}")]).unwrap();
+    assert!(parse_repo_digest(&wrong_repo, repo).is_err());
+
+    let uppercase = serde_json::to_vec(&vec![format!("{repo}@sha256:{}", "A".repeat(64))]).unwrap();
+    assert!(parse_repo_digest(&uppercase, repo).is_err());
+}
+
+#[test]
+fn parse_deployment_ready_fails_closed_on_non_ready_statuses() {
+    for ready_json in [
+        json!({"status": "READY"}),
+        json!({"deploymentStatus": "TVC_DEPLOYMENT_STATUS_READY"}),
+        json!({"deployment": {"phase": "ready"}}),
+        json!({"runtimeStatus": {"state": "READY"}}),
+    ] {
+        let (ready, _) = parse_deployment_ready(&ready_json).unwrap();
+        assert!(ready, "expected ready for {ready_json}");
+    }
+    for not_ready in [
+        json!({"status": "PENDING"}),
+        json!({"deploymentStatus": "TVC_DEPLOYMENT_STATUS_PROVISIONING"}),
+        json!({"deployment": {"status": "FAILED"}}),
+        json!({"state": "APPROVED"}),
+    ] {
+        let (ready, _) = parse_deployment_ready(&not_ready).unwrap();
+        assert!(!ready, "expected not ready for {not_ready}");
+    }
+    assert!(parse_deployment_ready(&json!({})).is_err());
+    assert!(parse_deployment_ready(&json!({"status": "  "})).is_err());
+}
+
+#[test]
+fn candidate_nonce_confirmation_diff_and_rollback_hint_enforce_operator_gates() {
+    check_candidate_nonce(5, Some(5), Some(5)).unwrap();
+    check_candidate_nonce(6, Some(5), Some(4)).unwrap();
+    check_candidate_nonce(0, None, None).unwrap();
+    assert!(check_candidate_nonce(4, Some(5), Some(0)).is_err());
+    assert!(check_candidate_nonce(4, Some(4), Some(5)).is_err());
+
+    confirm_operator_approval("dep-123", false, Cursor::new("approve dep-123\n")).unwrap();
+    confirm_operator_approval("dep-123", true, Cursor::new("")).unwrap();
+    assert!(confirm_operator_approval("dep-123", false, Cursor::new("yes\n")).is_err());
+    assert!(confirm_operator_approval("dep-123", false, Cursor::new("approve dep-999\n")).is_err());
+    assert!(confirm_operator_approval("dep-123", false, Cursor::new("")).is_err());
+
+    let summary = |id: &str, nonce: u32, hash: &str| DeploymentSummary {
+        deploy_id: id.into(),
+        container_url: format!("ghcr.io/helius-labs/spr-tvc-decryption-service@sha256:{hash}"),
+        qos_version: "0.12.1".into(),
+        executable_digest: hash.into(),
+        manifest_digest: "11".repeat(32),
+        manifest_nonce: nonce,
+        pivot_args: vec!["--network".into(), "mainnet".into()],
+        manifest_set_threshold: 2,
+        manifest_set_members: vec!["op-1".into(), "op-2".into()],
+        share_set_threshold: 2,
+    };
+    let live = summary("dep-old", 3, &"aa".repeat(32));
+    let cand = summary("dep-new", 4, &"bb".repeat(32));
+    let upgrade_diff = format_review_diff(Some(&live), &cand, &"a".repeat(40));
+    assert!(upgrade_diff.contains("dep-old -> dep-new"));
+    assert!(upgrade_diff.contains("3 -> 4"));
+    assert!(upgrade_diff.contains(&"aa".repeat(32)));
+    assert!(upgrade_diff.contains(&"bb".repeat(32)));
+
+    let initial_diff = format_review_diff(None, &cand, &"a".repeat(40));
+    assert!(initial_diff.contains("initial deployment"));
+    assert!(initial_diff.contains("dep-new"));
+
+    let hint = rollback_hint(Network::Mainnet, Some("dep-old"));
+    assert!(hint.contains("cargo xtask rollback --network mainnet --deploy-id dep-old"));
+    assert!(rollback_hint(Network::Mainnet, None).contains("initial bootstrap"));
 }

@@ -95,6 +95,14 @@ impl Enclave {
         })?;
         let status = response.status();
         statsd_time!("upstream.latency", started.elapsed(), "target" => target.name(), "status" => status.as_str());
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            tracing::warn!(
+                target = target.name(),
+                "enclave ingress rate-limited the request"
+            );
+            statsd_count!("upstream.rate_limited", 1, "target" => target.name());
+            return Err(ApiError::EnclaveRateLimited);
+        }
         if status.is_server_error() {
             tracing::warn!(target = target.name(), %status, "enclave answered with a server error");
             return Err(ENCLAVE_UNAVAILABLE);
