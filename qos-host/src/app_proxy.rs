@@ -61,12 +61,21 @@ impl AppProxyState {
 
 pub fn router(state: Arc<AppProxyState>) -> Router {
     let body_limit = state.config.max_request_bytes;
+    let ping_limit = body_limit.min(MAX_PING_BODY_BYTES);
     Router::new()
-        .route("/health", get(health))
-        .route("/v1/info", get(proxy_get_info))
-        .route("/v1/ping", post(proxy_post_ping))
-        .route("/v1/operations", post(proxy_post_operations))
-        .layer(DefaultBodyLimit::max(body_limit))
+        .route("/health", get(health).layer(DefaultBodyLimit::max(0)))
+        .route(
+            "/v1/info",
+            get(proxy_get_info).layer(DefaultBodyLimit::max(0)),
+        )
+        .route(
+            "/v1/ping",
+            post(proxy_post_ping).layer(DefaultBodyLimit::max(ping_limit)),
+        )
+        .route(
+            "/v1/operations",
+            post(proxy_post_operations).layer(DefaultBodyLimit::max(body_limit)),
+        )
         .with_state(state)
 }
 
@@ -138,6 +147,9 @@ async fn proxy(
     body: Bytes,
     max_body_bytes: usize,
 ) -> Response {
+    if !state.host.is_ready() {
+        return json_503(r#"{"status":"not_provisioned"}"#);
+    }
     let Ok(_permit) = state.semaphore.clone().try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,

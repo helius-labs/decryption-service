@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -20,16 +20,34 @@ use qos_nsm::types::NsmResponse;
 use serde::{Deserialize, Serialize};
 use spr_tvc_wire::constants::QOS_P256_PUBLIC_LEN;
 use subtle::ConstantTimeEq;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::attestation::{
-    WireBootProof, is_lower_hex, validate_production_manifest, verify_live_boot_proof,
-    verify_wire_boot_proof,
+    FleetIdentity, WireBootProof, is_lower_hex, validate_production_manifest,
+    verify_live_boot_proof, verify_wire_boot_proof,
 };
 use crate::transport::{ControlClient, MAX_CONTROL_REQUEST_BYTES};
 
 const EPHEMERAL_KEY_HEX_LEN: usize = QOS_P256_PUBLIC_LEN * 2;
 const MAX_BOOT_PROOF_CACHE: usize = 256;
+const MAX_INFLIGHT_PEER_LOOKUPS: usize = 32;
 const NO_FORWARD_HEADER: &str = "x-qos-no-forward";
+
+type InflightLookupRx = watch::Receiver<Option<Option<WireBootProof>>>;
+type InflightLookupMap = Arc<StdMutex<HashMap<String, InflightLookupRx>>>;
+
+struct InflightLookupGuard {
+    map: InflightLookupMap,
+    key: String,
+}
+
+impl Drop for InflightLookupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,14 +61,22 @@ pub struct ControlStatus {
 #[derive(Default)]
 struct BootProofStore {
     active_key: Option<String>,
+    local_identity: Option<FleetIdentity>,
     proofs: HashMap<String, WireBootProof>,
 }
 
 impl BootProofStore {
-    fn insert(&mut self, proof: WireBootProof, make_active: bool) {
-        if make_active {
-            self.active_key = Some(proof.ephemeral_public_key_hex.clone());
-        }
+    fn insert_active(&mut self, proof: WireBootProof, identity: FleetIdentity) {
+        self.active_key = Some(proof.ephemeral_public_key_hex.clone());
+        self.local_identity = Some(identity);
+        self.insert_entry(proof);
+    }
+
+    fn insert_peer(&mut self, proof: WireBootProof) {
+        self.insert_entry(proof);
+    }
+
+    fn insert_entry(&mut self, proof: WireBootProof) {
         if self.proofs.len() >= MAX_BOOT_PROOF_CACHE
             && !self.proofs.contains_key(&proof.ephemeral_public_key_hex)
         {
@@ -72,6 +98,8 @@ pub struct HostState {
     peer_boot_proof_file: Option<PathBuf>,
     peer_http: reqwest::Client,
     store: RwLock<BootProofStore>,
+    live_fetch_lock: AsyncMutex<()>,
+    inflight_peer_lookups: InflightLookupMap,
 }
 
 impl HostState {
@@ -98,6 +126,8 @@ impl HostState {
             peer_boot_proof_file,
             peer_http,
             store: RwLock::new(BootProofStore::default()),
+            live_fetch_lock: AsyncMutex::new(()),
+            inflight_peer_lookups: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 
@@ -115,11 +145,13 @@ impl HostState {
         };
         if matches!(phase, ProtocolPhase::QuorumKeyProvisioned) {
             if !self.is_ready() {
-                self.fetch_and_cache_live_boot_proof().await?;
+                self.ensure_live_boot_proof().await?;
             }
             Ok(true)
         } else {
-            self.store.write().expect("store lock").active_key = None;
+            let mut store = self.store.write().expect("store lock");
+            store.active_key = None;
+            store.local_identity = None;
             Ok(false)
         }
     }
@@ -138,8 +170,26 @@ impl HostState {
         self.control.send(msg).await
     }
 
+    /// Single-flight wrapper around `fetch_and_cache_live_boot_proof` so concurrent
+    /// cold-start requests do not stampede the enclave's NSM attestation socket.
+    pub async fn ensure_live_boot_proof(&self) -> Result<WireBootProof> {
+        if let Some(cached) = self.current_boot_proof() {
+            return Ok(cached);
+        }
+        let _guard = self.live_fetch_lock.lock().await;
+        if let Some(cached) = self.current_boot_proof() {
+            return Ok(cached);
+        }
+        self.fetch_and_cache_live_boot_proof_locked().await
+    }
+
     /// Fetches, verifies against `root_ca_der`, and caches this enclave's live Boot Proof.
     pub async fn fetch_and_cache_live_boot_proof(&self) -> Result<WireBootProof> {
+        let _guard = self.live_fetch_lock.lock().await;
+        self.fetch_and_cache_live_boot_proof_locked().await
+    }
+
+    async fn fetch_and_cache_live_boot_proof_locked(&self) -> Result<WireBootProof> {
         let resp = self
             .control
             .send(ProtocolMsg::LiveAttestationDocRequest)
@@ -152,10 +202,11 @@ impl HostState {
             bail!("unexpected LiveAttestationDocResponse: {resp:?}");
         };
         let proof = verify_live_boot_proof(&document, &envelope, &self.root_ca_der)?;
+        let identity = FleetIdentity::from_envelope(&envelope)?;
         self.store
             .write()
             .expect("store lock")
-            .insert(proof.clone(), true);
+            .insert_active(proof.clone(), identity);
         Ok(proof)
     }
 
@@ -166,6 +217,14 @@ impl HostState {
             .as_deref()
             .and_then(|k| store.proofs.get(k))
             .cloned()
+    }
+
+    fn local_identity(&self) -> Option<FleetIdentity> {
+        self.store
+            .read()
+            .expect("store lock")
+            .local_identity
+            .clone()
     }
 
     fn cached_boot_proof(&self, key_hex: &str) -> Option<WireBootProof> {
@@ -192,12 +251,60 @@ impl HostState {
         peers
     }
 
-    /// Single-hop verified peer lookup on local miss for multi-node ALB deployments.
+    /// Single-hop, single-flight, identity-pinned peer lookup on local miss for
+    /// multi-node ALB deployments.
     async fn lookup_peer_boot_proof(&self, key_hex: &str) -> Option<WireBootProof> {
+        let expected_identity = self.local_identity()?;
         let peers = self.peer_urls();
         if peers.is_empty() {
             return None;
         }
+
+        enum LookupAction {
+            Wait(InflightLookupRx),
+            Run(
+                watch::Sender<Option<Option<WireBootProof>>>,
+                InflightLookupGuard,
+            ),
+            Saturated,
+        }
+
+        let action = {
+            let mut inflight = self.inflight_peer_lookups.lock().expect("inflight lock");
+            if let Some(existing_rx) = inflight.get(key_hex).cloned() {
+                LookupAction::Wait(existing_rx)
+            } else if inflight.len() >= MAX_INFLIGHT_PEER_LOOKUPS {
+                LookupAction::Saturated
+            } else {
+                let (tx, rx) = watch::channel(None);
+                inflight.insert(key_hex.to_owned(), rx);
+                LookupAction::Run(
+                    tx,
+                    InflightLookupGuard {
+                        map: Arc::clone(&self.inflight_peer_lookups),
+                        key: key_hex.to_owned(),
+                    },
+                )
+            }
+        };
+
+        let (tx, _guard) = match action {
+            LookupAction::Wait(mut rx) => {
+                return rx
+                    .wait_for(|v| v.is_some())
+                    .await
+                    .ok()
+                    .and_then(|v| v.clone().flatten());
+            }
+            LookupAction::Saturated => return None,
+            LookupAction::Run(tx, guard) => (tx, guard),
+        };
+
+        if let Some(cached) = self.cached_boot_proof(key_hex) {
+            let _ = tx.send(Some(Some(cached.clone())));
+            return Some(cached);
+        }
+
         let mut set = tokio::task::JoinSet::new();
         for peer in peers {
             let url = format!(
@@ -208,6 +315,7 @@ impl HostState {
             let auth = self.boot_proof_auth.clone();
             let root_ca = self.root_ca_der.clone();
             let key = key_hex.to_owned();
+            let identity = expected_identity.clone();
             set.spawn(async move {
                 let mut req = http.get(url).header(NO_FORWARD_HEADER, "1");
                 if let Some(auth) = auth {
@@ -218,20 +326,23 @@ impl HostState {
                     return None;
                 }
                 let proof: WireBootProof = resp.json().await.ok()?;
-                verify_wire_boot_proof(&proof, &key, &root_ca).ok()
+                verify_wire_boot_proof(&proof, &key, &root_ca, Some(&identity)).ok()
             });
         }
+        let mut found = None;
         while let Some(res) = set.join_next().await {
             if let Ok(Some(verified)) = res {
                 set.abort_all();
                 self.store
                     .write()
                     .expect("store lock")
-                    .insert(verified.clone(), false);
-                return Some(verified);
+                    .insert_peer(verified.clone());
+                found = Some(verified);
+                break;
             }
         }
-        None
+        let _ = tx.send(Some(found.clone()));
+        found
     }
 
     pub async fn status(&self) -> Result<ControlStatus> {
@@ -251,10 +362,16 @@ impl HostState {
 }
 
 pub fn boot_proof_router(state: Arc<HostState>) -> Router {
-    Router::new()
-        .route("/health", get(boot_proof_health))
+    let authed = Router::new()
         .route("/internal/boot-proof", get(get_current_boot_proof))
         .route("/internal/boot-proof/{key}", get(get_boot_proof_by_key))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_boot_proof_auth,
+        ));
+    Router::new()
+        .route("/health", get(boot_proof_health))
+        .merge(authed)
         .with_state(state)
 }
 
@@ -268,6 +385,17 @@ pub fn control_router(state: Arc<HostState>) -> Router {
             require_control_auth,
         ))
         .with_state(state)
+}
+
+async fn require_boot_proof_auth(
+    State(state): State<Arc<HostState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !check_auth(state.boot_proof_auth.as_deref(), request.headers()) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    next.run(request).await
 }
 
 async fn require_control_auth(
@@ -307,17 +435,8 @@ async fn boot_proof_health(State(state): State<Arc<HostState>>) -> Response {
     }
 }
 
-async fn get_current_boot_proof(
-    State(state): State<Arc<HostState>>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_auth(state.boot_proof_auth.as_deref(), &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    }
-    if let Some(cached) = state.current_boot_proof() {
-        return Json(cached).into_response();
-    }
-    match state.fetch_and_cache_live_boot_proof().await {
+async fn get_current_boot_proof(State(state): State<Arc<HostState>>) -> Response {
+    match state.ensure_live_boot_proof().await {
         Ok(proof) => Json(proof).into_response(),
         Err(error) => {
             tracing::warn!(%error, "live boot proof unavailable");
@@ -331,16 +450,14 @@ async fn get_boot_proof_by_key(
     Path(key_hex): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_auth(state.boot_proof_auth.as_deref(), &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    }
     if !is_lower_hex(&key_hex, EPHEMERAL_KEY_HEX_LEN) {
         return (StatusCode::BAD_REQUEST, "invalid ephemeral key hex").into_response();
     }
     if let Some(cached) = state.cached_boot_proof(&key_hex) {
         return Json(cached).into_response();
     }
-    if let Ok(proof) = state.fetch_and_cache_live_boot_proof().await
+    if !state.is_ready()
+        && let Ok(proof) = state.ensure_live_boot_proof().await
         && proof.ephemeral_public_key_hex == key_hex
     {
         return Json(proof).into_response();
@@ -371,7 +488,7 @@ async fn post_control_message(
         Ok(resp) => Json(resp).into_response(),
         Err(error) => {
             tracing::warn!(%error, "control message failed");
-            (StatusCode::BAD_GATEWAY, error.to_string()).into_response()
+            (StatusCode::BAD_GATEWAY, "enclave control request failed").into_response()
         }
     }
 }

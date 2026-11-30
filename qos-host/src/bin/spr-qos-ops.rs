@@ -1,6 +1,7 @@
 //! Split-custody QuorumOS Operator CLI (`spr-qos-ops`).
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use spr_qos_host::ceremony::{
     OperatorShareFile, assemble_manifest, build_manifest, generate_operator_key,
     prepare_encrypted_share, sign_manifest_approval, split_new_quorum_seed,
 };
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
 #[command(name = "spr-qos-ops", about = "Split-custody QuorumOS operator CLI")]
@@ -182,14 +184,35 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 fn write_secret_file(path: &Path, content: &str) -> Result<()> {
-    fs::write(path, content).with_context(|| format!("write {}", path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("create secret file {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod 0600 {}", path.display()))?;
     }
+    file.write_all(content.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("fsync {}", path.display()))?;
     Ok(())
+}
+
+fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .context("build HTTP client")
 }
 
 #[tokio::main]
@@ -212,7 +235,8 @@ async fn main() -> Result<()> {
                 alias: priv_file.alias.clone(),
                 public_key_hex: priv_file.public_key_hex.clone(),
             };
-            write_secret_file(&out_private, &serde_json::to_string_pretty(&priv_file)?)?;
+            let priv_json = Zeroizing::new(serde_json::to_string_pretty(&priv_file)?);
+            write_secret_file(&out_private, &priv_json)?;
             fs::write(&out_public, serde_json::to_string_pretty(&pub_file)?)?;
             println!("Generated operator keypair for {:?}", pub_file.alias);
         }
@@ -306,9 +330,7 @@ async fn main() -> Result<()> {
         } => {
             let envelope: VersionedManifestEnvelope = read_json(&envelope)?;
             validate_production_manifest(&envelope)?;
-            let http = reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
-                .build()?;
+            let http = build_http_client(Duration::from_secs(60))?;
             let resp = post_control(
                 &http,
                 &control_url,
@@ -359,9 +381,7 @@ async fn main() -> Result<()> {
             let share_file: OperatorShareFile = read_json(&share)?;
             let (encrypted_share, approval) =
                 prepare_encrypted_share(&doc_der, &envelope, &root_ca_der, &key, &share_file)?;
-            let http = reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()?;
+            let http = build_http_client(Duration::from_secs(30))?;
             let resp = post_control(
                 &http,
                 &control_url,
@@ -429,7 +449,8 @@ async fn main() -> Result<()> {
             let (quorum_pub, shares) = split_new_quorum_seed(&operators, threshold)?;
             for share in &shares {
                 let path = out_dir.join(format!("share-{}.json", share.alias));
-                write_secret_file(&path, &serde_json::to_string_pretty(share)?)?;
+                let share_json = Zeroizing::new(serde_json::to_string_pretty(share)?);
+                write_secret_file(&path, &share_json)?;
             }
             println!(
                 "DEV-ONLY split complete ({threshold}/{}) quorum_public_key={quorum_pub}",

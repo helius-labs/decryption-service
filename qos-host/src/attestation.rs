@@ -16,6 +16,30 @@ use qos_p256::P256Public;
 use serde::{Deserialize, Serialize};
 use spr_tvc_wire::constants::{QOS_P256_PUBLIC_LEN, SHA384_LEN};
 
+/// Fleet-level identity pinned across peer Boot Proof lookups so a compromised
+/// or unrelated enclave cannot poison or evict this node's Boot Proof cache.
+/// Intentionally excludes `pcr0..2` and `pivot.hash` so rolling `tvc_app` and
+/// QuorumOS EIF upgrades continue forwarding Boot Proofs across peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetIdentity {
+    pub namespace: String,
+    pub quorum_key: Vec<u8>,
+    pub pcr3: Vec<u8>,
+}
+
+impl FleetIdentity {
+    pub fn from_envelope(envelope: &VersionedManifestEnvelope) -> Result<Self> {
+        let VersionedManifestEnvelope::V2(env_v2) = envelope else {
+            bail!("only ManifestEnvelopeV2 is supported in production");
+        };
+        Ok(Self {
+            namespace: env_v2.manifest.namespace.name.clone(),
+            quorum_key: env_v2.manifest.namespace.quorum_key.clone(),
+            pcr3: env_v2.manifest.enclave.pcr3.clone(),
+        })
+    }
+}
+
 /// Exact 3-field wire Boot Proof served by `spr-qos-hostd` and consumed by
 /// `tvc-gateway`, `spr-tvc-client`, and `@heliuslabs/spr-decryption-service`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,12 +209,14 @@ pub fn verify_live_boot_proof(
     })
 }
 
-/// Verify a `WireBootProof` received from a peer host against `root_ca_der`
-/// and confirm its attested ephemeral key equals `expected_key_hex`.
+/// Verify a `WireBootProof` received from a peer host against `root_ca_der`,
+/// confirm its attested ephemeral key equals `expected_key_hex`, and (when
+/// provided) pin its fleet identity (`namespace`, `quorum_key`, `pcr3`).
 pub fn verify_wire_boot_proof(
     proof: &WireBootProof,
     expected_key_hex: &str,
     root_ca_der: &[u8],
+    expected_identity: Option<&FleetIdentity>,
 ) -> Result<WireBootProof> {
     ensure!(
         proof.ephemeral_public_key_hex == expected_key_hex,
@@ -204,6 +230,13 @@ pub fn verify_wire_boot_proof(
         .context("decode peer qosManifestEnvelopeB64")?;
     let envelope: VersionedManifestEnvelope =
         serde_json::from_slice(&env_json).context("parse peer ManifestEnvelopeV2 JSON")?;
+    if let Some(expected) = expected_identity {
+        let actual = FleetIdentity::from_envelope(&envelope)?;
+        ensure!(
+            actual == *expected,
+            "peer boot proof fleet identity mismatch (namespace/quorum_key/pcr3)"
+        );
+    }
     let verified = verify_live_boot_proof(&doc_der, &envelope, root_ca_der)?;
     ensure!(
         verified.ephemeral_public_key_hex == expected_key_hex,

@@ -87,6 +87,7 @@ pub async fn run_auto_join(config: &AutoJoinConfig) -> Result<AutoJoinOutcome> {
     );
 
     let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()
         .context("build auto-join HTTP client")?;

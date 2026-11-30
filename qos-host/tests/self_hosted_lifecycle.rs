@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -18,7 +19,8 @@ use qos_nsm::nitro::PCR_SHA384_LEN;
 use qos_nsm::types::NsmResponse;
 use spr_qos_host::app_proxy::{self, AppProxyConfig, AppProxyState, AppUpstream};
 use spr_qos_host::attestation::{
-    WireBootProof, nitro_pcr3_for_iam_role, validate_production_manifest,
+    FleetIdentity, WireBootProof, nitro_pcr3_for_iam_role, validate_production_manifest,
+    verify_wire_boot_proof,
 };
 use spr_qos_host::auto_join::{AutoJoinConfig, run_auto_join};
 use spr_qos_host::ceremony::{
@@ -544,24 +546,36 @@ async fn async_app_proxy_gates_readiness_forwards_requests_and_enforces_caps() {
             upstream: AppUpstream::Tcp(app_addr),
             max_in_flight: 2,
             request_timeout: Duration::from_secs(5),
-            max_request_bytes: 1_024,
+            max_request_bytes: 16_384,
             max_response_bytes: 1_024,
         },
     );
     let router = app_proxy::router(proxy);
 
-    // Before provisioning, /health returns 503 even though upstream app is up.
-    let res = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // Before provisioning, /health, /v1/info, /v1/ping, and /v1/operations ALL return 503.
+    for (method, uri) in [
+        ("GET", "/health"),
+        ("GET", "/v1/info"),
+        ("POST", "/v1/ping"),
+        ("POST", "/v1/operations"),
+    ] {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {uri} must return 503 before provisioning"
+        );
+    }
 
     let (privs, pubs) = sample_operators();
     let (quorum_pub, shares) = split_new_quorum_seed(&pubs, 2).unwrap();
@@ -656,6 +670,21 @@ async fn async_app_proxy_gates_readiness_forwards_requests_and_enforces_caps() {
     let body = axum::body::to_bytes(res.into_body(), 4_096).await.unwrap();
     assert_eq!(body.as_ref(), br#"{"echo_len":11}"#);
 
+    // POST /v1/ping > 4 KiB is rejected at the route body limit (413) even when
+    // max_request_bytes is 16 KiB.
+    let res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ping")
+                .body(Body::from(vec![b'a'; 4_097]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
     // Oversized upstream response (> max_response_bytes) is rejected with 502.
     let res = router
         .oneshot(
@@ -668,4 +697,201 @@ async fn async_app_proxy_gates_readiness_forwards_requests_and_enforces_caps() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn security_hardening_peer_identity_pinning_single_flight_and_redaction() {
+    // QOS-10: Debug formatting redacts private seeds and Shamir shares.
+    let (privs, pubs) = sample_operators();
+    let (quorum_pub, shares) = split_new_quorum_seed(&pubs, 2).unwrap();
+    let priv_dbg = format!("{:?}", privs[0]);
+    assert!(priv_dbg.contains("<redacted>"));
+    assert!(!priv_dbg.contains(privs[0].seed_hex.as_str()));
+    let share_dbg = format!("{:?}", shares[0]);
+    assert!(share_dbg.contains("<redacted>"));
+    assert!(!share_dbg.contains(shares[0].share_hex.as_str()));
+
+    // Spin up a counting mock peer to verify QOS-03 single-flight deduplication
+    // and QOS-04 fleet identity pinning.
+    let peer_hits = Arc::new(AtomicUsize::new(0));
+    let peer_hits_clone = Arc::clone(&peer_hits);
+    let slow_peer = Router::new().route(
+        "/internal/boot-proof/{key}",
+        get(move || {
+            let hits = Arc::clone(&peer_hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                StatusCode::NOT_FOUND
+            }
+        }),
+    );
+    let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_peer_url = format!("http://{}", peer_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(peer_listener, slow_peer).await;
+    });
+
+    let pcr3 = nitro_pcr3_for_iam_role(IAM_ROLE_ARN);
+    let peers_dir = TempDir::new().unwrap();
+    let peers_file = peers_dir.path().join("peers.txt");
+    std::fs::write(&peers_file, format!("{slow_peer_url}\n")).unwrap();
+    let node = spawn_reaper_node_with_peers(PCR0, PCR1, PCR2, pcr3, Some(peers_file)).await;
+
+    let http = reqwest::Client::new();
+
+    // QOS-09: :3001 middleware rejects unauthenticated requests before path validation.
+    let unauth_bad_hex = http
+        .get(format!(
+            "{}/internal/boot-proof/not-hex",
+            node.boot_proof_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_bad_hex.status(), StatusCode::UNAUTHORIZED);
+
+    // Provision node with fleet A.
+    let pivot = b"fleet-a-pivot".to_vec();
+    let manifest = sample_manifest(&pivot, &quorum_pub, 1, "rel-a", pubs.clone());
+    let envelope = assemble_manifest(
+        manifest.clone(),
+        vec![
+            sign_manifest_approval(&manifest, &privs[0]).unwrap(),
+            sign_manifest_approval(&manifest, &privs[1]).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    // QOS-11: Rejected control message does not reflect raw internal error string.
+    let mut bad_manifest = manifest.clone();
+    bad_manifest.pivot.debug_mode = true;
+    let bad_env = qos_core::protocol::services::boot::manifest::VersionedManifestEnvelope::V2(
+        qos_core::protocol::services::boot::manifest::v2::ManifestEnvelopeV2 {
+            manifest: bad_manifest,
+            manifest_set_approvals: vec![],
+            share_set_approvals: vec![],
+        },
+    );
+    let bad_ctrl = http
+        .post(format!("{}/control/message", node.control_url))
+        .header(header::AUTHORIZATION, CONTROL_AUTH)
+        .json(&ProtocolMsg::BootStandardRequest {
+            manifest_envelope: Box::new(bad_env),
+            pivot: pivot.clone(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ctrl.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        bad_ctrl.text().await.unwrap(),
+        "enclave control request failed"
+    );
+
+    // Boot and provision node cleanly.
+    let boot = node
+        .host_state
+        .send_control(ProtocolMsg::BootStandardRequest {
+            manifest_envelope: Box::new(envelope.clone()),
+            pivot,
+        })
+        .await
+        .unwrap();
+    let doc = match boot {
+        ProtocolMsg::BootStandardResponse {
+            nsm_response: NsmResponse::Attestation { document },
+            ..
+        } => document,
+        other => panic!("unexpected: {other:?}"),
+    };
+    for idx in [0usize, 1usize] {
+        let (share, approval) = prepare_encrypted_share(
+            &doc,
+            &envelope,
+            MOCK_ROOT_CERT_DER,
+            &privs[idx],
+            &shares[idx],
+        )
+        .unwrap();
+        node.host_state
+            .send_control(ProtocolMsg::ProvisionRequest { share, approval })
+            .await
+            .unwrap();
+    }
+    let bp = node
+        .host_state
+        .fetch_and_cache_live_boot_proof()
+        .await
+        .unwrap();
+
+    // QOS-04: verify_wire_boot_proof accepts matching FleetIdentity and rejects mismatches.
+    let valid_identity = FleetIdentity::from_envelope(&envelope).unwrap();
+    assert!(
+        verify_wire_boot_proof(
+            &bp,
+            &bp.ephemeral_public_key_hex,
+            MOCK_ROOT_CERT_DER,
+            Some(&valid_identity),
+        )
+        .is_ok()
+    );
+    let mut wrong_ns = valid_identity.clone();
+    wrong_ns.namespace = "attacker-fleet".to_owned();
+    assert!(
+        verify_wire_boot_proof(
+            &bp,
+            &bp.ephemeral_public_key_hex,
+            MOCK_ROOT_CERT_DER,
+            Some(&wrong_ns),
+        )
+        .is_err()
+    );
+    let mut wrong_pcr3 = valid_identity.clone();
+    wrong_pcr3.pcr3[0] ^= 0xff;
+    assert!(
+        verify_wire_boot_proof(
+            &bp,
+            &bp.ephemeral_public_key_hex,
+            MOCK_ROOT_CERT_DER,
+            Some(&wrong_pcr3),
+        )
+        .is_err()
+    );
+    let mut wrong_quorum = valid_identity;
+    wrong_quorum.quorum_key[0] ^= 0xff;
+    assert!(
+        verify_wire_boot_proof(
+            &bp,
+            &bp.ephemeral_public_key_hex,
+            MOCK_ROOT_CERT_DER,
+            Some(&wrong_quorum),
+        )
+        .is_err()
+    );
+
+    // QOS-03: 8 concurrent cache misses for the same unknown key fan out ONLY ONCE.
+    let miss_key = "ab".repeat(130);
+    let mut join_set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let client = http.clone();
+        let url = format!("{}/internal/boot-proof/{miss_key}", node.boot_proof_url);
+        join_set.spawn(async move {
+            client
+                .get(url)
+                .header(header::AUTHORIZATION, BOOT_PROOF_AUTH)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        assert_eq!(res.unwrap(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        peer_hits.load(Ordering::SeqCst),
+        1,
+        "concurrent misses for the same key must deduplicate to a single peer request"
+    );
 }

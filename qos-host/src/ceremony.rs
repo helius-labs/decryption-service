@@ -37,12 +37,22 @@ use crate::attestation::{
 
 pub const DEFAULT_QOS_COMMIT: &str = "d5ba738afca275c447f39dc261e1be6e3b80328f";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorPrivateKeyFile {
     pub alias: String,
-    pub seed_hex: String,
+    pub seed_hex: Zeroizing<String>,
     pub public_key_hex: String,
+}
+
+impl std::fmt::Debug for OperatorPrivateKeyFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorPrivateKeyFile")
+            .field("alias", &self.alias)
+            .field("seed_hex", &"<redacted>")
+            .field("public_key_hex", &self.public_key_hex)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,14 +62,26 @@ pub struct OperatorPublicRecord {
     pub public_key_hex: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorShareFile {
     pub alias: String,
     pub quorum_public_key_hex: String,
     pub threshold: u32,
     pub total_shares: u32,
-    pub share_hex: String,
+    pub share_hex: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for OperatorShareFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorShareFile")
+            .field("alias", &self.alias)
+            .field("quorum_public_key_hex", &self.quorum_public_key_hex)
+            .field("threshold", &self.threshold)
+            .field("total_shares", &self.total_shares)
+            .field("share_hex", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Parameters for building an unsigned production `ManifestV2`.
@@ -94,7 +116,7 @@ pub fn generate_operator_key(alias: String) -> Result<OperatorPrivateKeyFile> {
         .map_err(|e| anyhow::anyhow!("derive operator P256Pair: {e:?}"))?;
     Ok(OperatorPrivateKeyFile {
         alias,
-        seed_hex: hex::encode(*seed),
+        seed_hex: Zeroizing::new(hex::encode(*seed)),
         public_key_hex: hex::encode(pair.public_key().to_bytes()),
     })
 }
@@ -130,7 +152,7 @@ pub fn split_new_quorum_seed(
             quorum_public_key_hex: quorum_pub_hex.clone(),
             threshold,
             total_shares: total,
-            share_hex: hex::encode(share.as_slice()),
+            share_hex: Zeroizing::new(hex::encode(share.as_slice())),
         })
         .collect();
     Ok((quorum_pub_hex, files))
@@ -311,7 +333,7 @@ pub fn prepare_encrypted_share(
     validate_production_manifest(envelope)?;
     let setup_pub = verify_setup_attestation(setup_attestation_doc_der, envelope, root_ca_der)?;
     let share_bytes =
-        Zeroizing::new(hex::decode(&share_file.share_hex).context("decode share_hex")?);
+        Zeroizing::new(hex::decode(share_file.share_hex.as_str()).context("decode share_hex")?);
     let encrypted_share = setup_pub
         .encrypt(&share_bytes)
         .map_err(|e| anyhow::anyhow!("encrypt share to enclave setup key: {e:?}"))?;
@@ -330,7 +352,8 @@ pub fn prepare_encrypted_share(
 }
 
 fn load_operator_pair(operator_key: &OperatorPrivateKeyFile) -> Result<P256Pair> {
-    let raw = Zeroizing::new(hex::decode(&operator_key.seed_hex).context("decode seed_hex")?);
+    let raw =
+        Zeroizing::new(hex::decode(operator_key.seed_hex.as_str()).context("decode seed_hex")?);
     let arr: [u8; MASTER_SEED_LEN] = raw
         .as_slice()
         .try_into()
