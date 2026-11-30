@@ -1,1 +1,67 @@
-null
+{
+  "releasePolicy": {
+    "policy": {
+      "version": 1,
+      "network": "devnet",
+      "securityDomainId": "6d110d0f6ff414817ed4785cf5c2938a780ddbe2929d48abff6596628d2a5122",
+      "namespace": "prod/tvc/67d544db-f727-4c8b-83fe-74a929ac763b",
+      "manifestSet": {
+        "threshold": 2,
+        "members": [
+          {
+            "alias": "spr-decryption-service-devnet-operator-1",
+            "publicKey": "0432b71900511c19a5fdf42c2c91d5b6e1c91ec0fa4fe89f1858e31cd86b0f84d36866590a037db48e531f93e84f42f958a7498292dc16f5f1b88d58751e889f8304c6a564de3622adf3027960455ef173ea8bb1eb4435bc18ce3547e91e8eeba9f1aacffc0169fe9060383fb704b85bb6b7bfa9d57eff981e66390cac443982837d"
+          },
+          {
+            "alias": "spr-decryption-service-devnet-operator-2",
+            "publicKey": "0451364bfdf752a5f7bb5b6dab705fce1bf4b0b55ab01b9770026ccb310ffb823c241c7d52977b771d005293696a3ec42feba5aaca7fb182a8f9eced479c14efc60474624a09ffec79e8b476a51a6fcbf3a81677b66e94d1f6beda148c551528d511727f86d60d84186b8335be52f5c8b1901ddae57e5dc9cc0d044493e45cb1685b"
+          },
+          {
+            "alias": "spr-decryption-service-devnet-operator-3",
+            "publicKey": "045a145a4740d9bea462fe1f5b68d028ed3e4a99448021d424ea8337c1e4b5df1a65840945bf414f226edb649a68d3c5541bcbf2fb0739ef1089dfbbdafe0c101704f538a447c3cab3714f6bf286c69a0cd849a21f4a220b16652edf33956c33624bacf10537f96f8013205e09ef74c45a534affe32812891cf0d41f7cea182ca809"
+          }
+        ]
+      },
+      "minimumManifestNonce": "0",
+      "allowedQosIdentityPcrs": [
+        {
+          "0": "a16c37b49023089be139b667cf87a32c796a9ccacacf9f0c87bf1a2f58546f2b46218ee6c0a17885f8a7d1b8cccff078",
+          "1": "a16c37b49023089be139b667cf87a32c796a9ccacacf9f0c87bf1a2f58546f2b46218ee6c0a17885f8a7d1b8cccff078",
+          "2": "21b9efbc184807662e966d34f390821309eeac6802309798826296bf3e8bec7c10edb30948c90ba67310f7b964fc500a",
+          "3": "321c3cd57bd9dc5549f349c315b93167fca1adbaf19fbb9c548101bae757970fe269e530ba684826e2f5fb043319a20f"
+        }
+      ],
+      "quorumKeyId": "local-a3bff1d85778f146",
+      "quorumKeyEpoch": "1",
+      "quorumPublicKey": "04ab0551a063cd66909c1994d014caeedcc2684dac8515429e2d7cf6aa28a9e4349f9eef89d7a345aac552eeeb91b6bfd51a7bc8ba66b0d3f1d0751e4025fab3ec04de006704310da81e513c9810a3ffc972b9dd6cb5599e81833d95710102da221fc310255727dd8e2f296c5d54f55d71ac74625ef7397f89e7b929695cd5ca4428",
+      "allowedOperations": [
+        "ServicePublicKeys",
+        "ServiceDecrypt"
+      ],
+      "maxEncryptedRequestBytes": 10485760,
+      "maxEncryptedResponseBytes": 10485760,
+      "turnkeyTrustRootId": "aws-nitro-root-g1",
+      "validFromMs": "1796070246041",
+      "expiresAtMs": "1827606246041",
+      "revocationEpoch": "0"
+    },
+    "authoritySetId": "local-a3bff1d85778f146-1796070246041",
+    "signatures": [
+      {
+        "keyId": "local-a3bff1d85778f146-authority-1",
+        "signature": "75fe74785fdda8850ce3975007529d356091e0918ade50b98cc3705591d277437b0695d233db0e3f982376216510385703c0dda3b643f87c74cda18b527f9588"
+      }
+    ]
+  },
+  "releaseAuthorities": {
+    "authoritySetId": "local-a3bff1d85778f146-1796070246041",
+    "threshold": 1,
+    "keys": [
+      {
+        "keyId": "local-a3bff1d85778f146-authority-1",
+        "publicKey": "04954f4a306197662e746395a069bfdd07c7645241ef51590fd757e116d560ef98230028fe49ccde241fd8d63f699cae803a27a34cc7fa04e7be8f874cedc96491"
+      }
+    ],
+    "minimumRevocationEpoch": "0"
+  }
+}

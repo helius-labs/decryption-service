@@ -112,8 +112,9 @@ pub(crate) fn tvc(args: &[&str]) -> Command {
 }
 
 pub(crate) fn tvc_non_interactive(args: &[&str]) -> Command {
-    let mut command = tvc(args);
+    let mut command = Command::new("tvc");
     command.arg("--non-interactive");
+    command.args(args);
     command
 }
 
