@@ -1,0 +1,575 @@
+//! End-to-end integration and negative security tests for `spr-qos-host`.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use axum::routing::{get, post};
+use qos_core::handles::Handles;
+use qos_core::io::SocketAddress;
+use qos_core::protocol::msg::ProtocolMsg;
+use qos_core::protocol::services::boot::{BridgeConfig, RestartPolicy};
+use qos_core::reaper::Reaper;
+use qos_nsm::mock::{MOCK_ROOT_CERT_DER, MockNsm};
+use qos_nsm::nitro::PCR_SHA384_LEN;
+use qos_nsm::types::NsmResponse;
+use spr_qos_host::app_proxy::{self, AppProxyConfig, AppProxyState, AppUpstream};
+use spr_qos_host::attestation::{
+    WireBootProof, nitro_pcr3_for_iam_role, validate_production_manifest,
+};
+use spr_qos_host::auto_join::{AutoJoinConfig, run_auto_join};
+use spr_qos_host::ceremony::{
+    DEFAULT_QOS_COMMIT, ManifestBuildParams, OperatorPublicRecord, assemble_manifest,
+    build_manifest, generate_operator_key, prepare_encrypted_share, sign_manifest_approval,
+    split_new_quorum_seed,
+};
+use spr_qos_host::server::{HostState, boot_proof_router, control_router};
+use spr_qos_host::transport::{ControlEndpoint, FramedControlTransport, QosControlTransport};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+const IAM_ROLE_ARN: &str = "arn:aws:iam::558215002830:role/spr-qos-prod-host";
+const PCR0: [u8; PCR_SHA384_LEN] = [0x10; PCR_SHA384_LEN];
+const PCR1: [u8; PCR_SHA384_LEN] = [0x20; PCR_SHA384_LEN];
+const PCR2: [u8; PCR_SHA384_LEN] = [0x30; PCR_SHA384_LEN];
+const SECURITY_DOMAIN: &str = "4242424242424242424242424242424242424242424242424242424242424242";
+const BOOT_PROOF_AUTH: &str = "Bearer boot-proof-secret-token-0123456789abcdef";
+const CONTROL_AUTH: &str = "Bearer control-plane-secret-token-fedcba9876543210";
+
+struct LocalReaperNode {
+    _dir: TempDir,
+    host_state: Arc<HostState>,
+    boot_proof_url: String,
+    control_url: String,
+    _reaper_task: tokio::task::JoinHandle<()>,
+}
+
+async fn spawn_reaper_node(
+    pcr0: [u8; PCR_SHA384_LEN],
+    pcr1: [u8; PCR_SHA384_LEN],
+    pcr2: [u8; PCR_SHA384_LEN],
+    pcr3: [u8; PCR_SHA384_LEN],
+) -> LocalReaperNode {
+    let dir = TempDir::new().expect("tempdir");
+    let sock = dir.path().join("qos.sock");
+    let handles = Handles::new(
+        dir.path()
+            .join("ephemeral.key")
+            .to_string_lossy()
+            .into_owned(),
+        dir.path().join("quorum.key").to_string_lossy().into_owned(),
+        dir.path()
+            .join("manifest.json")
+            .to_string_lossy()
+            .into_owned(),
+        dir.path().join("pivot.bin").to_string_lossy().into_owned(),
+    );
+    let nsm = MockNsm::new()
+        .with_pcr(0, pcr0.to_vec())
+        .with_pcr(1, pcr1.to_vec())
+        .with_pcr(2, pcr2.to_vec())
+        .with_pcr(3, pcr3.to_vec());
+
+    let core_addr = SocketAddress::new_unix(sock.to_string_lossy().as_ref());
+    let reaper_task = tokio::spawn(async move {
+        Reaper::execute(&handles, Box::new(nsm), core_addr, None).await;
+    });
+
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sock.exists(), "Reaper socket did not bind");
+
+    let transport: Arc<dyn QosControlTransport> = Arc::new(FramedControlTransport::new(
+        ControlEndpoint::Unix(sock),
+        Duration::from_secs(10),
+    ));
+    let host_state = HostState::new(
+        transport,
+        MOCK_ROOT_CERT_DER.to_vec(),
+        Some(BOOT_PROOF_AUTH.to_owned()),
+        Some(CONTROL_AUTH.to_owned()),
+    );
+
+    let bp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let boot_proof_url = format!("http://{}", bp_listener.local_addr().unwrap());
+    let bp_state = Arc::clone(&host_state);
+    tokio::spawn(async move {
+        let _ = axum::serve(bp_listener, boot_proof_router(bp_state)).await;
+    });
+
+    let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_url = format!("http://{}", ctrl_listener.local_addr().unwrap());
+    let ctrl_state = Arc::clone(&host_state);
+    tokio::spawn(async move {
+        let _ = axum::serve(ctrl_listener, control_router(ctrl_state)).await;
+    });
+
+    LocalReaperNode {
+        _dir: dir,
+        host_state,
+        boot_proof_url,
+        control_url,
+        _reaper_task: reaper_task,
+    }
+}
+
+fn sample_operators() -> (
+    Vec<spr_qos_host::ceremony::OperatorPrivateKeyFile>,
+    Vec<OperatorPublicRecord>,
+) {
+    let privs: Vec<_> = ["op-1", "op-2", "op-3"]
+        .into_iter()
+        .map(|a| generate_operator_key(a.to_owned()).unwrap())
+        .collect();
+    let pubs: Vec<_> = privs
+        .iter()
+        .map(|k| OperatorPublicRecord {
+            alias: k.alias.clone(),
+            public_key_hex: k.public_key_hex.clone(),
+        })
+        .collect();
+    (privs, pubs)
+}
+
+fn sample_manifest(
+    pivot: &[u8],
+    quorum_pub_hex: &str,
+    nonce: u32,
+    release_id: &str,
+    pubs: Vec<OperatorPublicRecord>,
+) -> qos_core::protocol::services::boot::manifest::v2::ManifestV2 {
+    build_manifest(ManifestBuildParams {
+        pivot_bytes: pivot.to_vec(),
+        pcr0: PCR0,
+        pcr1: PCR1,
+        pcr2: PCR2,
+        iam_role_arn: IAM_ROLE_ARN.to_owned(),
+        aws_root_certificate_der: MOCK_ROOT_CERT_DER.to_vec(),
+        qos_commit: DEFAULT_QOS_COMMIT.to_owned(),
+        namespace: "spr-decryption-devnet".to_owned(),
+        quorum_public_key: hex::decode(quorum_pub_hex).unwrap(),
+        nonce,
+        threshold: 2,
+        operators: pubs,
+        network: "devnet".to_owned(),
+        release_id: release_id.to_owned(),
+        security_domain_id: SECURITY_DOMAIN.to_owned(),
+        quorum_key_id: "spr-self-hosted-quorum-v1".to_owned(),
+        quorum_key_epoch: 1,
+        app_port: 3000,
+    })
+    .unwrap()
+}
+
+#[test]
+fn production_manifest_validation_rejects_insecure_configs_and_bad_approvals() {
+    let (privs, pubs) = sample_operators();
+    let (quorum_pub, _) = split_new_quorum_seed(&pubs, 2).unwrap();
+    let pivot = b"fake-tvc-app-v1";
+    let base_manifest = sample_manifest(pivot, &quorum_pub, 1, "rel-1", pubs);
+    let a0 = sign_manifest_approval(&base_manifest, &privs[0]).unwrap();
+    let a1 = sign_manifest_approval(&base_manifest, &privs[1]).unwrap();
+
+    // Valid 2-of-3 passes.
+    let valid = assemble_manifest(base_manifest.clone(), vec![a0.clone(), a1.clone()]).unwrap();
+    validate_production_manifest(&valid).unwrap();
+
+    // Duplicate operator approval fails.
+    assert!(assemble_manifest(base_manifest.clone(), vec![a0.clone(), a0.clone()]).is_err());
+
+    // Insufficient approvals (1-of-2) fails.
+    assert!(assemble_manifest(base_manifest.clone(), vec![a0.clone()]).is_err());
+
+    // Tampered signature fails.
+    let mut bad_sig = a1.clone();
+    bad_sig.signature[0] ^= 0xff;
+    assert!(assemble_manifest(base_manifest.clone(), vec![a0.clone(), bad_sig]).is_err());
+
+    // debug_mode=true fails even with valid signatures.
+    let mut debug_manifest = base_manifest.clone();
+    debug_manifest.pivot.debug_mode = true;
+    let d0 = sign_manifest_approval(&debug_manifest, &privs[0]).unwrap();
+    let d1 = sign_manifest_approval(&debug_manifest, &privs[1]).unwrap();
+    assert!(assemble_manifest(debug_manifest, vec![d0, d1]).is_err());
+
+    // Non-Always restart policy fails.
+    let mut restart_manifest = base_manifest.clone();
+    restart_manifest.pivot.restart = RestartPolicy::Never;
+    let r0 = sign_manifest_approval(&restart_manifest, &privs[0]).unwrap();
+    let r1 = sign_manifest_approval(&restart_manifest, &privs[1]).unwrap();
+    assert!(assemble_manifest(restart_manifest, vec![r0, r1]).is_err());
+
+    // Wrong bridge config (port 0) fails.
+    let mut port_manifest = base_manifest;
+    port_manifest.pivot.bridge_config = vec![BridgeConfig::Server {
+        port: 0,
+        host: "0.0.0.0".to_owned(),
+    }];
+    let p0 = sign_manifest_approval(&port_manifest, &privs[0]).unwrap();
+    let p1 = sign_manifest_approval(&port_manifest, &privs[1]).unwrap();
+    assert!(assemble_manifest(port_manifest, vec![p0, p1]).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_custody_ceremony_unattended_v1_to_v2_auto_join_and_route_isolation() {
+    let pcr3 = nitro_pcr3_for_iam_role(IAM_ROLE_ARN);
+    let node1 = spawn_reaper_node(PCR0, PCR1, PCR2, pcr3).await;
+    let node2 = spawn_reaper_node(PCR0, PCR1, PCR2, pcr3).await;
+
+    let http = reqwest::Client::new();
+
+    // Boot-proof port MUST NOT expose /control/message or /control/status.
+    let leaked = http
+        .post(format!("{}/control/message", node1.boot_proof_url))
+        .header(header::AUTHORIZATION, CONTROL_AUTH)
+        .json(&ProtocolMsg::StatusRequest)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leaked.status(), StatusCode::NOT_FOUND);
+
+    // Boot-proof port MUST reject missing auth token.
+    let unauth_bp = http
+        .get(format!("{}/internal/boot-proof", node1.boot_proof_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_bp.status(), StatusCode::UNAUTHORIZED);
+
+    // Control port MUST reject wrong auth token.
+    let unauth_ctrl = http
+        .get(format!("{}/control/status", node1.control_url))
+        .header(header::AUTHORIZATION, BOOT_PROOF_AUTH)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_ctrl.status(), StatusCode::UNAUTHORIZED);
+
+    // Invalid ephemeral key hex rejected with 400.
+    let bad_hex = http
+        .get(format!(
+            "{}/internal/boot-proof/not-valid-hex",
+            node1.boot_proof_url
+        ))
+        .header(header::AUTHORIZATION, BOOT_PROOF_AUTH)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hex.status(), StatusCode::BAD_REQUEST);
+
+    // Split-custody 2-of-3 Shamir bootstrap on Node 1 (v1).
+    let (privs, pubs) = sample_operators();
+    let (quorum_pub, shares) = split_new_quorum_seed(&pubs, 2).unwrap();
+
+    let pivot_v1 = b"spr-tvc-decryption-service-v1-elf-bytes".to_vec();
+    let m1 = sample_manifest(&pivot_v1, &quorum_pub, 1, "spr-v1", pubs.clone());
+    let env_v1 = assemble_manifest(
+        m1.clone(),
+        vec![
+            sign_manifest_approval(&m1, &privs[0]).unwrap(),
+            sign_manifest_approval(&m1, &privs[2]).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let boot_resp: ProtocolMsg = http
+        .post(format!("{}/control/message", node1.control_url))
+        .header(header::AUTHORIZATION, CONTROL_AUTH)
+        .json(&ProtocolMsg::BootStandardRequest {
+            manifest_envelope: Box::new(env_v1.clone()),
+            pivot: pivot_v1,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let setup_doc = match boot_resp {
+        ProtocolMsg::BootStandardResponse {
+            nsm_response: NsmResponse::Attestation { document },
+            ..
+        } => document,
+        other => panic!("unexpected BootStandardResponse: {other:?}"),
+    };
+
+    for (op_idx, expected_reconstructed) in [(0usize, false), (2usize, true)] {
+        let (enc_share, approval) = prepare_encrypted_share(
+            &setup_doc,
+            &env_v1,
+            MOCK_ROOT_CERT_DER,
+            &privs[op_idx],
+            &shares[op_idx],
+        )
+        .unwrap();
+        let resp: ProtocolMsg = http
+            .post(format!("{}/control/message", node1.control_url))
+            .header(header::AUTHORIZATION, CONTROL_AUTH)
+            .json(&ProtocolMsg::ProvisionRequest {
+                share: enc_share,
+                approval,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp,
+            ProtocolMsg::ProvisionResponse {
+                reconstructed: expected_reconstructed
+            }
+        );
+    }
+
+    let bp1: WireBootProof = http
+        .get(format!("{}/internal/boot-proof", node1.boot_proof_url))
+        .header(header::AUTHORIZATION, BOOT_PROOF_AUTH)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bp1.ephemeral_public_key_hex.len(), 260);
+    assert!(node1.host_state.is_ready());
+
+    let bp1_by_key: WireBootProof = http
+        .get(format!(
+            "{}/internal/boot-proof/{}",
+            node1.boot_proof_url, bp1.ephemeral_public_key_hex
+        ))
+        .header(header::AUTHORIZATION, BOOT_PROOF_AUTH)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bp1, bp1_by_key);
+
+    let unknown_key = "04".repeat(130);
+    let missing = http
+        .get(format!(
+            "{}/internal/boot-proof/{unknown_key}",
+            node1.boot_proof_url
+        ))
+        .header(header::AUTHORIZATION, BOOT_PROOF_AUTH)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Unattended v1 -> v2 rolling upgrade via `run_auto_join` (ZERO Shamir shares!).
+    let work = TempDir::new().unwrap();
+    let pivot_v2_path = work.path().join("tvc_app_v2");
+    let manifest_v2_path = work.path().join("manifest-v2.json");
+    let pivot_v2 = b"spr-tvc-decryption-service-v2-upgraded-elf-bytes".to_vec();
+    std::fs::write(&pivot_v2_path, &pivot_v2).unwrap();
+
+    let m2 = sample_manifest(&pivot_v2, &quorum_pub, 2, "spr-v2", pubs);
+    let env_v2 = assemble_manifest(
+        m2.clone(),
+        vec![
+            sign_manifest_approval(&m2, &privs[1]).unwrap(),
+            sign_manifest_approval(&m2, &privs[2]).unwrap(),
+        ],
+    )
+    .unwrap();
+    std::fs::write(
+        &manifest_v2_path,
+        serde_json::to_string_pretty(&env_v2).unwrap(),
+    )
+    .unwrap();
+
+    let join_cfg = AutoJoinConfig {
+        local_control_url: node2.control_url.clone(),
+        local_boot_proof_url: node2.boot_proof_url.clone(),
+        peer_control_urls: vec![node1.control_url.clone()],
+        control_auth_header: Some(CONTROL_AUTH.to_owned()),
+        boot_proof_auth_header: Some(BOOT_PROOF_AUTH.to_owned()),
+        manifest_path: manifest_v2_path,
+        pivot_path: pivot_v2_path,
+        root_ca_der: MOCK_ROOT_CERT_DER.to_vec(),
+        provision_timeout: Duration::from_secs(15),
+    };
+
+    let outcome = run_auto_join(&join_cfg).await.expect("auto-join v1 -> v2");
+    assert!(!outcome.already_provisioned);
+    assert_eq!(
+        outcome.source_peer.as_deref(),
+        Some(node1.control_url.as_str())
+    );
+    assert_ne!(
+        outcome.ephemeral_public_key_hex,
+        bp1.ephemeral_public_key_hex
+    );
+    assert!(node2.host_state.is_ready());
+
+    // Idempotent second run succeeds without touching peers.
+    let outcome2 = run_auto_join(&join_cfg)
+        .await
+        .expect("idempotent auto-join");
+    assert!(outcome2.already_provisioned);
+    assert_eq!(
+        outcome2.ephemeral_public_key_hex,
+        outcome.ephemeral_public_key_hex
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_app_proxy_gates_readiness_forwards_requests_and_enforces_caps() {
+    let pcr3 = nitro_pcr3_for_iam_role(IAM_ROLE_ARN);
+    let node = spawn_reaper_node(PCR0, PCR1, PCR2, pcr3).await;
+
+    let mock_app = Router::new()
+        .route("/health", get(|| async { r#"{"status":"Healthy"}"# }))
+        .route("/v1/info", get(|| async { r#"{"release_id":"v1"}"# }))
+        .route(
+            "/v1/operations",
+            post(|body: bytes::Bytes| async move {
+                if body.as_ref() == b"oversized" {
+                    "x".repeat(4_096)
+                } else {
+                    format!(r#"{{"echo_len":{}}}"#, body.len())
+                }
+            }),
+        );
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr: SocketAddr = app_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(app_listener, mock_app).await;
+    });
+
+    let proxy = AppProxyState::new(
+        Arc::clone(&node.host_state),
+        AppProxyConfig {
+            upstream: AppUpstream::Tcp(app_addr),
+            max_in_flight: 2,
+            request_timeout: Duration::from_secs(5),
+            max_request_bytes: 1_024,
+            max_response_bytes: 1_024,
+        },
+    );
+    let router = app_proxy::router(proxy);
+
+    // Before provisioning, /health returns 503 even though upstream app is up.
+    let res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let (privs, pubs) = sample_operators();
+    let (quorum_pub, shares) = split_new_quorum_seed(&pubs, 2).unwrap();
+    let pivot = b"pivot-app-proxy-test".to_vec();
+    let manifest = sample_manifest(&pivot, &quorum_pub, 1, "proxy-v1", pubs);
+    let envelope = assemble_manifest(
+        manifest.clone(),
+        vec![
+            sign_manifest_approval(&manifest, &privs[0]).unwrap(),
+            sign_manifest_approval(&manifest, &privs[1]).unwrap(),
+        ],
+    )
+    .unwrap();
+    let boot = node
+        .host_state
+        .send_control(ProtocolMsg::BootStandardRequest {
+            manifest_envelope: Box::new(envelope.clone()),
+            pivot,
+        })
+        .await
+        .unwrap();
+    let doc = match boot {
+        ProtocolMsg::BootStandardResponse {
+            nsm_response: NsmResponse::Attestation { document },
+            ..
+        } => document,
+        other => panic!("unexpected: {other:?}"),
+    };
+    for idx in [0usize, 1usize] {
+        let (share, approval) = prepare_encrypted_share(
+            &doc,
+            &envelope,
+            MOCK_ROOT_CERT_DER,
+            &privs[idx],
+            &shares[idx],
+        )
+        .unwrap();
+        node.host_state
+            .send_control(ProtocolMsg::ProvisionRequest { share, approval })
+            .await
+            .unwrap();
+    }
+    node.host_state
+        .fetch_and_cache_live_boot_proof()
+        .await
+        .unwrap();
+
+    // Now /health returns 200 OK.
+    let res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // POST /v1/operations forwards cleanly.
+    let res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/operations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"ok":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 4_096).await.unwrap();
+    assert_eq!(body.as_ref(), br#"{"echo_len":11}"#);
+
+    // Oversized upstream response (> max_response_bytes) is rejected with 502.
+    let res = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/operations")
+                .body(Body::from("oversized"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+}

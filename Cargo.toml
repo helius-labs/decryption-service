@@ -1,6 +1,6 @@
 [workspace]
 members = ["client/rust", "decryption-service", "examples/rust", "wire", "xtask"]
-exclude = ["gateway"]
+exclude = ["gateway", "qos-host"]
 resolver = "2"
 
 [workspace.package]
