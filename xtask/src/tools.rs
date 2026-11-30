@@ -118,11 +118,18 @@ pub(crate) fn tvc_non_interactive(args: &[&str]) -> Command {
     command
 }
 
+pub(crate) fn tvc_non_interactive_json(args: &[&str]) -> Command {
+    let mut command = Command::new("tvc");
+    command.args(["--non-interactive", "--message-format", "json"]);
+    command.args(args);
+    command
+}
+
 pub(crate) fn tvc_json<T: DeserializeOwned>(
     command: &mut Command,
     output: fn(&mut Command) -> Result<Vec<u8>>,
 ) -> Result<T> {
-    let json = output(command.args(["--message-format", "json"]))?;
+    let json = output(command)?;
     let line = json
         .trim_ascii_end()
         .rsplit(|&b| b == b'\n')

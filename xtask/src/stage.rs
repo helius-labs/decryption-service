@@ -18,7 +18,7 @@ use crate::policy::{
 };
 use crate::tools::{
     bridge, capture, capture_check, run, run_interactive, tvc, tvc_json, tvc_non_interactive,
-    Credentials,
+    tvc_non_interactive_json, Credentials,
 };
 use crate::{
     lower_hex, validate_commit, DevnetArgs, PromoteArgs, ReleaseContext, ReviewArgs, RollbackArgs,
@@ -179,41 +179,55 @@ pub(crate) fn check_candidate_nonce(
     Ok(())
 }
 
-/// Parses `tvc deploy get-status --message-format json` output fail-closed.
-/// Returns `(true, summary)` only when the reported status is `READY` / `TVC_DEPLOYMENT_STATUS_READY`
-/// or when `replicas` reports `desired > 0 && ready >= desired`.
-pub(crate) fn parse_deployment_ready(value: &Value) -> Result<(bool, String)> {
-    if let Some(raw) = find_status_string(value) {
-        let normalized = raw.trim().to_ascii_uppercase();
-        let ready = normalized == "READY" || normalized == "TVC_DEPLOYMENT_STATUS_READY";
-        return Ok((ready, raw.to_owned()));
-    }
-    if let Some((ready, desired)) = find_replica_counts(value) {
-        return Ok((
-            desired > 0 && ready >= desired,
-            format!("{ready}/{desired} replicas ready"),
-        ));
-    }
-    if has_null_replicas(value) {
-        return Ok((false, "replicas not yet reported".to_owned()));
-    }
-    anyhow::bail!(
-        "tvc deploy get-status response did not include a recognized status or replicas field"
-    )
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeploymentRuntimeStatus {
+    reason: String,
+    #[serde(default)]
+    deployment_id: Option<String>,
+    replicas: Option<ReplicaCounts>,
 }
 
-fn has_null_replicas(value: &Value) -> bool {
-    if matches!(value.get("replicas"), Some(Value::Null)) {
-        return true;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplicaCounts {
+    ready: u64,
+    desired: u64,
+}
+
+/// Parses `tvc --message-format json deploy get-status` output fail-closed.
+/// Requires `reason == "deployment_runtime_status"`, a matching `deploymentId` when present,
+/// a `replicas` field (treating `null` right after approval as not yet ready),
+/// and `replicas.desired > 0 && replicas.ready >= replicas.desired`.
+pub(crate) fn parse_deployment_ready(
+    value: &Value,
+    expected_deploy_id: &str,
+) -> Result<(bool, String)> {
+    ensure!(
+        value.get("replicas").is_some(),
+        "tvc deploy get-status response is missing replicas"
+    );
+    let status: DeploymentRuntimeStatus = serde_json::from_value(value.clone())
+        .context("tvc deploy get-status response did not match deployment_runtime_status schema")?;
+    ensure!(
+        status.reason == "deployment_runtime_status",
+        "unexpected tvc deploy get-status reason: {}",
+        status.reason
+    );
+    if let Some(id) = status.deployment_id.as_deref() {
+        ensure!(
+            id == expected_deploy_id,
+            "tvc deploy get-status returned deploymentId {id} != expected {expected_deploy_id}"
+        );
     }
-    for container in ["deployment", "runtimeStatus", "result"] {
-        if let Some(nested) = value.get(container) {
-            if has_null_replicas(nested) {
-                return true;
-            }
-        }
-    }
-    false
+    let Some(replicas) = status.replicas else {
+        return Ok((false, "replicas not yet reported".to_owned()));
+    };
+    let ready = replicas.desired > 0 && replicas.ready >= replicas.desired;
+    Ok((
+        ready,
+        format!("{}/{} replicas ready", replicas.ready, replicas.desired),
+    ))
 }
 
 /// Parses the NDJSON terminal line from `tvc deploy approve --message-format json`.
@@ -248,43 +262,6 @@ pub(crate) fn is_retryable_tvc_error(value: &Value) -> bool {
 fn last_json_line(bytes: &[u8]) -> Option<Value> {
     let line = bytes.trim_ascii_end().rsplit(|&b| b == b'\n').next()?;
     serde_json::from_slice(line).ok()
-}
-
-fn find_replica_counts(value: &Value) -> Option<(u64, u64)> {
-    if let Some(replicas) = value.get("replicas") {
-        if let (Some(ready), Some(desired)) = (
-            replicas.get("ready").and_then(Value::as_u64),
-            replicas.get("desired").and_then(Value::as_u64),
-        ) {
-            return Some((ready, desired));
-        }
-    }
-    for container in ["deployment", "runtimeStatus", "result"] {
-        if let Some(nested) = value.get(container) {
-            if let Some(counts) = find_replica_counts(nested) {
-                return Some(counts);
-            }
-        }
-    }
-    None
-}
-
-fn find_status_string(value: &Value) -> Option<&str> {
-    for key in ["status", "deploymentStatus", "state", "phase"] {
-        if let Some(text) = value.get(key).and_then(Value::as_str) {
-            if !text.trim().is_empty() {
-                return Some(text);
-            }
-        }
-    }
-    for container in ["deployment", "runtimeStatus", "result"] {
-        if let Some(nested) = value.get(container) {
-            if let Some(found) = find_status_string(nested) {
-                return Some(found);
-            }
-        }
-    }
-    None
 }
 
 pub(crate) fn format_review_diff(
@@ -503,7 +480,10 @@ pub(crate) fn live_deployment_id(app_id: &str) -> Result<Option<String>> {
         id: String,
         live_deployment_id: Option<String>,
     }
-    let apps: Apps = tvc_json(&mut tvc_non_interactive(&["app", "list"]), capture_check)?;
+    let apps: Apps = tvc_json(
+        &mut tvc_non_interactive_json(&["app", "list"]),
+        capture_check,
+    )?;
     Ok(apps
         .apps
         .into_iter()
@@ -515,15 +495,15 @@ pub(crate) fn live_deployment_id(app_id: &str) -> Result<Option<String>> {
 
 fn deployment_status(deploy_id: &str) -> Result<(bool, String)> {
     let status: Value = tvc_json(
-        &mut tvc_non_interactive(&["deploy", "get-status", "--deploy-id", deploy_id]),
+        &mut tvc_non_interactive_json(&["deploy", "get-status", "--deploy-id", deploy_id]),
         capture_check,
     )?;
-    parse_deployment_ready(&status)
+    parse_deployment_ready(&status, deploy_id)
 }
 
 fn set_live_deployment(deploy_id: &str) -> Result<()> {
     let _: Value = tvc_json(
-        &mut tvc_non_interactive(&["app", "set-live-deploy", "--deploy-id", deploy_id]),
+        &mut tvc_non_interactive_json(&["app", "set-live-deploy", "--deploy-id", deploy_id]),
         capture,
     )?;
     Ok(())
@@ -536,7 +516,7 @@ fn approve_hosted_deployment(
 ) -> Result<()> {
     if non_interactive {
         let outcome: Value = tvc_json(
-            &mut tvc_non_interactive(&[
+            &mut tvc_non_interactive_json(&[
                 "deploy",
                 "approve",
                 "--deploy-id",
@@ -591,15 +571,13 @@ fn provision_hosted_share_with_retry(
 ) -> Result<()> {
     println!("provisioning hosted quorum share for {deploy_id} with operator {operator_id}...");
     loop {
-        let output = tvc_non_interactive(&[
+        let output = tvc_non_interactive_json(&[
             "deploy",
             "provision",
             "--deploy-id",
             deploy_id,
             "--operator-id",
             operator_id,
-            "--message-format",
-            "json",
         ])
         .stdin(Stdio::null())
         .output()
@@ -782,7 +760,7 @@ impl ReleaseContext<'_> {
                 deployment_id: String,
             }
             let created: CreatedDeployment = tvc_json(
-                tvc_non_interactive(&["deploy", "create", "--config-file"]).arg(config.path()),
+                tvc_non_interactive_json(&["deploy", "create", "--config-file"]).arg(config.path()),
                 capture,
             )?;
             created.deployment_id

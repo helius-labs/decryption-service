@@ -52,12 +52,6 @@ impl OperationsConfig {
         self
     }
 
-    /// Configures the canonical static HTTPS policy CDN URL for `network`.
-    pub fn with_default_policy(mut self, network: Network) -> Self {
-        self.policy = Some(DynamicPolicyConfig::for_network(network));
-        self
-    }
-
     pub fn with_dynamic_policy(mut self, policy: DynamicPolicyConfig) -> Self {
         self.policy = Some(policy);
         self

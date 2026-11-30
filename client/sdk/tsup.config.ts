@@ -12,6 +12,8 @@ function verifyProductionBoundary(): void {
   // pinned key fixture.
   const localTestkitMarkers =
     /connectLocalUnattestedTvc|local-unattested-do-not-deploy|SPR_DECRYPTION_SERVICE_LOCAL_UNATTESTED_/;
+  // `@turnkey/crypto`'s `verifyCoseSign1Sig` imports `cbor-js` via CJS default export and fails under native Node ESM.
+  const brokenTurnkeyEsmMarkers = /\bverifyCoseSign1Sig\b/;
   const relativeModule = /\.\.?\/[A-Za-z0-9/_-]+\.js/g;
   const visited = new Set<string>();
 
@@ -22,6 +24,9 @@ function verifyProductionBoundary(): void {
     const source = readFileSync(file, "utf8");
     if (localTestkitMarkers.test(source)) {
       throw new Error(`local testkit code is reachable from a production entry: ${path}`);
+    }
+    if (brokenTurnkeyEsmMarkers.test(source)) {
+      throw new Error(`broken cbor-js verifier verifyCoseSign1Sig is reachable from a production entry: ${path}`);
     }
     for (const specifier of source.match(relativeModule) ?? []) {
       inspect(resolve(dirname(file), specifier));

@@ -6,10 +6,7 @@ use std::sync::OnceLock;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::SecretKey;
 use sha2::{Digest, Sha256};
-use spr_decryption_wire::constants::{
-    default_policy_url, API_VERSION, DEFAULT_DEVNET_POLICY_URL, DEFAULT_MAINNET_POLICY_URL,
-    DEFAULT_POLICY_CDN_ORIGIN,
-};
+use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::crypto::{
     parse_uncompressed_sec1, sign_p256_prehash, verify_p256_prehash,
 };
@@ -316,29 +313,5 @@ fn policy_monotonicity_accepts_forward_transitions_and_rejects_rollbacks() {
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
-    );
-}
-
-#[test]
-fn default_policy_cdn_urls_match_canonical_origin_and_paths() {
-    assert_eq!(
-        DEFAULT_POLICY_CDN_ORIGIN,
-        "https://d3gbdb0egjwcw9.cloudfront.net"
-    );
-    assert_eq!(
-        default_policy_url(Network::Devnet),
-        DEFAULT_DEVNET_POLICY_URL
-    );
-    assert_eq!(
-        default_policy_url(Network::Mainnet),
-        DEFAULT_MAINNET_POLICY_URL
-    );
-    assert_eq!(
-        DEFAULT_DEVNET_POLICY_URL,
-        format!("{DEFAULT_POLICY_CDN_ORIGIN}/decryption-policy/devnet.json")
-    );
-    assert_eq!(
-        DEFAULT_MAINNET_POLICY_URL,
-        format!("{DEFAULT_POLICY_CDN_ORIGIN}/decryption-policy/mainnet.json")
     );
 }

@@ -43,8 +43,11 @@ type ServiceOptions = {
   readonly release?: ReleaseTrust;
   /**
    * Static HTTPS URL serving a `SignedReleasePolicy` JSON document (e.g. CloudFront/R2).
-   * Defaults to `defaultPolicyUrl(network)` when `release` is omitted; pass `null` to
-   * disable CDN fetching and rely solely on the bundled/supplied release.
+   * On `mainnet`, defaults to `defaultPolicyUrl("mainnet")` when `release` is omitted; pass
+   * `null` to disable CDN fetching and rely solely on the bundled/supplied release.
+   * On `devnet`, defaults to `undefined` (uses the bundled/supplied release statically)
+   * because `--devnet-sign` mints a one-time authority key per pin; pass
+   * `defaultPolicyUrl("devnet")` explicitly when using a persistent devnet authority.
    * Never receives `x-api-key`, rejects redirects, and caps responses at 64 KiB.
    */
   readonly policyUrl?: URL | null;
@@ -243,20 +246,23 @@ export function createDecryptionService(
   return createClient(config, { endpoint, apiKey: config.apiKey });
 }
 
+export function resolvePolicyUrl(
+  network: Network,
+  release: ReleaseTrust | undefined,
+  policyUrl: URL | null | undefined,
+): URL | undefined {
+  if (policyUrl === null) return undefined;
+  if (policyUrl !== undefined) return requireHttpsPolicyUrl(policyUrl);
+  return network === "mainnet" && release === undefined ? defaultPolicyUrl("mainnet") : undefined;
+}
+
 function createClient(
   config: ServiceOptions,
   backend: EnclaveBackend,
 ): DecryptionService {
   const network = requireNetwork(config.network);
   const { nowMs, transport, requestTimeoutMs } = config;
-  const policyUrl =
-    config.policyUrl === null
-      ? undefined
-      : config.policyUrl !== undefined
-        ? requireHttpsPolicyUrl(config.policyUrl)
-        : config.release === undefined
-          ? defaultPolicyUrl(network)
-          : undefined;
+  const policyUrl = resolvePolicyUrl(network, config.release, config.policyUrl);
   const trust = connectionTrust(network, config.release, policyUrl !== undefined);
   const effectiveNowMs = network === "devnet" && nowMs !== undefined ? nowMs : undefined;
   const policyStore = createPolicyStore({
