@@ -180,13 +180,42 @@ pub(crate) fn check_candidate_nonce(
 }
 
 /// Parses `tvc deploy get-status --message-format json` output fail-closed.
-/// Returns `(true, raw_status)` only when the reported status is `READY` or `TVC_DEPLOYMENT_STATUS_READY`.
+/// Returns `(true, summary)` only when the reported status is `READY` / `TVC_DEPLOYMENT_STATUS_READY`
+/// or when `replicas` reports `desired > 0 && ready >= desired`.
 pub(crate) fn parse_deployment_ready(value: &Value) -> Result<(bool, String)> {
-    let raw = find_status_string(value)
-        .context("tvc deploy get-status response did not include a recognized status field")?;
-    let normalized = raw.trim().to_ascii_uppercase();
-    let ready = normalized == "READY" || normalized == "TVC_DEPLOYMENT_STATUS_READY";
-    Ok((ready, raw.to_owned()))
+    if let Some(raw) = find_status_string(value) {
+        let normalized = raw.trim().to_ascii_uppercase();
+        let ready = normalized == "READY" || normalized == "TVC_DEPLOYMENT_STATUS_READY";
+        return Ok((ready, raw.to_owned()));
+    }
+    if let Some((ready, desired)) = find_replica_counts(value) {
+        return Ok((
+            desired > 0 && ready >= desired,
+            format!("{ready}/{desired} replicas ready"),
+        ));
+    }
+    anyhow::bail!(
+        "tvc deploy get-status response did not include a recognized status or replicas field"
+    )
+}
+
+fn find_replica_counts(value: &Value) -> Option<(u64, u64)> {
+    if let Some(replicas) = value.get("replicas") {
+        if let (Some(ready), Some(desired)) = (
+            replicas.get("ready").and_then(Value::as_u64),
+            replicas.get("desired").and_then(Value::as_u64),
+        ) {
+            return Some((ready, desired));
+        }
+    }
+    for container in ["deployment", "runtimeStatus", "result"] {
+        if let Some(nested) = value.get(container) {
+            if let Some(counts) = find_replica_counts(nested) {
+                return Some(counts);
+            }
+        }
+    }
+    None
 }
 
 fn find_status_string(value: &Value) -> Option<&str> {

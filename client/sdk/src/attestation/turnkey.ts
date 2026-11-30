@@ -9,8 +9,101 @@ import {
   KeyUsagesExtension,
   X509Certificate,
 } from "@peculiar/x509";
-import { quorumKeyEncrypt, verifyCertificateChain, verifyCoseSign1Sig } from "@turnkey/crypto";
+import { quorumKeyEncrypt, verifyCertificateChain } from "@turnkey/crypto";
 import type { v1AppProof, v1BootProof } from "@turnkey/sdk-types";
+
+const ES384_RAW_SIGNATURE_LEN = 96;
+const COSE_SIGN1_CONTEXT_CBOR = new Uint8Array([
+  0x84, // array(4)
+  0x6a, // text(10) "Signature1"
+  0x53, 0x69, 0x67, 0x6e, 0x61, 0x74, 0x75, 0x72, 0x65, 0x31,
+]);
+const CBOR_EMPTY_BSTR = 0x40;
+
+function encodeCborBstrHeader(length: number): Uint8Array {
+  if (!Number.isSafeInteger(length) || length < 0 || length > 0xffff_ffff) {
+    throw new Error("CBOR byte string length out of range");
+  }
+  if (length < 24) {
+    return new Uint8Array([0x40 | length]);
+  }
+  if (length <= 0xff) {
+    return new Uint8Array([0x58, length]);
+  }
+  if (length <= 0xffff) {
+    return new Uint8Array([0x59, (length >>> 8) & 0xff, length & 0xff]);
+  }
+  return new Uint8Array([
+    0x5a,
+    (length >>> 24) & 0xff,
+    (length >>> 16) & 0xff,
+    (length >>> 8) & 0xff,
+    length & 0xff,
+  ]);
+}
+
+/** Encodes RFC 8152 COSE_Sign1 Sig_structure = ["Signature1", protected, b"", payload]. */
+export function encodeCoseSign1SigStructure(
+  protectedHeaders: Uint8Array,
+  payload: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  const protHdr = encodeCborBstrHeader(protectedHeaders.length);
+  const payloadHdr = encodeCborBstrHeader(payload.length);
+  const total =
+    COSE_SIGN1_CONTEXT_CBOR.length +
+    protHdr.length +
+    protectedHeaders.length +
+    1 +
+    payloadHdr.length +
+    payload.length;
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  out.set(COSE_SIGN1_CONTEXT_CBOR, offset);
+  offset += COSE_SIGN1_CONTEXT_CBOR.length;
+  out.set(protHdr, offset);
+  offset += protHdr.length;
+  out.set(protectedHeaders, offset);
+  offset += protectedHeaders.length;
+  out[offset++] = CBOR_EMPTY_BSTR;
+  out.set(payloadHdr, offset);
+  offset += payloadHdr.length;
+  out.set(payload, offset);
+  return out;
+}
+
+/**
+ * Verifies a Nitro COSE_Sign1 ES384 signature directly with WebCrypto rather
+ * than `@turnkey/crypto`'s `verifyCoseSign1Sig`, whose `import * as CBOR from
+ * "cbor-js"` breaks under native Node ESM.
+ */
+export async function verifyCoseSign1Es384(
+  coseSign1: CoseSign1,
+  leafCertDer: Uint8Array,
+): Promise<void> {
+  if (coseSign1.signature.length !== ES384_RAW_SIGNATURE_LEN) {
+    throw new Error("COSE_Sign1 ES384 signature must be 96 bytes");
+  }
+  const leafCert = new X509Certificate(new Uint8Array(leafCertDer));
+  const publicKey = await globalThis.crypto.subtle.importKey(
+    "spki",
+    leafCert.publicKey.rawData,
+    { name: "ECDSA", namedCurve: "P-384" },
+    false,
+    ["verify"],
+  );
+  const tbs = encodeCoseSign1SigStructure(coseSign1.protectedHeaders, coseSign1.payload);
+  const signature = new Uint8Array(new ArrayBuffer(coseSign1.signature.length));
+  signature.set(coseSign1.signature);
+  const valid = await globalThis.crypto.subtle.verify(
+    { name: "ECDSA", hash: { name: "SHA-384" } },
+    publicKey,
+    signature,
+    tbs,
+  );
+  if (!valid) {
+    throw new Error("COSE_Sign1 ES384 verification failed");
+  }
+}
 
 const AWS_NITRO_ROOT_CERT_PEM = `-----BEGIN CERTIFICATE-----
 MIICETCCAZagAwIBAgIRAPkxdWgbkK/hHUbMtOTn+FYwCgYIKoZIzj0EAwMwSTEL
@@ -72,10 +165,7 @@ export async function verifyTurnkeyAwsAttestation(
   for (const intermediate of cabundle.slice(1)) {
     assertCertValidAt(intermediate, attestationTimestampMs, true);
   }
-  await verifyCoseSign1Sig(
-    [coseSign1.protectedHeaders, new Uint8Array(0), coseSign1.payload, coseSign1.signature],
-    certificate,
-  );
+  await verifyCoseSign1Es384(coseSign1, certificate);
   await verifyCertificateChain(cabundle, AWS_NITRO_ROOT_CERT_PEM, certificate, timestampMs);
 }
 

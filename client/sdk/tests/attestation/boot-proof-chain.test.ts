@@ -11,7 +11,11 @@ import {
 } from "@peculiar/x509";
 import { describe, expect, it } from "vitest";
 import { verifyBootProof } from "../../src/attestation/boot-proof.js";
-import { assertCertValidAt } from "../../src/attestation/turnkey.js";
+import {
+  assertCertValidAt,
+  encodeCoseSign1SigStructure,
+  verifyCoseSign1Es384,
+} from "../../src/attestation/turnkey.js";
 import {
   appProof,
   bootProof,
@@ -97,5 +101,49 @@ describe("Boot Proof AWS Nitro chain", () => {
       keyUsages: KeyUsageFlags.digitalSignature,
     });
     expect(() => assertCertValidAt(noCertSignCa, startMs, true)).toThrow();
+  });
+
+  it("verifies COSE_Sign1 ES384 signatures natively without cbor-js ESM breakage", async () => {
+    const keys = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-384" },
+      true,
+      ["sign", "verify"],
+    );
+    const cert = await X509CertificateGenerator.createSelfSigned({
+      name: "CN=cose-es384-test",
+      keys,
+      signingAlgorithm: { name: "ECDSA", hash: "SHA-384" },
+      notBefore: new Date(Date.UTC(2025, 0, 1)),
+      notAfter: new Date(Date.UTC(2026, 0, 1)),
+    });
+    const leafDer = new Uint8Array(cert.rawData);
+    const protectedHeaders = new Uint8Array([0xa1, 0x01, 0x38, 0x22]); // {1: -35} (ES384)
+    const payload = new Uint8Array(300).fill(0xab);
+    const tbs = encodeCoseSign1SigStructure(protectedHeaders, payload);
+    const signature = new Uint8Array(
+      await crypto.subtle.sign(
+        { name: "ECDSA", hash: { name: "SHA-384" } },
+        keys.privateKey,
+        tbs,
+      ),
+    );
+    expect(signature.length).toBe(96);
+
+    await expect(
+      verifyCoseSign1Es384({ protectedHeaders, payload, signature }, leafDer),
+    ).resolves.toBeUndefined();
+
+    const tamperedPayload = new Uint8Array(payload);
+    tamperedPayload[0] = (tamperedPayload[0] ?? 0) ^ 0x01;
+    await expect(
+      verifyCoseSign1Es384({ protectedHeaders, payload: tamperedPayload, signature }, leafDer),
+    ).rejects.toThrow("COSE_Sign1 ES384 verification failed");
+
+    await expect(
+      verifyCoseSign1Es384(
+        { protectedHeaders, payload, signature: signature.slice(0, 64) },
+        leafDer,
+      ),
+    ).rejects.toThrow("96 bytes");
   });
 });

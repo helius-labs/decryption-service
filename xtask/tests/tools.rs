@@ -3,7 +3,21 @@
 use std::process::Command;
 use std::time::Duration;
 
-use crate::tools::{capture_check, wait_for_check};
+use crate::tools::{capture_check, tvc_non_interactive, wait_for_check};
+
+#[test]
+fn tvc_non_interactive_places_flag_before_subcommand_and_option_values() {
+    let mut cmd = tvc_non_interactive(&["deploy", "create", "--config-file"]);
+    cmd.arg("/tmp/descriptor.json");
+    assert_eq!(cmd.get_program(), "tvc");
+    assert!(cmd.get_args().eq([
+        "--non-interactive",
+        "deploy",
+        "create",
+        "--config-file",
+        "/tmp/descriptor.json",
+    ]));
+}
 
 #[test]
 fn a_timed_out_release_check_is_killed_and_reaped() {
