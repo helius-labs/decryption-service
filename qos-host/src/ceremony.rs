@@ -146,9 +146,40 @@ pub fn build_manifest(params: ManifestBuildParams) -> Result<ManifestV2> {
         total
     );
     ensure!(
+        !params.namespace.trim().is_empty(),
+        "namespace must be non-empty"
+    );
+    ensure!(
         matches!(params.network.as_str(), "devnet" | "mainnet"),
         "network must be devnet or mainnet, got {:?}",
         params.network
+    );
+    ensure!(
+        params.security_domain_id.len() == 64
+            && params
+                .security_domain_id
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "security_domain_id must be 64 lowercase hex characters, got {:?}",
+        params.security_domain_id
+    );
+    ensure!(
+        !params.release_id.trim().is_empty(),
+        "release_id must be non-empty"
+    );
+    ensure!(
+        !params.quorum_key_id.trim().is_empty(),
+        "quorum_key_id must be non-empty"
+    );
+    ensure!(
+        params.quorum_key_epoch >= 1,
+        "quorum_key_epoch must be >= 1, got {}",
+        params.quorum_key_epoch
+    );
+    ensure!(
+        params.iam_role_arn.starts_with("arn:"),
+        "iam_role_arn must be an AWS IAM role ARN starting with \"arn:\", got {:?}",
+        params.iam_role_arn
     );
     ensure!(
         params.quorum_public_key.len() == QOS_P256_PUBLIC_LEN,
@@ -306,4 +337,76 @@ fn load_operator_pair(operator_key: &OperatorPrivateKeyFile) -> Result<P256Pair>
         .map_err(|_| anyhow::anyhow!("operator seed must be {MASTER_SEED_LEN} bytes"))?;
     let seed = Zeroizing::new(arr);
     P256Pair::from_master_seed(&seed).map_err(|e| anyhow::anyhow!("load operator P256Pair: {e:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_params() -> ManifestBuildParams {
+        let k1 = generate_operator_key("op-1".to_owned()).unwrap();
+        let k2 = generate_operator_key("op-2".to_owned()).unwrap();
+        let op1 = OperatorPublicRecord {
+            alias: k1.alias,
+            public_key_hex: k1.public_key_hex,
+        };
+        let op2 = OperatorPublicRecord {
+            alias: k2.alias,
+            public_key_hex: k2.public_key_hex,
+        };
+        let (quorum_hex, _) = split_new_quorum_seed(&[op1.clone(), op2.clone()], 2).unwrap();
+        ManifestBuildParams {
+            namespace: "zolana-devnet".to_owned(),
+            nonce: 1,
+            quorum_public_key: hex::decode(quorum_hex).unwrap(),
+            operators: vec![op1, op2],
+            threshold: 2,
+            pivot_bytes: b"pivot".to_vec(),
+            pcr0: [1u8; 48],
+            pcr1: [2u8; 48],
+            pcr2: [3u8; 48],
+            iam_role_arn: "arn:aws:iam::123456789012:role/qos-node".to_owned(),
+            aws_root_certificate_der: vec![0x30, 0x82],
+            qos_commit: "d5ba738afca275c447f39dc261e1be6e3b80328f".to_owned(),
+            app_port: 3000,
+            network: "devnet".to_owned(),
+            security_domain_id: "ab".repeat(32),
+            release_id: "v1".to_owned(),
+            quorum_key_id: "quorum-1".to_owned(),
+            quorum_key_epoch: 1,
+        }
+    }
+
+    #[test]
+    fn build_manifest_rejects_malformed_decryption_service_args() {
+        assert!(build_manifest(valid_params()).is_ok());
+
+        let mut bad = valid_params();
+        bad.security_domain_id = "not-hex".to_owned();
+        assert!(build_manifest(bad).is_err());
+
+        let mut bad = valid_params();
+        bad.security_domain_id = "AB".repeat(32);
+        assert!(build_manifest(bad).is_err());
+
+        let mut bad = valid_params();
+        bad.release_id = "  ".to_owned();
+        assert!(build_manifest(bad).is_err());
+
+        let mut bad = valid_params();
+        bad.quorum_key_id = String::new();
+        assert!(build_manifest(bad).is_err());
+
+        let mut bad = valid_params();
+        bad.quorum_key_epoch = 0;
+        assert!(build_manifest(bad).is_err());
+
+        let mut bad = valid_params();
+        bad.iam_role_arn = "not-an-arn".to_owned();
+        assert!(build_manifest(bad).is_err());
+
+        let mut bad = valid_params();
+        bad.namespace = " ".to_owned();
+        assert!(build_manifest(bad).is_err());
+    }
 }
