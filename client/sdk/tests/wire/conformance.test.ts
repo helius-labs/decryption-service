@@ -11,6 +11,9 @@ import { decodeLowerHex, encodeLowerHex } from "../../src/wire/hex.js";
 import { parseStrictJson } from "../../src/wire/json.js";
 import { resultDigest } from "../../src/wire/digest.js";
 import {
+  DEFAULT_DEVNET_POLICY_URL,
+  DEFAULT_MAINNET_POLICY_URL,
+  DEFAULT_POLICY_CDN_ORIGIN,
   MAX_ENCRYPTED_REQUEST_BYTES,
   MAX_ENCRYPTED_RESPONSE_BYTES,
   NOTES_PER_SIGNATURE,
@@ -461,5 +464,13 @@ describe("QOS live manifest PCR commitment", () => {
     ).toBe(
       "d19443155765a0795affb170c1e13a2360ea38202a5fa703950261f3d0a0c2321dd0ae2b8d7c9d1798d6898b1e25a94c"
     );
+  });
+});
+
+describe("default policy CDN URLs", () => {
+  it("matches the canonical CloudFront distribution and paths", () => {
+    expect(DEFAULT_POLICY_CDN_ORIGIN).toBe("https://d3gbdb0egjwcw9.cloudfront.net");
+    expect(DEFAULT_DEVNET_POLICY_URL).toBe(`${DEFAULT_POLICY_CDN_ORIGIN}/spr-tvc/devnet.json`);
+    expect(DEFAULT_MAINNET_POLICY_URL).toBe(`${DEFAULT_POLICY_CDN_ORIGIN}/spr-tvc/mainnet.json`);
   });
 });

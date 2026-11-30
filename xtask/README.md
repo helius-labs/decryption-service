@@ -172,10 +172,19 @@ cargo xtask policy assemble policy-proposal.json release-1.sig.json release-2.si
 - Verifies proposal digest, fragment bindings, distinct threshold signatures,
   `MainnetTrust` bounds, strict monotonicity, and (with `--verify-live`) live
   enclave compatibility.
-- Upload `mainnet-policy.json` to the static public HTTPS policy CDN (S3 +
-  CloudFront or Cloudflare R2) with:
-  - `Content-Type: application/json`
-  - `Cache-Control: public, max-age=300`
+- Upload `mainnet-policy.json` to the static public HTTPS policy CDN
+  (`https://d3gbdb0egjwcw9.cloudfront.net/spr-tvc/mainnet.json`, backed by
+  `s3://zolana-proving-keys/spr-tvc/` in `helius-labs/zolana-infra`):
+
+  ```sh
+  aws s3 cp mainnet-policy.json s3://zolana-proving-keys/spr-tvc/mainnet.json \
+    --content-type application/json \
+    --cache-control "public, max-age=300"
+  ```
+
+  For urgent revocations, pass `--cache-control "no-cache"` (CloudFront's
+  `zolana-spr-tvc-policy` cache policy uses `min_ttl = 0` and respects origin
+  `Cache-Control`).
 - Pass `--write-bundled-fallback` when also archiving the signed policy into
   `client/sdk/releases/mainnet.json` for future SDK releases.
 

@@ -31,6 +31,10 @@ pub use policy::{
     DynamicPolicyConfig, DEFAULT_POLICY_CACHE_TTL_MS, DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
 };
 pub use service::{DecryptionClient, Note, ServiceKeys, SignViewGrant};
+pub use spr_tvc_wire::constants::{
+    default_policy_url, DEFAULT_DEVNET_POLICY_URL, DEFAULT_MAINNET_POLICY_URL,
+    DEFAULT_POLICY_CDN_ORIGIN,
+};
 pub use spr_tvc_wire::decryption_service::ViewGrant;
 pub use transport::{ReqwestTransport, Transport};
 

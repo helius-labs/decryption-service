@@ -12,6 +12,10 @@ pub mod error;
 pub mod release;
 pub mod types;
 
+pub use constants::{
+    default_policy_url, DEFAULT_DEVNET_POLICY_URL, DEFAULT_MAINNET_POLICY_URL,
+    DEFAULT_POLICY_CDN_ORIGIN,
+};
 pub use error::{ErrorCode, TvcError};
 pub use release::{
     check_policy_monotonicity, policy_signing_digest, sign_release_policy,

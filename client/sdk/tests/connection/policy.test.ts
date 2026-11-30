@@ -13,11 +13,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { checkPolicyMonotonicity, policySigningDigest } from "../../src/attestation/release-policy.js";
 import { createDecryptionService } from "../../src/client/decryption.js";
-import { createPolicyStore, requireHttpsPolicyUrl } from "../../src/connection/policy.js";
+import { createPolicyStore, defaultPolicyUrl, requireHttpsPolicyUrl } from "../../src/connection/policy.js";
 import { signP256Message, signP256Prehash } from "../../src/crypto/p256.js";
 import { qosDecrypt, qosEncrypt } from "../../src/crypto/qos.js";
 import {
   API_VERSION,
+  DEFAULT_DEVNET_POLICY_URL,
+  DEFAULT_MAINNET_POLICY_URL,
   MAX_ENCRYPTED_REQUEST_BYTES,
   MAX_RELEASE_POLICY_BYTES,
   TVC_APP_PROOF_SCHEME,
@@ -136,6 +138,18 @@ describe("policy URL validation", () => {
     }
     expect(requireHttpsPolicyUrl(new URL("https://cdn.example/spr-tvc/mainnet.json?v=1")).href)
       .toBe("https://cdn.example/spr-tvc/mainnet.json?v=1");
+  });
+
+  it("derives valid canonical default CDN URLs per network and returns fresh URL instances", () => {
+    const devnetA = defaultPolicyUrl("devnet");
+    const devnetB = defaultPolicyUrl("devnet");
+    const mainnet = defaultPolicyUrl("mainnet");
+    expect(devnetA).not.toBe(devnetB);
+    expect(requireHttpsPolicyUrl(devnetA).href).toBe(DEFAULT_DEVNET_POLICY_URL);
+    expect(requireHttpsPolicyUrl(mainnet).href).toBe(DEFAULT_MAINNET_POLICY_URL);
+    expect(() => defaultPolicyUrl("testnet" as Network)).toThrow(
+      expect.objectContaining({ code: "UnknownNetwork" }),
+    );
   });
 
   it("refuses negative, non-integer, or non-finite cache TTL and cooldown settings", () => {

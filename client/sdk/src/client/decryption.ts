@@ -4,7 +4,7 @@ import { getAddressEncoder, type Address, type MessagePartialSigner } from "@sol
 
 import type { BootProofResolver, EnclaveBackend } from "../connection/backend.js";
 import type { DecryptionServiceTransport } from "../connection/http.js";
-import { createPolicyStore, requireHttpsPolicyUrl } from "../connection/policy.js";
+import { createPolicyStore, defaultPolicyUrl, requireHttpsPolicyUrl } from "../connection/policy.js";
 import { requestScope, type DecryptionServiceRequestOptions } from "../connection/request.js";
 import { createDecryptionServiceSession, type DecryptionServiceSession } from "../connection/session.js";
 import {
@@ -42,10 +42,12 @@ type ServiceOptions = {
   /** Mainnet uses only the policy from an override. The SDK pins its own trust anchors. */
   readonly release?: ReleaseTrust;
   /**
-   * Optional static HTTPS URL serving a `SignedReleasePolicy` JSON document (e.g. CloudFront/R2).
+   * Static HTTPS URL serving a `SignedReleasePolicy` JSON document (e.g. CloudFront/R2).
+   * Defaults to `defaultPolicyUrl(network)` when `release` is omitted; pass `null` to
+   * disable CDN fetching and rely solely on the bundled/supplied release.
    * Never receives `x-api-key`, rejects redirects, and caps responses at 64 KiB.
    */
-  readonly policyUrl?: URL;
+  readonly policyUrl?: URL | null;
   /** Optional CDN policy cache TTL in milliseconds (default 5 minutes). */
   readonly policyCacheTtlMs?: number;
   /** Optional cooldown in milliseconds between reactive refreshes on Boot Proof mismatch (default 10s). */
@@ -247,7 +249,14 @@ function createClient(
 ): DecryptionService {
   const network = requireNetwork(config.network);
   const { nowMs, transport, requestTimeoutMs } = config;
-  const policyUrl = config.policyUrl ? requireHttpsPolicyUrl(config.policyUrl) : undefined;
+  const policyUrl =
+    config.policyUrl === null
+      ? undefined
+      : config.policyUrl !== undefined
+        ? requireHttpsPolicyUrl(config.policyUrl)
+        : config.release === undefined
+          ? defaultPolicyUrl(network)
+          : undefined;
   const trust = connectionTrust(network, config.release, policyUrl !== undefined);
   const effectiveNowMs = network === "devnet" && nowMs !== undefined ? nowMs : undefined;
   const policyStore = createPolicyStore({

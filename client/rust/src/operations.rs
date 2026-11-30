@@ -50,6 +50,12 @@ impl OperationsConfig {
         self
     }
 
+    /// Configures the canonical static HTTPS policy CDN URL for `network`.
+    pub fn with_default_policy(mut self, network: Network) -> Self {
+        self.policy = Some(DynamicPolicyConfig::for_network(network));
+        self
+    }
+
     pub fn with_dynamic_policy(mut self, policy: DynamicPolicyConfig) -> Self {
         self.policy = Some(policy);
         self
@@ -74,14 +80,18 @@ impl<T: Transport> OperationsClient<T> {
         Self::connect_with_clock(network, config, Some(release), authorities, transport, None)
     }
 
-    /// Connects with an optional bundled fallback policy and a configured `config.policy` URL.
+    /// Connects with an optional bundled fallback policy and a dynamic policy CDN source
+    /// (defaults to `default_policy_url(network)` when `config.policy` is `None`).
     pub fn connect_dynamic(
         network: Network,
-        config: OperationsConfig,
+        mut config: OperationsConfig,
         fallback_release: Option<SignedReleasePolicy>,
         authorities: PinnedReleaseAuthorities,
         transport: T,
     ) -> Result<Self, ClientError> {
+        if config.policy.is_none() {
+            config.policy = Some(DynamicPolicyConfig::for_network(network));
+        }
         Self::connect_with_clock(
             network,
             config,

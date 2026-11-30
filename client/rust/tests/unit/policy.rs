@@ -595,3 +595,12 @@ fn cdn_429_rate_limit_falls_back_to_unexpired_policy_and_fails_closed_at_expiry(
         })
     ));
 }
+
+#[test]
+fn dynamic_policy_for_network_uses_valid_canonical_cdn_urls() {
+    for network in [Network::Devnet, Network::Mainnet] {
+        let cfg = DynamicPolicyConfig::for_network(network);
+        assert_eq!(cfg.policy_url, spr_tvc_wire::default_policy_url(network));
+        require_https_policy_url(&cfg.policy_url).unwrap();
+    }
+}
