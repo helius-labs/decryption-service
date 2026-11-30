@@ -1,21 +1,12 @@
-//! Production async HTTP/1.1 data-plane reverse proxy into the Nitro enclave
+//! Minimal async HTTP/1.1 data-plane reverse proxy into the Nitro enclave
 //! (`AF_VSOCK` on Linux or TCP loopback in dev/tests), replacing `socat`.
-//!
-//! Enforces:
-//! - Readiness gating on `/health`: returns 503 until the enclave is both
-//!   `QuorumKeyProvisioned` (verified Boot Proof cached) AND the enclave app
-//!   responds 200 to `/health`
-//! - Bounded in-flight concurrency (`Semaphore`)
-//! - Per-request timeout
-//! - Request and response body size caps
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -29,7 +20,9 @@ use tokio::sync::Semaphore;
 
 use crate::server::HostState;
 
-/// Where the enclave's HTTP application (`spr-tvc-decryption-service`) listens.
+const JSON: HeaderValue = HeaderValue::from_static("application/json");
+const MAX_PING_BODY_BYTES: usize = 4_096;
+
 #[derive(Debug, Clone)]
 pub enum AppUpstream {
     #[cfg(target_os = "linux")]
@@ -66,8 +59,6 @@ impl AppProxyState {
     }
 }
 
-const MAX_PING_BODY_BYTES: usize = 4_096;
-
 pub fn router(state: Arc<AppProxyState>) -> Router {
     let body_limit = state.config.max_request_bytes;
     Router::new()
@@ -79,22 +70,13 @@ pub fn router(state: Arc<AppProxyState>) -> Router {
         .with_state(state)
 }
 
-/// Readiness probe for the ALB target group:
-/// returns 200 ONLY when a verified Boot Proof is cached (enclave is
-/// `QuorumKeyProvisioned`) AND the enclave app `/health` responds 200.
+/// Readiness probe for ALB: 200 ONLY when a verified Boot Proof is cached AND
+/// the enclave app `/health` responds 2xx.
 async fn health(State(state): State<Arc<AppProxyState>>) -> Response {
     if !state.host.is_ready() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            )],
-            r#"{"status":"not_provisioned"}"#,
-        )
-            .into_response();
+        return json_503(r#"{"status":"not_provisioned"}"#);
     }
-    match forward_request(
+    match forward(
         &state.config,
         Method::GET,
         "/health",
@@ -103,38 +85,31 @@ async fn health(State(state): State<Arc<AppProxyState>>) -> Response {
     )
     .await
     {
-        Ok((status, content_type, body)) if status.is_success() => {
-            (status, [(header::CONTENT_TYPE, content_type)], body).into_response()
+        Ok((status, ct, body)) if status.is_success() => {
+            (status, [(header::CONTENT_TYPE, ct)], body).into_response()
         }
         Ok((status, _, _)) => {
             tracing::warn!(%status, "enclave app /health returned non-2xx");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                )],
-                r#"{"status":"enclave_unhealthy"}"#,
-            )
-                .into_response()
+            json_503(r#"{"status":"enclave_unhealthy"}"#)
         }
         Err(error) => {
             tracing::warn!(%error, "enclave app /health check failed");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                )],
-                r#"{"status":"enclave_unreachable"}"#,
-            )
-                .into_response()
+            json_503(r#"{"status":"enclave_unreachable"}"#)
         }
     }
 }
 
+fn json_503(body: &'static str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CONTENT_TYPE, JSON)],
+        body,
+    )
+        .into_response()
+}
+
 async fn proxy_get_info(State(state): State<Arc<AppProxyState>>, headers: HeaderMap) -> Response {
-    proxy_checked(state, Method::GET, "/v1/info", headers, Bytes::new(), 0).await
+    proxy(state, Method::GET, "/v1/info", headers, Bytes::new(), 0).await
 }
 
 async fn proxy_post_ping(
@@ -143,7 +118,7 @@ async fn proxy_post_ping(
     body: Bytes,
 ) -> Response {
     let limit = state.config.max_request_bytes.min(MAX_PING_BODY_BYTES);
-    proxy_checked(state, Method::POST, "/v1/ping", headers, body, limit).await
+    proxy(state, Method::POST, "/v1/ping", headers, body, limit).await
 }
 
 async fn proxy_post_operations(
@@ -152,10 +127,10 @@ async fn proxy_post_operations(
     body: Bytes,
 ) -> Response {
     let limit = state.config.max_request_bytes;
-    proxy_checked(state, Method::POST, "/v1/operations", headers, body, limit).await
+    proxy(state, Method::POST, "/v1/operations", headers, body, limit).await
 }
 
-async fn proxy_checked(
+async fn proxy(
     state: Arc<AppProxyState>,
     method: Method,
     path: &str,
@@ -174,9 +149,9 @@ async fn proxy_checked(
     if body.len() > max_body_bytes {
         return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
     }
-    match forward_request(&state.config, method, path, headers, body).await {
-        Ok((status, content_type, resp_body)) => {
-            (status, [(header::CONTENT_TYPE, content_type)], resp_body).into_response()
+    match forward(&state.config, method, path, headers, body).await {
+        Ok((status, ct, resp_body)) => {
+            (status, [(header::CONTENT_TYPE, ct)], resp_body).into_response()
         }
         Err(error) => {
             tracing::warn!(path, %error, "upstream enclave proxy error");
@@ -185,7 +160,7 @@ async fn proxy_checked(
     }
 }
 
-async fn forward_request(
+async fn forward(
     config: &AppProxyConfig,
     method: Method,
     path: &str,
@@ -198,15 +173,14 @@ async fn forward_request(
             .uri(path)
             .header(header::HOST, "enclave.internal")
             .header(header::CONNECTION, "close");
-        if let Some(ct) = in_headers.get(header::CONTENT_TYPE) {
-            req_builder = req_builder.header(header::CONTENT_TYPE, ct.clone());
-        }
-        if let Some(accept) = in_headers.get(header::ACCEPT) {
-            req_builder = req_builder.header(header::ACCEPT, accept.clone());
+        for name in [header::CONTENT_TYPE, header::ACCEPT] {
+            if let Some(val) = in_headers.get(&name) {
+                req_builder = req_builder.header(name, val.clone());
+            }
         }
         let req = req_builder
             .body(Full::new(body))
-            .context("build upstream HTTP request")?;
+            .context("build upstream request")?;
 
         let response = match &config.upstream {
             #[cfg(target_os = "linux")]
@@ -230,17 +204,15 @@ async fn forward_request(
             .headers()
             .get(header::CONTENT_TYPE)
             .cloned()
-            .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+            .unwrap_or(JSON);
 
-        // Stream response with strict byte cap to prevent OOM.
         let mut collected = Vec::new();
         let mut body_stream = response.into_body();
         while let Some(frame) = body_stream.frame().await {
-            let frame = frame.context("read upstream HTTP body frame")?;
-            if let Ok(chunk) = frame.into_data() {
+            if let Ok(chunk) = frame.context("read upstream body")?.into_data() {
                 if collected.len().saturating_add(chunk.len()) > config.max_response_bytes {
-                    anyhow::bail!(
-                        "enclave response exceeded max_response_bytes ({})",
+                    bail!(
+                        "enclave response exceeded {} bytes",
                         config.max_response_bytes
                     );
                 }
@@ -264,7 +236,7 @@ where
 {
     let (mut sender, conn) = http1::handshake(io)
         .await
-        .context("HTTP/1.1 handshake with enclave failed")?;
+        .context("HTTP/1.1 handshake failed")?;
     tokio::spawn(async move {
         if let Err(error) = conn.await {
             tracing::debug!(%error, "enclave HTTP/1.1 connection closed");
@@ -273,10 +245,5 @@ where
     sender
         .send_request(req)
         .await
-        .context("send HTTP/1.1 request to enclave")
-}
-
-/// Helper for tests using axum `Router` without needing to construct `Body` manually.
-pub fn empty_body() -> Body {
-    Body::empty()
+        .context("send HTTP/1.1 request")
 }

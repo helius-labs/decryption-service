@@ -1,18 +1,6 @@
 //! Separated HTTP servers for `spr-qos-hostd`:
-//!
-//! 1. **Boot Proof Router (`boot_proof_router`)** — read-only, gateway-facing:
-//!    - `GET /health` (returns 503 until a verified live Boot Proof is cached)
-//!    - `GET /internal/boot-proof`
-//!    - `GET /internal/boot-proof/{ephemeral_key_hex}` (falls back to single-hop
-//!      verified peer lookup on local miss so multi-node ALBs work seamlessly)
-//!
-//!    **Never** exposes enclave control operations (`BootStandard`, `ExportKey`, etc.).
-//!
-//! 2. **Control Plane Router (`control_router`)** — internal-only (SG-self or Unix socket):
-//!    - `GET /control/status`
-//!    - `POST /control/message`
-//!
-//!    Requires mandatory constant-time bearer auth on TCP.
+//! - `boot_proof_router` (:3001): read-only, gateway-facing (`/health`, `/internal/boot-proof[/{key}]`).
+//! - `control_router` (:3002): internal-only (`/control/status`, `/control/message`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,7 +15,6 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use qos_core::protocol::ProtocolPhase;
 use qos_core::protocol::msg::ProtocolMsg;
-use qos_core::protocol::services::boot::manifest::VersionedManifestEnvelope;
 use qos_nsm::types::NsmResponse;
 use serde::{Deserialize, Serialize};
 use spr_tvc_wire::constants::QOS_P256_PUBLIC_LEN;
@@ -37,14 +24,12 @@ use crate::attestation::{
     WireBootProof, is_lower_hex, validate_production_manifest, verify_live_boot_proof,
     verify_wire_boot_proof,
 };
-use crate::transport::{MAX_CONTROL_REQUEST_BYTES, QosControlTransport};
+use crate::transport::{ControlClient, MAX_CONTROL_REQUEST_BYTES};
 
 const EPHEMERAL_KEY_HEX_LEN: usize = QOS_P256_PUBLIC_LEN * 2;
 const MAX_BOOT_PROOF_CACHE: usize = 256;
 const NO_FORWARD_HEADER: &str = "x-qos-no-forward";
-const PEER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Status returned by `GET /control/status` for peer discovery and monitoring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlStatus {
@@ -52,41 +37,45 @@ pub struct ControlStatus {
     pub provisioned: bool,
     pub boot_proof_cached: bool,
     pub active_ephemeral_key_hex: Option<String>,
-    pub manifest_nonce: Option<u32>,
+}
+
+#[derive(Default)]
+struct BootProofStore {
+    active_key: Option<String>,
+    proofs: HashMap<String, WireBootProof>,
+}
+
+impl BootProofStore {
+    fn insert(&mut self, proof: WireBootProof, make_active: bool) {
+        if make_active {
+            self.active_key = Some(proof.ephemeral_public_key_hex.clone());
+        }
+        if self.proofs.len() >= MAX_BOOT_PROOF_CACHE
+            && !self.proofs.contains_key(&proof.ephemeral_public_key_hex)
+        {
+            let active = self.active_key.clone();
+            self.proofs
+                .retain(|k, _| active.as_deref().is_some_and(|a| k == a));
+        }
+        self.proofs
+            .insert(proof.ephemeral_public_key_hex.clone(), proof);
+    }
 }
 
 pub struct HostState {
-    transport: Arc<dyn QosControlTransport>,
+    control: ControlClient,
     root_ca_der: Vec<u8>,
     boot_proof_auth: Option<String>,
     control_auth: Option<String>,
     peer_boot_proof_urls: Vec<String>,
     peer_boot_proof_file: Option<PathBuf>,
     peer_http: reqwest::Client,
-    manifest: RwLock<Option<VersionedManifestEnvelope>>,
-    active_key_hex: RwLock<Option<String>>,
-    boot_proofs: RwLock<HashMap<String, WireBootProof>>,
+    store: RwLock<BootProofStore>,
 }
 
 impl HostState {
-    pub fn new(
-        transport: Arc<dyn QosControlTransport>,
-        root_ca_der: Vec<u8>,
-        boot_proof_auth: Option<String>,
-        control_auth: Option<String>,
-    ) -> Arc<Self> {
-        Self::with_peers(
-            transport,
-            root_ca_der,
-            boot_proof_auth,
-            control_auth,
-            Vec::new(),
-            None,
-        )
-    }
-
     pub fn with_peers(
-        transport: Arc<dyn QosControlTransport>,
+        control: ControlClient,
         root_ca_der: Vec<u8>,
         boot_proof_auth: Option<String>,
         control_auth: Option<String>,
@@ -96,54 +85,32 @@ impl HostState {
         let peer_http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
-            .timeout(PEER_LOOKUP_TIMEOUT)
+            .timeout(Duration::from_secs(3))
             .build()
             .expect("build peer boot-proof HTTP client");
         Arc::new(Self {
-            transport,
+            control,
             root_ca_der,
             boot_proof_auth,
             control_auth,
             peer_boot_proof_urls,
             peer_boot_proof_file,
             peer_http,
-            manifest: RwLock::new(None),
-            active_key_hex: RwLock::new(None),
-            boot_proofs: RwLock::new(HashMap::new()),
+            store: RwLock::new(BootProofStore::default()),
         })
     }
 
-    /// True once this host holds a verified live `WireBootProof` for the running enclave.
     pub fn is_ready(&self) -> bool {
-        self.active_key_hex
-            .read()
-            .expect("active_key_hex lock")
-            .is_some()
+        self.store.read().expect("store lock").active_key.is_some()
     }
 
-    pub fn active_ephemeral_key_hex(&self) -> Option<String> {
-        self.active_key_hex
-            .read()
-            .expect("active_key_hex lock")
-            .clone()
-    }
-
-    pub fn set_manifest(&self, envelope: VersionedManifestEnvelope) {
-        *self.manifest.write().expect("manifest lock") = Some(envelope);
-    }
-
-    /// Synchronize in-memory readiness with the enclave's live `ProtocolPhase`.
-    ///
-    /// - If the enclave is `QuorumKeyProvisioned` and no live Boot Proof is cached
-    ///   (e.g., after `spr-qos-hostd` restarts or after manual `ProvisionShare`),
-    ///   fetches, verifies, and caches the live Boot Proof automatically.
-    /// - If the enclave is no longer `QuorumKeyProvisioned` (e.g., enclave reset),
-    ///   clears `active_key_hex` so `/health` immediately flips to 503.
+    /// Synchronizes readiness with the enclave: auto-hydrates the verified live
+    /// Boot Proof once `QuorumKeyProvisioned`, or clears readiness on reset.
     pub async fn sync_readiness(&self) -> Result<bool> {
-        let resp = self.transport.send(ProtocolMsg::StatusRequest).await?;
-        let phase = match resp {
-            ProtocolMsg::StatusResponse(phase) => phase,
-            other => bail!("unexpected StatusResponse: {other:?}"),
+        let ProtocolMsg::StatusResponse(phase) =
+            self.control.send(ProtocolMsg::StatusRequest).await?
+        else {
+            bail!("unexpected StatusResponse");
         };
         if matches!(phase, ProtocolPhase::QuorumKeyProvisioned) {
             if !self.is_ready() {
@@ -151,115 +118,82 @@ impl HostState {
             }
             Ok(true)
         } else {
-            *self.active_key_hex.write().expect("active_key_hex lock") = None;
+            self.store.write().expect("store lock").active_key = None;
             Ok(false)
         }
     }
 
-    /// Send a QOS `ProtocolMsg` to the enclave control socket, validating and
-    /// capturing the manifest on `BootStandardRequest` / `BootKeyForwardRequest`.
+    /// Sends a control message to the enclave, validating any production manifest first.
     pub async fn send_control(&self, msg: ProtocolMsg) -> Result<ProtocolMsg> {
-        let pending_manifest = match &msg {
-            ProtocolMsg::BootStandardRequest {
-                manifest_envelope, ..
-            }
-            | ProtocolMsg::BootKeyForwardRequest {
-                manifest_envelope, ..
-            } => {
-                validate_production_manifest(manifest_envelope)?;
-                Some((**manifest_envelope).clone())
-            }
-            _ => None,
-        };
-
-        let resp = self.transport.send(msg).await?;
-        if let Some(env) = pending_manifest
-            && matches!(
-                resp,
-                ProtocolMsg::BootStandardResponse { .. }
-                    | ProtocolMsg::BootKeyForwardResponse { .. }
-            )
-        {
-            self.set_manifest(env);
+        if let ProtocolMsg::BootStandardRequest {
+            manifest_envelope, ..
         }
-        Ok(resp)
+        | ProtocolMsg::BootKeyForwardRequest {
+            manifest_envelope, ..
+        } = &msg
+        {
+            validate_production_manifest(manifest_envelope)?;
+        }
+        self.control.send(msg).await
     }
 
-    /// Query `LiveAttestationDocRequest`, verify against the pinned Nitro root CA
-    /// (`AWS Nitro Root G1` in production) and the enclave's `ManifestEnvelopeV2`,
-    /// cache, and return the verified 3-field `WireBootProof`.
-    ///
-    /// Stateless across `spr-qos-hostd` restarts because QOS returns the active
-    /// `manifest_envelope` directly inside `LiveAttestationDocResponse`.
+    /// Fetches, verifies against `root_ca_der`, and caches this enclave's live Boot Proof.
     pub async fn fetch_and_cache_live_boot_proof(&self) -> Result<WireBootProof> {
         let resp = self
-            .transport
+            .control
             .send(ProtocolMsg::LiveAttestationDocRequest)
             .await?;
-        let (doc_der, envelope) = match resp {
-            ProtocolMsg::LiveAttestationDocResponse {
-                nsm_response: NsmResponse::Attestation { document },
-                manifest_envelope: Some(envelope),
-            } => (document, *envelope),
-            other => bail!("unexpected LiveAttestationDocResponse: {other:?}"),
+        let ProtocolMsg::LiveAttestationDocResponse {
+            nsm_response: NsmResponse::Attestation { document },
+            manifest_envelope: Some(envelope),
+        } = resp
+        else {
+            bail!("unexpected LiveAttestationDocResponse: {resp:?}");
         };
-        let proof = verify_live_boot_proof(&doc_der, &envelope, &self.root_ca_der)?;
-        self.set_manifest(envelope);
-        *self.active_key_hex.write().expect("active_key_hex lock") =
-            Some(proof.ephemeral_public_key_hex.clone());
-        self.insert_cached_boot_proof(proof.clone());
+        let proof = verify_live_boot_proof(&document, &envelope, &self.root_ca_der)?;
+        self.store
+            .write()
+            .expect("store lock")
+            .insert(proof.clone(), true);
         Ok(proof)
     }
 
-    fn insert_cached_boot_proof(&self, proof: WireBootProof) {
-        let active = self.active_ephemeral_key_hex();
-        let mut cache = self.boot_proofs.write().expect("boot_proofs lock");
-        if cache.len() >= MAX_BOOT_PROOF_CACHE
-            && !cache.contains_key(&proof.ephemeral_public_key_hex)
-        {
-            // Evict peer entries while always retaining this host's own active proof.
-            if let Some(active_key) = active {
-                cache.retain(|k, _| k == &active_key);
-            } else {
-                cache.clear();
-            }
-        }
-        cache.insert(proof.ephemeral_public_key_hex.clone(), proof);
+    fn current_boot_proof(&self) -> Option<WireBootProof> {
+        let store = self.store.read().expect("store lock");
+        store
+            .active_key
+            .as_deref()
+            .and_then(|k| store.proofs.get(k))
+            .cloned()
     }
 
-    pub fn cached_boot_proof(&self, key_hex: &str) -> Option<WireBootProof> {
-        self.boot_proofs
+    fn cached_boot_proof(&self, key_hex: &str) -> Option<WireBootProof> {
+        self.store
             .read()
-            .expect("boot_proofs lock")
+            .expect("store lock")
+            .proofs
             .get(key_hex)
             .cloned()
     }
 
-    pub fn current_boot_proof(&self) -> Option<WireBootProof> {
-        let key = self.active_ephemeral_key_hex()?;
-        self.cached_boot_proof(&key)
-    }
-
-    fn resolve_peer_boot_proof_urls(&self) -> Vec<String> {
+    fn peer_urls(&self) -> Vec<String> {
         let mut peers = self.peer_boot_proof_urls.clone();
         if let Some(path) = &self.peer_boot_proof_file
             && let Ok(raw) = std::fs::read_to_string(path)
         {
-            for line in raw.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                    peers.push(trimmed.to_owned());
-                }
-            }
+            peers.extend(
+                raw.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(str::to_owned),
+            );
         }
         peers
     }
 
-    /// Single-hop peer lookup on local cache miss for multi-node ALB deployments.
-    /// Every peer response is cryptographically verified against `root_ca_der`
-    /// before being cached or returned.
-    async fn lookup_boot_proof_from_peers(&self, key_hex: &str) -> Option<WireBootProof> {
-        let peers = self.resolve_peer_boot_proof_urls();
+    /// Single-hop verified peer lookup on local miss for multi-node ALB deployments.
+    async fn lookup_peer_boot_proof(&self, key_hex: &str) -> Option<WireBootProof> {
+        let peers = self.peer_urls();
         if peers.is_empty() {
             return None;
         }
@@ -289,7 +223,10 @@ impl HostState {
         while let Some(res) = set.join_next().await {
             if let Ok(Some(verified)) = res {
                 set.abort_all();
-                self.insert_cached_boot_proof(verified.clone());
+                self.store
+                    .write()
+                    .expect("store lock")
+                    .insert(verified.clone(), false);
                 return Some(verified);
             }
         }
@@ -297,30 +234,21 @@ impl HostState {
     }
 
     pub async fn status(&self) -> Result<ControlStatus> {
-        let resp = self.transport.send(ProtocolMsg::StatusRequest).await?;
-        let phase = match resp {
-            ProtocolMsg::StatusResponse(phase) => phase,
-            other => bail!("unexpected StatusResponse: {other:?}"),
+        let ProtocolMsg::StatusResponse(phase) =
+            self.control.send(ProtocolMsg::StatusRequest).await?
+        else {
+            bail!("unexpected StatusResponse");
         };
-        let provisioned = matches!(phase, ProtocolPhase::QuorumKeyProvisioned);
-        let manifest_nonce = self
-            .manifest
-            .read()
-            .expect("manifest lock")
-            .as_ref()
-            .map(|env| env.clone().manifest().namespace().nonce);
-        let active_key = self.active_ephemeral_key_hex();
+        let active_key = self.store.read().expect("store lock").active_key.clone();
         Ok(ControlStatus {
             phase: format!("{phase:?}"),
-            provisioned,
+            provisioned: matches!(phase, ProtocolPhase::QuorumKeyProvisioned),
             boot_proof_cached: active_key.is_some(),
             active_ephemeral_key_hex: active_key,
-            manifest_nonce,
         })
     }
 }
 
-/// Read-only Boot Proof router exposed ONLY to `tvc-gateway` (and fleet peers for forwarding).
 pub fn boot_proof_router(state: Arc<HostState>) -> Router {
     Router::new()
         .route("/health", get(boot_proof_health))
@@ -329,7 +257,6 @@ pub fn boot_proof_router(state: Arc<HostState>) -> Router {
         .with_state(state)
 }
 
-/// Authenticated control-plane router exposed ONLY to internal peer hosts / operators.
 pub fn control_router(state: Arc<HostState>) -> Router {
     Router::new()
         .route("/control/status", get(get_control_status))
@@ -342,13 +269,10 @@ fn check_auth(expected: Option<&str>, headers: &HeaderMap) -> bool {
     let Some(expected) = expected else {
         return true;
     };
-    let Some(provided) = headers
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    provided.as_bytes().ct_eq(expected.as_bytes()).into()
+        .is_some_and(|provided| provided.as_bytes().ct_eq(expected.as_bytes()).into())
 }
 
 async fn boot_proof_health(State(state): State<Arc<HostState>>) -> Response {
@@ -406,7 +330,7 @@ async fn get_boot_proof_by_key(
         return Json(proof).into_response();
     }
     if !headers.contains_key(NO_FORWARD_HEADER)
-        && let Some(peer_proof) = state.lookup_boot_proof_from_peers(&key_hex).await
+        && let Some(peer_proof) = state.lookup_peer_boot_proof(&key_hex).await
     {
         return Json(peer_proof).into_response();
     }

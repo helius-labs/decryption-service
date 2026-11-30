@@ -27,7 +27,7 @@ use spr_qos_host::ceremony::{
     split_new_quorum_seed,
 };
 use spr_qos_host::server::{HostState, boot_proof_router, control_router};
-use spr_qos_host::transport::{ControlEndpoint, FramedControlTransport, QosControlTransport};
+use spr_qos_host::transport::ControlClient;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
@@ -97,12 +97,9 @@ async fn spawn_reaper_node_with_peers(
     }
     assert!(sock.exists(), "Reaper socket did not bind");
 
-    let transport: Arc<dyn QosControlTransport> = Arc::new(FramedControlTransport::new(
-        ControlEndpoint::Unix(sock),
-        Duration::from_secs(10),
-    ));
+    let control = ControlClient::new(SocketAddress::new_unix(&sock), Duration::from_secs(10));
     let host_state = HostState::with_peers(
-        transport,
+        control,
         MOCK_ROOT_CERT_DER.to_vec(),
         Some(BOOT_PROOF_AUTH.to_owned()),
         Some(CONTROL_AUTH.to_owned()),

@@ -249,7 +249,8 @@ async fn fetch_status(
     resp.json().await.context("parse ControlStatus JSON")
 }
 
-async fn post_control(
+/// Sends a `ProtocolMsg` to `{control_url}/control/message` with optional bearer auth.
+pub async fn post_control(
     http: &reqwest::Client,
     control_url: &str,
     auth: Option<&str>,

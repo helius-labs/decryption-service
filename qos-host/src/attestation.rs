@@ -1,18 +1,16 @@
 //! AWS Nitro attestation, PCR3 derivation, production manifest validation, and
-//! 3-field `WireBootProof` construction.
+//! 3-field `WireBootProof` verification — delegating cryptographic and PCR16/17
+//! commitment checks directly to `qos_core` and `qos_nsm`.
 
-use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
-use qos_core::protocol::services::boot::manifest::{
-    VersionedManifestEnvelope, canonical_json_hash,
-};
+use qos_core::protocol::services::boot::manifest::VersionedManifestEnvelope;
 use qos_core::protocol::services::boot::{BridgeConfig, RestartPolicy};
 use qos_nsm::nitro::{
-    self, LIVE_MANIFEST_COMMITMENT_PCR_INDEX, Live, PCR_SHA384_LEN, Setup,
-    attestation_doc_from_der, expected_manifest_commitment_pcr,
+    self, ManifestAttestationInput, PCR_SHA384_LEN, attestation_doc_from_der, cert_from_pem,
+    verify_attestation_doc_against_manifest_live, verify_attestation_doc_against_manifest_setup,
 };
 use qos_p256::P256Public;
 use serde::{Deserialize, Serialize};
@@ -36,35 +34,35 @@ pub fn nitro_pcr3_for_iam_role(role_arn: &str) -> [u8; SHA384_LEN] {
 
 /// Real AWS Nitro Enclaves Root G1 certificate in DER format.
 pub fn aws_nitro_root_ca_der() -> Vec<u8> {
-    let (_label, der) = x509_cert::der::pem::decode_vec(nitro::AWS_ROOT_CERT_PEM)
-        .expect("decode embedded AWS Nitro Root G1 PEM");
-    der
+    cert_from_pem(nitro::AWS_ROOT_CERT_PEM).expect("decode embedded AWS Nitro Root G1 PEM")
 }
 
-/// Validate production security invariants on a `VersionedManifestEnvelope`
-/// before submitting it to an enclave or signing off on a release.
+/// Parse a 96-character hex SHA-384 PCR digest.
+pub fn parse_pcr48(label: &str, value: &str) -> Result<[u8; PCR_SHA384_LEN]> {
+    let bytes = hex::decode(value.trim()).with_context(|| format!("decode {label} hex"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{label} must be {PCR_SHA384_LEN} bytes (96 hex chars)"))
+}
+
+/// Validate production policy invariants and k-of-n approvals on a
+/// `VersionedManifestEnvelope` using `qos_core`'s canonical approval verifier.
 pub fn validate_production_manifest(envelope: &VersionedManifestEnvelope) -> Result<()> {
     let VersionedManifestEnvelope::V2(env_v2) = envelope else {
         bail!("only ManifestEnvelopeV2 is supported in production");
     };
-    let manifest = &env_v2.manifest;
+    let m = &env_v2.manifest;
+    ensure!(!m.pivot.debug_mode, "manifest must have debug_mode=false");
+    ensure!(m.pivot.env.is_empty(), "manifest pivot.env must be empty");
     ensure!(
-        !manifest.pivot.debug_mode,
-        "manifest must have pivot.debug_mode=false"
-    );
-    ensure!(
-        manifest.pivot.env.is_empty(),
-        "manifest pivot.env must be empty in production"
-    );
-    ensure!(
-        manifest.pivot.restart == RestartPolicy::Always,
+        m.pivot.restart == RestartPolicy::Always,
         "manifest pivot.restart must be Always"
     );
     ensure!(
-        !manifest.pivot.bridge_config.is_empty(),
-        "manifest pivot.bridge_config must configure at least one Server bridge"
+        !m.pivot.bridge_config.is_empty(),
+        "manifest must configure at least one Server bridge"
     );
-    for bridge in &manifest.pivot.bridge_config {
+    for bridge in &m.pivot.bridge_config {
         match bridge {
             BridgeConfig::Server { port, .. } => {
                 ensure!(*port > 0, "manifest bridge_config port must be non-zero");
@@ -72,210 +70,100 @@ pub fn validate_production_manifest(envelope: &VersionedManifestEnvelope) -> Res
             other => bail!("manifest bridge_config must be Server, got {other:?}"),
         }
     }
+    ensure!(m.namespace.nonce >= 1, "manifest nonce must be >= 1");
     ensure!(
-        manifest.namespace.nonce >= 1,
-        "manifest namespace.nonce must be >= 1"
+        m.namespace.quorum_key.len() == QOS_P256_PUBLIC_LEN,
+        "manifest quorum_key must be {QOS_P256_PUBLIC_LEN} bytes"
     );
-    ensure!(
-        manifest.namespace.quorum_key.len() == QOS_P256_PUBLIC_LEN,
-        "manifest namespace.quorum_key must be {QOS_P256_PUBLIC_LEN} bytes"
-    );
-
-    let nitro = &manifest.enclave;
     for (idx, pcr) in [
-        (0, &nitro.pcr0),
-        (1, &nitro.pcr1),
-        (2, &nitro.pcr2),
-        (3, &nitro.pcr3),
+        (0, &m.enclave.pcr0),
+        (1, &m.enclave.pcr1),
+        (2, &m.enclave.pcr2),
+        (3, &m.enclave.pcr3),
     ] {
         ensure!(
-            pcr.len() == PCR_SHA384_LEN,
-            "manifest PCR{idx} must be {PCR_SHA384_LEN} bytes, got {}",
-            pcr.len()
-        );
-        ensure!(
-            pcr.iter().any(|&b| b != 0),
-            "manifest PCR{idx} must not be all-zero"
+            pcr.len() == PCR_SHA384_LEN && pcr.iter().any(|&b| b != 0),
+            "manifest PCR{idx} must be {PCR_SHA384_LEN} non-zero bytes"
         );
     }
-
-    let threshold = manifest.manifest_set.threshold as usize;
     ensure!(
-        threshold >= 2,
-        "manifest_set threshold must be >= 2 in production (got {threshold})"
-    );
-    ensure!(
-        manifest.manifest_set.members.len() >= threshold,
-        "manifest_set members ({}) < threshold ({threshold})",
-        manifest.manifest_set.members.len()
-    );
-    let share_threshold = manifest.share_set.threshold as usize;
-    ensure!(
-        share_threshold >= 2,
-        "share_set threshold must be >= 2 in production (got {share_threshold})"
-    );
-    ensure!(
-        manifest.share_set.members.len() >= share_threshold,
-        "share_set members ({}) < threshold ({share_threshold})",
-        manifest.share_set.members.len()
-    );
-    ensure!(
-        !nitro.aws_root_certificate.is_empty(),
+        !m.enclave.aws_root_certificate.is_empty(),
         "manifest enclave.aws_root_certificate must not be empty"
     );
-
-    // Verify k-of-n unique operator P-256 approvals over canonical manifest hash.
-    let manifest_hash = canonical_json_hash(manifest);
-    let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
-    let mut valid_approvals = 0usize;
-    for approval in &env_v2.manifest_set_approvals {
-        let member_match = manifest
-            .manifest_set
-            .members
-            .iter()
-            .any(|m| m.alias == approval.member.alias && m.pub_key == approval.member.pub_key);
-        ensure!(
-            member_match,
-            "approval from unknown manifest_set member {:?}",
-            approval.member.alias
-        );
-        ensure!(
-            seen_keys.insert(approval.member.pub_key.clone()),
-            "duplicate approval from member {:?}",
-            approval.member.alias
-        );
-        let pub_key = P256Public::from_bytes(&approval.member.pub_key)
-            .map_err(|e| anyhow::anyhow!("invalid operator public key: {e:?}"))?;
-        pub_key
-            .verify(&manifest_hash, &approval.signature)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "invalid manifest approval signature from {:?}: {e:?}",
-                    approval.member.alias
-                )
-            })?;
-        valid_approvals += 1;
-    }
     ensure!(
-        valid_approvals >= threshold,
-        "manifest has {valid_approvals} valid approvals, requires at least {threshold}"
+        m.manifest_set.threshold >= 2
+            && m.manifest_set.members.len() >= m.manifest_set.threshold as usize,
+        "manifest_set requires threshold >= 2 and members >= threshold"
     );
+    ensure!(
+        m.share_set.threshold >= 2 && m.share_set.members.len() >= m.share_set.threshold as usize,
+        "share_set requires threshold >= 2 and members >= threshold"
+    );
+    envelope
+        .check_approvals()
+        .map_err(|e| anyhow::anyhow!("manifest approval verification failed: {e:?}"))?;
     Ok(())
 }
 
-/// Verify a Nitro setup attestation document (returned by `BootStandardResponse`
-/// or `BootKeyForwardResponse`) against `root_ca_der`, expected `PCR0-3`,
-/// `user_data == manifest_hash`, empty `nonce`, and `PCR16` setup commitment.
-///
-/// Returns the enclave's verified setup ephemeral P-256 public key.
+/// Verify a Nitro setup attestation document (`BootStandardResponse` /
+/// `BootKeyForwardResponse`) via `qos_nsm`, returning the setup P-256 key.
 pub fn verify_setup_attestation(
     attestation_doc_der: &[u8],
     envelope: &VersionedManifestEnvelope,
     root_ca_der: &[u8],
 ) -> Result<P256Public> {
-    let manifest = envelope.clone().manifest();
-    let expected_hash = manifest.manifest_hash();
     let doc = attestation_doc_from_der(attestation_doc_der, root_ca_der, now_unix_secs())
         .map_err(|e| anyhow::anyhow!("Nitro setup attestation verification failed: {e:?}"))?;
+    let hash = envelope.manifest_hash();
+    let cfg = envelope.enclave();
+    verify_attestation_doc_against_manifest_setup(
+        &doc,
+        ManifestAttestationInput {
+            manifest_hash: &hash,
+            pcr0: &cfg.pcr0,
+            pcr1: &cfg.pcr1,
+            pcr2: &cfg.pcr2,
+            pcr3: &cfg.pcr3,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("setup attestation manifest check failed: {e:?}"))?;
 
-    ensure!(
-        doc.user_data.as_ref().map(|b| b.as_slice()) == Some(expected_hash.as_slice()),
-        "setup attestation user_data does not match manifest hash"
-    );
-    ensure!(
-        doc.nonce.is_none(),
-        "setup attestation must not contain a nonce"
-    );
-
-    let nitro_cfg = manifest.enclave();
-    for (idx, exp) in [
-        (0usize, nitro_cfg.pcr0.as_slice()),
-        (1, nitro_cfg.pcr1.as_slice()),
-        (2, nitro_cfg.pcr2.as_slice()),
-        (3, nitro_cfg.pcr3.as_slice()),
-    ] {
-        let actual = doc
-            .pcrs
-            .get(&idx)
-            .map(|b| b.as_slice())
-            .with_context(|| format!("setup attestation missing PCR{idx}"))?;
-        ensure!(
-            actual == exp,
-            "setup attestation PCR{idx} mismatch: expected {}, got {}",
-            hex::encode(exp),
-            hex::encode(actual)
-        );
-    }
-
-    let setup_bytes = doc
+    let key_bytes = doc
         .public_key
         .as_deref()
         .context("setup attestation missing public_key")?;
-    let setup_key = P256Public::from_bytes(setup_bytes)
-        .map_err(|e| anyhow::anyhow!("invalid setup public key: {e:?}"))?;
     ensure!(
-        setup_key.to_bytes().len() == QOS_P256_PUBLIC_LEN,
+        key_bytes.len() == QOS_P256_PUBLIC_LEN,
         "unexpected setup public key length"
     );
-
-    let expected_pcr16 = expected_manifest_commitment_pcr::<Setup>(&expected_hash, setup_bytes)
-        .map_err(|e| anyhow::anyhow!("expected PCR16 computation failed: {e:?}"))?;
-    let actual_pcr16 = doc
-        .pcrs
-        .get(&usize::from(nitro::SETUP_MANIFEST_COMMITMENT_PCR_INDEX))
-        .map(|b| b.as_slice())
-        .context("setup attestation missing PCR16")?;
-    ensure!(
-        actual_pcr16 == expected_pcr16.as_slice(),
-        "setup attestation PCR16 mismatch"
-    );
-
-    Ok(setup_key)
+    P256Public::from_bytes(key_bytes)
+        .map_err(|e| anyhow::anyhow!("invalid setup public key: {e:?}"))
 }
 
-/// Verify a live Nitro attestation document (returned by
-/// `LiveAttestationDocResponse`) against `root_ca_der`, expected `PCR0-3`,
-/// `user_data == manifest_hash`, empty `nonce`, and exact `PCR17` live
-/// commitment, producing a verified 3-field `WireBootProof`.
+/// Verify a live Nitro attestation document (`LiveAttestationDocResponse`) via
+/// `qos_nsm` (root chain, `PCR0-3`, `user_data`, empty `nonce`, exact `PCR17`)
+/// and construct a verified 3-field `WireBootProof`.
 pub fn verify_live_boot_proof(
     attestation_doc_der: &[u8],
     envelope: &VersionedManifestEnvelope,
     root_ca_der: &[u8],
 ) -> Result<WireBootProof> {
     validate_production_manifest(envelope)?;
-    let manifest = envelope.clone().manifest();
-    let expected_hash = manifest.manifest_hash();
     let doc = attestation_doc_from_der(attestation_doc_der, root_ca_der, now_unix_secs())
         .map_err(|e| anyhow::anyhow!("Nitro live attestation verification failed: {e:?}"))?;
-
-    ensure!(
-        doc.user_data.as_ref().map(|b| b.as_slice()) == Some(expected_hash.as_slice()),
-        "live attestation user_data does not match manifest hash"
-    );
-    ensure!(
-        doc.nonce.is_none(),
-        "live attestation must not contain a nonce"
-    );
-
-    let nitro_cfg = manifest.enclave();
-    for (idx, exp) in [
-        (0usize, nitro_cfg.pcr0.as_slice()),
-        (1, nitro_cfg.pcr1.as_slice()),
-        (2, nitro_cfg.pcr2.as_slice()),
-        (3, nitro_cfg.pcr3.as_slice()),
-    ] {
-        let actual = doc
-            .pcrs
-            .get(&idx)
-            .map(|b| b.as_slice())
-            .with_context(|| format!("live attestation missing PCR{idx}"))?;
-        ensure!(
-            actual == exp,
-            "live attestation PCR{idx} mismatch: expected {}, got {}",
-            hex::encode(exp),
-            hex::encode(actual)
-        );
-    }
+    let hash = envelope.manifest_hash();
+    let cfg = envelope.enclave();
+    verify_attestation_doc_against_manifest_live(
+        &doc,
+        ManifestAttestationInput {
+            manifest_hash: &hash,
+            pcr0: &cfg.pcr0,
+            pcr1: &cfg.pcr1,
+            pcr2: &cfg.pcr2,
+            pcr3: &cfg.pcr3,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("live attestation manifest check failed: {e:?}"))?;
 
     let ephemeral_pub = doc
         .public_key
@@ -283,26 +171,12 @@ pub fn verify_live_boot_proof(
         .context("live attestation missing public_key")?;
     ensure!(
         ephemeral_pub.len() == QOS_P256_PUBLIC_LEN,
-        "live attestation public_key must be {QOS_P256_PUBLIC_LEN} bytes, got {}",
-        ephemeral_pub.len()
+        "live attestation public_key must be {QOS_P256_PUBLIC_LEN} bytes"
     );
     P256Public::from_bytes(ephemeral_pub)
         .map_err(|e| anyhow::anyhow!("invalid live ephemeral public key: {e:?}"))?;
 
-    let expected_pcr17 = expected_manifest_commitment_pcr::<Live>(&expected_hash, ephemeral_pub)
-        .map_err(|e| anyhow::anyhow!("expected PCR17 computation failed: {e:?}"))?;
-    let pcr17 = doc
-        .pcrs
-        .get(&usize::from(LIVE_MANIFEST_COMMITMENT_PCR_INDEX))
-        .map(|b| b.as_slice())
-        .context("live attestation missing PCR17")?;
-    ensure!(
-        pcr17 == expected_pcr17.as_slice(),
-        "live attestation PCR17 mismatch"
-    );
-
-    let envelope_json =
-        serde_json::to_vec(envelope).context("serialize ManifestEnvelopeV2 for WireBootProof")?;
+    let envelope_json = serde_json::to_vec(envelope).context("serialize ManifestEnvelopeV2")?;
     Ok(WireBootProof {
         aws_attestation_doc_b64: base64::engine::general_purpose::STANDARD
             .encode(attestation_doc_der),
@@ -311,8 +185,8 @@ pub fn verify_live_boot_proof(
     })
 }
 
-/// Cryptographically verify a `WireBootProof` received from a peer host against
-/// `root_ca_der` and confirm its attested ephemeral key matches `expected_key_hex`.
+/// Verify a `WireBootProof` received from a peer host against `root_ca_der`
+/// and confirm its attested ephemeral key equals `expected_key_hex`.
 pub fn verify_wire_boot_proof(
     proof: &WireBootProof,
     expected_key_hex: &str,

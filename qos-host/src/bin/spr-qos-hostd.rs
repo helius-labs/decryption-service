@@ -18,25 +18,18 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use qos_core::io::SocketAddress;
 use qos_nsm::mock::MOCK_ROOT_CERT_DER;
-use qos_nsm::nitro::PCR_SHA384_LEN;
 use spr_qos_host::app_proxy::{self, AppProxyConfig, AppProxyState, AppUpstream};
-use spr_qos_host::attestation::aws_nitro_root_ca_der;
+use spr_qos_host::attestation::{aws_nitro_root_ca_der, parse_pcr48};
 use spr_qos_host::auto_join::{AutoJoinConfig, run_auto_join};
 use spr_qos_host::server::{HostState, boot_proof_router, control_router};
-use spr_qos_host::transport::{ControlEndpoint, FramedControlTransport, QosControlTransport};
+use spr_qos_host::transport::ControlClient;
 use spr_tvc_wire::constants::{MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 const MIN_AUTH_SECRET_LEN: usize = 32;
-
-fn parse_pcr48(label: &str, value: &str) -> Result<[u8; PCR_SHA384_LEN]> {
-    let bytes = hex::decode(value.trim()).with_context(|| format!("decode {label} hex"))?;
-    bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("{label} must be {PCR_SHA384_LEN} bytes (96 hex chars)"))
-}
 
 #[derive(Debug, Parser)]
 #[command(name = "spr-qos-hostd", about = "Self-hosted QuorumOS host daemon")]
@@ -220,15 +213,12 @@ async fn main() -> Result<()> {
                 );
             }
 
-            let control_endpoint = match control_unix {
-                Some(path) => ControlEndpoint::Unix(path),
+            let control_addr = match control_unix {
+                Some(path) => SocketAddress::new_unix(path),
                 None => {
                     #[cfg(target_os = "linux")]
                     {
-                        ControlEndpoint::Vsock {
-                            cid: enclave_cid,
-                            port: enclave_control_port,
-                        }
+                        SocketAddress::new_vsock(enclave_cid, enclave_control_port, 0)
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
@@ -266,12 +256,10 @@ async fn main() -> Result<()> {
                 aws_nitro_root_ca_der()
             };
 
-            let transport: Arc<dyn QosControlTransport> = Arc::new(FramedControlTransport::new(
-                control_endpoint,
-                Duration::from_millis(control_timeout_ms),
-            ));
+            let control =
+                ControlClient::new(control_addr, Duration::from_millis(control_timeout_ms));
             let host_state = HostState::with_peers(
-                transport,
+                control,
                 root_ca_der,
                 boot_proof_auth_header,
                 control_auth_header,
