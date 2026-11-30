@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use qos_core::protocol::ProtocolPhase;
@@ -262,7 +263,22 @@ pub fn control_router(state: Arc<HostState>) -> Router {
         .route("/control/status", get(get_control_status))
         .route("/control/message", post(post_control_message))
         .layer(DefaultBodyLimit::max(MAX_CONTROL_REQUEST_BYTES))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_control_auth,
+        ))
         .with_state(state)
+}
+
+async fn require_control_auth(
+    State(state): State<Arc<HostState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !check_auth(state.control_auth.as_deref(), request.headers()) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    next.run(request).await
 }
 
 fn check_auth(expected: Option<&str>, headers: &HeaderMap) -> bool {
@@ -337,10 +353,7 @@ async fn get_boot_proof_by_key(
     (StatusCode::NOT_FOUND, "boot proof not found for key").into_response()
 }
 
-async fn get_control_status(State(state): State<Arc<HostState>>, headers: HeaderMap) -> Response {
-    if !check_auth(state.control_auth.as_deref(), &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    }
+async fn get_control_status(State(state): State<Arc<HostState>>) -> Response {
     match state.status().await {
         Ok(status) => Json(status).into_response(),
         Err(error) => {
@@ -352,12 +365,8 @@ async fn get_control_status(State(state): State<Arc<HostState>>, headers: Header
 
 async fn post_control_message(
     State(state): State<Arc<HostState>>,
-    headers: HeaderMap,
     Json(msg): Json<ProtocolMsg>,
 ) -> Response {
-    if !check_auth(state.control_auth.as_deref(), &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    }
     match state.send_control(msg).await {
         Ok(resp) => Json(resp).into_response(),
         Err(error) => {
