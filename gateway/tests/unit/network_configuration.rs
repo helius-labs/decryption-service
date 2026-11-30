@@ -152,3 +152,27 @@ fn turnkey_mode_requires_boot_proof_api_key_when_self_hosted_is_absent() {
         "{err}"
     );
 }
+
+#[test]
+fn self_hosted_boot_proof_requires_auth_header_in_prod_stage() {
+    let secret = "a".repeat(MIN_SECRET_LEN);
+    let config: Config = files(Path::new("configs/devnet.yaml"))
+        .expect("overlay")
+        .merge(Serialized::defaults(serde_json::json!({
+            "stage": "prod",
+            "origin_auth_header": secret,
+            "self_hosted_boot_proof": {
+                "base_url": "http://qos-fleet.internal:3001",
+            },
+        })))
+        .extract()
+        .expect("extracts");
+    let err = config
+        .validate()
+        .expect_err("prod self-hosted mode without auth_header must fail");
+    assert!(
+        err.to_string()
+            .contains("self_hosted_boot_proof.auth_header is required in prod"),
+        "{err}"
+    );
+}

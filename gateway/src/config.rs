@@ -34,6 +34,7 @@ pub struct Config {
     pub dev_api: DevApiConfig,
     /// The decryption-service enclave.
     pub enclave: EnclaveConfig,
+    #[serde(default)]
     pub turnkey: TurnkeyConfig,
     /// Optional self-hosted QuorumOS Boot Proof endpoint. When present, the
     /// gateway fetches Boot Proofs from the self-hosted enclave fleet instead
@@ -75,12 +76,14 @@ pub struct EnclaveConfig {
     pub replay_redis_url: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnkeyConfig {
+    #[serde(default)]
     pub api_base_url: String,
     /// Organization that owns the network's TVC application; Boot Proofs are
     /// read here.
+    #[serde(default)]
     pub tvc_organization_id: String,
     #[serde(default)]
     pub boot_proof_api_key: Option<TurnkeyApiKey>,
@@ -175,12 +178,21 @@ impl Config {
                     auth.len() >= MIN_SECRET_LEN,
                     "self_hosted_boot_proof.auth_header must be at least {MIN_SECRET_LEN} bytes"
                 );
+            } else {
+                anyhow::ensure!(
+                    self.stage != Stage::Prod,
+                    "self_hosted_boot_proof.auth_header is required in prod stage"
+                );
             }
             anyhow::ensure!(
                 self_hosted.request_timeout_ms > 0 && self_hosted.max_body_bytes > 0,
                 "self_hosted_boot_proof timeout and max_body_bytes must be positive"
             );
         } else {
+            anyhow::ensure!(
+                !self.turnkey.api_base_url.is_empty(),
+                "turnkey.api_base_url must be configured unless self_hosted_boot_proof is set"
+            );
             anyhow::ensure!(
                 is_canonical_uuid(&self.turnkey.tvc_organization_id),
                 "turnkey.tvc_organization_id must be the {} TVC application's organization, not {:?}",
