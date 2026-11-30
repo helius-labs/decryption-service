@@ -41,7 +41,7 @@ fn turnkey_config(private_key: &str, public_key: &str) -> TurnkeyConfig {
     TurnkeyConfig {
         api_base_url: "http://127.0.0.1:9".to_owned(),
         tvc_organization_id: "00000000-0000-4000-8000-000000000001".to_owned(),
-        boot_proof_api_key: key,
+        boot_proof_api_key: Some(key),
     }
 }
 
@@ -286,12 +286,151 @@ impl Turnkey {
                 .expect("test turnkey client did not build")
         };
         Self {
-            tvc_organization_id: "00000000-0000-4000-8000-000000000001".to_owned(),
-            boot_proofs: build(),
+            backend: BootProofBackend::Turnkey {
+                tvc_organization_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+                boot_proofs: build(),
+            },
             boot_proof_cache: Mutex::new(HashMap::new()),
             boot_proof_flights: Mutex::new(HashMap::new()),
             calls: Semaphore::new(MAX_CONCURRENT_TURNKEY_CALLS),
             project_calls: project_calls(),
         }
+    }
+
+    pub(crate) fn for_self_hosted_tests(base_url: &str, auth_header: Option<&str>) -> Self {
+        Self::new_self_hosted(&SelfHostedBootProofConfig {
+            base_url: base_url.to_owned(),
+            auth_header: auth_header.map(str::to_owned),
+            request_timeout_ms: 2_000,
+            max_body_bytes: 65_536,
+        })
+        .expect("test self-hosted boot proof client did not build")
+    }
+}
+
+#[tokio::test]
+async fn self_hosted_boot_proof_coalesces_bursts_caches_and_sends_auth_header() {
+    use axum::extract::{Path as AxumPath, State};
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+
+    crate::metrics::init_for_tests();
+    let expected_auth = "Bearer ".to_owned() + &"s".repeat(32);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = (Arc::clone(&calls), expected_auth.clone());
+
+    async fn handler(
+        State((calls, expected_auth)): State<(Arc<AtomicUsize>, String)>,
+        AxumPath(ephemeral_key): AxumPath<String>,
+        headers: HeaderMap,
+    ) -> (StatusCode, axum::Json<serde_json::Value>) {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let auth_ok = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == expected_auth);
+        if !auth_ok {
+            return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({})));
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "ephemeralPublicKeyHex": ephemeral_key,
+                "awsAttestationDocB64": "Y29zZS1kb2M=",
+                "qosManifestEnvelopeB64": "bWFuaWZlc3Q=",
+            })),
+        )
+    }
+
+    let router = axum::Router::new()
+        .route("/internal/boot-proof/{key}", get(handler))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let client = Arc::new(Turnkey::for_self_hosted_tests(&url, Some(&expected_auth)));
+    let answers = burst(&client, 12).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let first = answers[0].clone().expect("self-hosted lookup succeeded");
+    assert!(answers.iter().all(|a| a.as_ref() == Ok(&first)));
+    // Second call served from cache.
+    assert_eq!(
+        client.boot_proof(&key(), CallShare::Shared).await,
+        Ok(first)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Wrong auth header is rejected and does not poison cache.
+    let bad_auth =
+        Turnkey::for_self_hosted_tests(&url, Some(&("Bearer ".to_owned() + &"x".repeat(32))));
+    assert_eq!(
+        bad_auth.boot_proof(&key(), CallShare::Shared).await,
+        Err(ApiError::BootProofUnavailable)
+    );
+}
+
+#[tokio::test]
+async fn self_hosted_boot_proof_rejects_mismatched_key_incomplete_or_oversized_payloads() {
+    use axum::extract::State;
+    use axum::routing::get;
+
+    crate::metrics::init_for_tests();
+    let responses = Arc::new(Mutex::new(vec![
+        // 1. Wrong ephemeral key in response body
+        serde_json::json!({
+            "ephemeralPublicKeyHex": "05".repeat(130),
+            "awsAttestationDocB64": "Y29zZQ==",
+            "qosManifestEnvelopeB64": "bWFuaWZlc3Q=",
+        })
+        .to_string(),
+        // 2. Empty attestation doc
+        serde_json::json!({
+            "ephemeralPublicKeyHex": key(),
+            "awsAttestationDocB64": "",
+            "qosManifestEnvelopeB64": "bWFuaWZlc3Q=",
+        })
+        .to_string(),
+        // 3. Oversized payload (> 256 bytes limit configured below)
+        serde_json::json!({
+            "ephemeralPublicKeyHex": key(),
+            "awsAttestationDocB64": "A".repeat(512),
+            "qosManifestEnvelopeB64": "bWFuaWZlc3Q=",
+        })
+        .to_string(),
+        // 4. Malformed JSON
+        "not-json".to_owned(),
+    ]));
+
+    async fn handler(State(responses): State<Arc<Mutex<Vec<String>>>>) -> String {
+        responses.lock().unwrap().remove(0)
+    }
+
+    let router = axum::Router::new()
+        .route("/internal/boot-proof/{key}", get(handler))
+        .with_state(responses);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let client = Turnkey::new_self_hosted(&SelfHostedBootProofConfig {
+        base_url: url,
+        auth_header: None,
+        request_timeout_ms: 2_000,
+        max_body_bytes: 512,
+    })
+    .expect("client builds");
+
+    for case in 1..=4 {
+        assert_eq!(
+            client.boot_proof(&key(), CallShare::Shared).await,
+            Err(ApiError::BootProofUnavailable),
+            "case {case} should be rejected"
+        );
     }
 }
