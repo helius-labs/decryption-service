@@ -35,6 +35,12 @@ export type ManifestSetMember = {
   publicKey: string;
 };
 
+/**
+ * Independently trusted Nitro PCR0–3 measurements for a QOS enclave release.
+ * Never populate these values from `/v1/info` or from a Boot Proof.
+ */
+export type QosIdentityPcrs = Readonly<Record<0 | 1 | 2 | 3, string>>;
+
 /** The operators who may approve a manifest. The client pins this set. */
 export type ManifestSetPolicy = {
   threshold: number;
@@ -50,6 +56,8 @@ export type ReleasePolicy = {
   manifestSet: ManifestSetPolicy;
   /** Manifests below this nonce are rejected. The floor starts at zero. */
   minimumManifestNonce: string;
+  /** Allowed QOS Nitro identity PCR0–3 tuples (`1..=2`, distinct). */
+  allowedQosIdentityPcrs: readonly QosIdentityPcrs[];
   quorumKeyId: string;
   quorumKeyEpoch: string;
   quorumPublicKey: string;

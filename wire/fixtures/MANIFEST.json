@@ -3,7 +3,7 @@
   "files": {
     "canonical-u64.json": "adf29d66e4dd4509698b0eb48d17da07130cbbb9249779cd85bf245291fa10ec",
     "digests.json": "3b654b106c7c31402a0fa7288bdf0302ff9a2d334c1f9ef3088d1b449a96bf0d",
-    "discovery-binding.json": "872c5aebb06a6b88f0c3ad91ea41104f50f3e2703d2f4e0bb55b4c0981dda19a",
+    "discovery-binding.json": "cd75457376ed5526e2090e8df3b6afd8568644e442606904c2dbb9e21c435337",
     "http-skeleton.json": "ea4a346b4cc25de7b4c5c691d40fcc84a8dbf0b15fff5b9dd0a4b1836c461f77",
     "jcs-object-sort.json": "58d5e81815ffd1c39ec0cd3a3fda05ca50901875a13821ff05756f8f92a5783e",
     "json-reject.json": "3108301e4d4e0f648add6e0e9bc1b835b7ea1921ac24ff0b7f7e2a1cd5f79640",
@@ -13,6 +13,6 @@
     "qos-borsh-envelope.json": "aab2e45e9e745e985def39f8ce31a97b4c092e96690144bea4154fd8a4a3bccf",
     "qos-negative.json": "74d215e4ad1c910ac65795924d298e6bd286aa55d50b84c1ed92aae409ad4984",
     "qos-p256-public.json": "230e6543b4bb7206c8cdfdd24092d34a367665df149b1a9b7e568eb396cfb57c",
-    "signed-release-policy.json": "e1b90e06c00a6f2019c248dd5fbc965387bbf94787fce281fae6ed2d8187e481"
+    "signed-release-policy.json": "4b076a5fa9e907766dc3ab44ae0f6ec9ef0d75aa03289a86751b0c292b338a93"
   }
 }

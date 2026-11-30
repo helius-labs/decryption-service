@@ -4,6 +4,7 @@ import {
   type ConnectedTvcRuntime,
   type DecryptionServiceConnectionConfig,
 } from "./connect.js";
+import { createPolicyStore, type PolicyStore } from "./policy.js";
 
 /**
  * The client's one verified connection, made on first use. Verification runs
@@ -19,8 +20,9 @@ export type DecryptionServiceSession = {
   reset(): void;
 };
 
-/** Whether the connection's release policy is still in force. Operations check the same window again before they sign. */
+/** Whether the connection's release policy is still in force and not due for a CDN refresh. */
 function holds(context: ConnectedTvcRuntime): boolean {
+  if (context.isPolicyStale?.()) return false;
   const now = context.nowMs();
   return now >= context.releasePolicyValidFromMs && now <= context.releasePolicyExpiresAtMs;
 }
@@ -76,6 +78,29 @@ export function sessionFromConnector(
 }
 
 export function createDecryptionServiceSession(config: DecryptionServiceConnectionConfig): DecryptionServiceSession {
+  // Own one PolicyStore lazily across all reconnections so monotonic high-water marks
+  // learned from CDN fetches never reset across session.forget() or TTL expiry.
+  let sharedStore: PolicyStore | undefined = config.policyStore;
   // Single-flighted: concurrent first calls share one verification.
-  return sessionFromConnector((signal) => connectAndVerifyTvc(config, signal));
+  return sessionFromConnector((signal) => {
+    if (!sharedStore && config.release) {
+      sharedStore = createPolicyStore({
+        network: config.network,
+        initialPolicy: config.release.releasePolicy,
+        releaseAuthorities: config.release.releaseAuthorities,
+        mainnetTrust: null,
+        ...(config.policyUrl ? { policyUrl: config.policyUrl } : {}),
+        ...(config.policyCacheTtlMs !== undefined ? { cacheTtlMs: config.policyCacheTtlMs } : {}),
+        ...(config.policyRefreshCooldownMs !== undefined
+          ? { refreshCooldownMs: config.policyRefreshCooldownMs }
+          : {}),
+        ...(config.transport ? { transport: config.transport } : {}),
+        ...(config.nowMs ? { nowMs: config.nowMs } : {}),
+      });
+    }
+    const effectiveConfig: DecryptionServiceConnectionConfig = sharedStore
+      ? { ...config, policyStore: sharedStore }
+      : config;
+    return connectAndVerifyTvc(effectiveConfig, signal);
+  });
 }

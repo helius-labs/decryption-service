@@ -10,9 +10,9 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::constants::{
-    API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_IDENTIFIER_LEN, MAX_SAFE_INTEGER,
-    MIN_MAINNET_THRESHOLD, QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN, SEC1_UNCOMPRESSED_LEN,
-    SHA256_LEN, SHA384_LEN,
+    API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_ALLOWED_QOS_IDENTITY_PCRS, MAX_IDENTIFIER_LEN,
+    MAX_SAFE_INTEGER, MIN_MAINNET_THRESHOLD, QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN,
+    SEC1_UNCOMPRESSED_LEN, SHA256_LEN, SHA384_LEN,
 };
 use crate::crypto::{parse_uncompressed_sec1, sign_p256_prehash, verify_p256_prehash};
 use crate::digest::release_policy_digest;
@@ -21,7 +21,7 @@ use crate::error::{ErrorCode, TvcError};
 use crate::types::{ManifestSetPolicy, Network, ReleasePolicy, SignedReleasePolicy};
 
 /// Pinned Nitro PCR0–PCR3 values identifying a QOS enclave image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityPcrs {
     #[serde(rename = "0", with = "hex")]
@@ -39,7 +39,6 @@ pub struct IdentityPcrs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MainnetTrust {
     pub release_authorities: PinnedReleaseAuthorities,
-    pub qos_identity_pcrs: IdentityPcrs,
     #[serde(with = "hex")]
     pub security_domain_id: [u8; SHA256_LEN],
     #[serde(with = "hex")]
@@ -79,7 +78,7 @@ impl MainnetTrust {
     }
 
     /// Verify that a mainnet release policy matches this trust root's network,
-    /// security domain, Quorum public key, and lifetime bounds.
+    /// security domain, Quorum public key, PCR bounds, and lifetime bounds.
     pub fn check_policy_bounds(&self, policy: &ReleasePolicy) -> Result<(), TvcError> {
         self.validate()?;
         if policy.network != Network::Mainnet {
@@ -87,6 +86,7 @@ impl MainnetTrust {
         }
         if policy.security_domain_id != self.security_domain_id
             || policy.quorum_public_key != self.quorum_public_key
+            || !allowed_pcrs_are_valid(&policy.allowed_qos_identity_pcrs)
             || policy.valid_from_ms == 0
             || policy.expires_at_ms > MAX_SAFE_INTEGER
         {
@@ -102,16 +102,15 @@ impl MainnetTrust {
         Ok(())
     }
 
-    /// Verify that caller-supplied authorities, PCRs, and signed release policy
-    /// all match this pinned mainnet trust root.
+    /// Verify that caller-supplied authorities and signed release policy
+    /// match this pinned mainnet trust root.
     pub fn bind_release(
         &self,
         signed: &SignedReleasePolicy,
         authorities: &PinnedReleaseAuthorities,
-        pcrs: &IdentityPcrs,
     ) -> Result<(), TvcError> {
         self.check_policy_bounds(&signed.policy)?;
-        if authorities != &self.release_authorities || pcrs != &self.qos_identity_pcrs {
+        if authorities != &self.release_authorities {
             return Err(TvcError::new(ErrorCode::ReleasePolicyInvalid));
         }
         Ok(())
@@ -155,6 +154,28 @@ pub fn verify_signed_release_policy(
     network: Network,
     now_ms: u64,
 ) -> Result<(), TvcError> {
+    verify_signed_release_policy_inner(signed, authorities, network, Some(now_ms))
+}
+
+/// Verifies every structural, trust, and threshold-signature invariant on `signed`
+/// without checking `now_ms` against `[valid_from_ms, expires_at_ms]`.
+///
+/// Used only to authenticate a bundled fallback policy as a monotonicity baseline
+/// when a dynamic `policy_url` is configured to fetch a fresh replacement.
+pub fn verify_signed_release_policy_ignoring_expiry(
+    signed: &SignedReleasePolicy,
+    authorities: &PinnedReleaseAuthorities,
+    network: Network,
+) -> Result<(), TvcError> {
+    verify_signed_release_policy_inner(signed, authorities, network, None)
+}
+
+fn verify_signed_release_policy_inner(
+    signed: &SignedReleasePolicy,
+    authorities: &PinnedReleaseAuthorities,
+    network: Network,
+    now_ms: Option<u64>,
+) -> Result<(), TvcError> {
     if signed.policy.version != API_VERSION {
         return Err(TvcError::new(ErrorCode::UnsupportedVersion));
     }
@@ -169,14 +190,18 @@ pub fn verify_signed_release_policy(
     }
     if signed.policy.turnkey_trust_root_id != EXPECTED_TURNKEY_TRUST_ROOT_ID
         || !manifest_set_is_pinned(&signed.policy.manifest_set, &signed.policy.namespace)
+        || !allowed_pcrs_are_valid(&signed.policy.allowed_qos_identity_pcrs)
+        || signed.policy.valid_from_ms > signed.policy.expires_at_ms
     {
         return Err(TvcError::new(ErrorCode::ReleasePolicyInvalid));
     }
     if signed.policy.revocation_epoch < authorities.minimum_revocation_epoch {
         return Err(TvcError::new(ErrorCode::ReleasePolicyInvalid));
     }
-    if now_ms < signed.policy.valid_from_ms || now_ms > signed.policy.expires_at_ms {
-        return Err(TvcError::new(ErrorCode::ExpiredRequest));
+    if let Some(now_ms) = now_ms {
+        if now_ms < signed.policy.valid_from_ms || now_ms > signed.policy.expires_at_ms {
+            return Err(TvcError::new(ErrorCode::ExpiredRequest));
+        }
     }
     if signed.signatures.is_empty() {
         return Err(TvcError::new(ErrorCode::ReleasePolicyInvalid));
@@ -220,6 +245,42 @@ pub fn verify_signed_release_policy(
         return Err(TvcError::new(ErrorCode::ReleasePolicyInvalid));
     }
     Ok(())
+}
+
+/// Rejects any candidate policy that changes network/domain/Quorum key or rolls back
+/// `revocation_epoch`, `minimum_manifest_nonce`, or (within the same epoch and nonce)
+/// `valid_from_ms` / `expires_at_ms`.
+pub fn check_policy_monotonicity(
+    current: &ReleasePolicy,
+    candidate: &ReleasePolicy,
+) -> Result<(), TvcError> {
+    if candidate.network != current.network {
+        return Err(TvcError::new(ErrorCode::NetworkMismatch));
+    }
+    if candidate.security_domain_id != current.security_domain_id
+        || candidate.quorum_public_key != current.quorum_public_key
+        || candidate.revocation_epoch < current.revocation_epoch
+        || candidate.minimum_manifest_nonce < current.minimum_manifest_nonce
+    {
+        return Err(TvcError::new(ErrorCode::ReleasePolicyInvalid));
+    }
+    if candidate.revocation_epoch == current.revocation_epoch
+        && candidate.minimum_manifest_nonce == current.minimum_manifest_nonce
+        && (candidate.valid_from_ms < current.valid_from_ms
+            || (candidate.valid_from_ms == current.valid_from_ms
+                && candidate.expires_at_ms < current.expires_at_ms))
+    {
+        return Err(TvcError::new(ErrorCode::ReleasePolicyInvalid));
+    }
+    Ok(())
+}
+
+fn allowed_pcrs_are_valid(pcrs: &[IdentityPcrs]) -> bool {
+    if pcrs.is_empty() || pcrs.len() > MAX_ALLOWED_QOS_IDENTITY_PCRS {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    pcrs.iter().all(|entry| seen.insert(entry))
 }
 
 fn is_valid_quorum_public_key(bytes: &[u8]) -> bool {

@@ -19,6 +19,9 @@ import {
   verifyTurnkeyAwsAttestation,
 } from "./turnkey.js";
 
+import type { QosIdentityPcrs } from "../wire/types.js";
+export type { QosIdentityPcrs };
+
 const QOS_LIVE_MANIFEST_PCR_COMMITMENT_DOMAIN = "qos-live-manifest-pcr-commitment-v1";
 const QOS_LIVE_MANIFEST_COMMITMENT_PCR_INDEX = 17;
 const QOS_ATTESTABLE_PCR_COUNT = 32;
@@ -26,14 +29,6 @@ const IDENTITY_PCR_INDICES = [0, 1, 2, 3] as const;
 const COSE_SIGN1_LEN = 4;
 const COSE_HEADER_ALG = 1;
 const COSE_ALG_ES384 = -35;
-
-type QosIdentityPcrIndex = (typeof IDENTITY_PCR_INDICES)[number];
-
-/**
- * Independently trusted Nitro measurements for the expected QOS deployment.
- * Never populate these values from `/v1/info` or from the Boot Proof itself.
- */
-export type QosIdentityPcrs = Readonly<Record<QosIdentityPcrIndex, string>>;
 
 type VerifyBootProofInput = {
   /** Public key from a previously signature-checked App Proof. */

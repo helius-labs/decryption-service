@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { sha256 } from "@noble/hashes/sha256";
 
-import { approvedManifestSha256 } from "../../src/attestation/manifest.js";
+import { approvedManifest, approvedManifestSha256 } from "../../src/attestation/manifest.js";
 import { qosJsonHash } from "../../src/attestation/qos-json.js";
 import type { TurnkeyBootProofWire } from "../../src/attestation/turnkey.js";
 import type { QosIdentityPcrs } from "../../src/attestation/boot-proof.js";
@@ -49,6 +49,7 @@ function policyFor(envelope: Envelope): ReleasePolicy {
       })),
     },
     minimumManifestNonce: "0",
+    allowedQosIdentityPcrs: [pcrsFor(envelope)],
     quorumKeyId: "quorum",
     quorumKeyEpoch: "1",
     quorumPublicKey: namespace.quorumKey,
@@ -102,19 +103,52 @@ describe("approved manifest", () => {
 
   it("accepts the fixture envelope the manifest set signed", () => {
     expect(encodeLowerHex(qosJsonHash(envelope.manifest))).toBe(MANIFEST_SHA256);
-    expect(approvedManifestSha256(boot(envelope), policy, pcrs)).toBe(MANIFEST_SHA256);
+    expect(approvedManifestSha256(boot(envelope), policy)).toBe(MANIFEST_SHA256);
+    expect(approvedManifest(boot(envelope), policy)).toEqual({
+      manifestSha256: MANIFEST_SHA256,
+      matchedPcrs: pcrs,
+    });
+  });
+
+  it("matches one exact PCR tuple during a 2-tuple transition and refuses cross-entry mixing", () => {
+    const otherPcrs: QosIdentityPcrs = {
+      0: "99".repeat(48),
+      1: "88".repeat(48),
+      2: "77".repeat(48),
+      3: "66".repeat(48),
+    };
+    const transition: ReleasePolicy = {
+      ...policy,
+      allowedQosIdentityPcrs: [otherPcrs, pcrs],
+    };
+    expect(approvedManifest(boot(envelope), transition)).toEqual({
+      manifestSha256: MANIFEST_SHA256,
+      matchedPcrs: pcrs,
+    });
+
+    // Split tuple (PCR0-1 in entry 0, PCR2-3 in entry 1) must be rejected.
+    const split: ReleasePolicy = {
+      ...policy,
+      allowedQosIdentityPcrs: [
+        { 0: pcrs[0], 1: pcrs[1], 2: otherPcrs[2], 3: otherPcrs[3] },
+        { 0: otherPcrs[0], 1: otherPcrs[1], 2: pcrs[2], 3: pcrs[3] },
+      ],
+    };
+    expect(() => approvedManifest(boot(envelope), split)).toThrow(
+      "BootProofUnverified: manifest",
+    );
   });
 
   it("rejects a mutated manifest, a missing signature, a foreign set, debug mode, and non-empty env", () => {
     const mutated = structuredClone(envelope);
     mutated.manifest.namespace.name = "other-namespace";
-    expect(() => approvedManifestSha256(boot(mutated), policy, pcrs)).toThrow(
+    expect(() => approvedManifestSha256(boot(mutated), policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
     const missing = structuredClone(envelope);
     missing.manifestSetApprovals = [];
-    expect(() => approvedManifestSha256(boot(missing), policy, pcrs)).toThrow(
+    expect(() => approvedManifestSha256(boot(missing), policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
@@ -123,25 +157,25 @@ describe("approved manifest", () => {
       ...foreign.manifestSet,
       members: foreign.manifestSet.members.map((member) => ({ ...member, alias: "someone-else" })),
     };
-    expect(() => approvedManifestSha256(boot(envelope), foreign, pcrs)).toThrow(
+    expect(() => approvedManifestSha256(boot(envelope), foreign)).toThrow(
       "BootProofUnverified: manifest",
     );
 
     const wrongVersion = structuredClone(envelope);
     wrongVersion.manifest.version = "v1";
-    expect(() => approvedManifestSha256(boot(wrongVersion), policy, pcrs)).toThrow(
+    expect(() => approvedManifestSha256(boot(wrongVersion), policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
     const debug = structuredClone(envelope);
     debug.manifest.pivot.debugMode = true;
-    expect(() => approvedManifestSha256(boot(debug), policy, pcrs)).toThrow(
+    expect(() => approvedManifestSha256(boot(debug), policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
     const withEnv = structuredClone(envelope);
     withEnv.manifest.pivot.env = { FOO: "bar" };
-    expect(() => approvedManifestSha256(boot(withEnv), policy, pcrs)).toThrow(
+    expect(() => approvedManifestSha256(boot(withEnv), policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
@@ -150,14 +184,14 @@ describe("approved manifest", () => {
     const duplicateBoot = {
       qosManifestEnvelopeB64: Buffer.from(duplicateKeyJson).toString("base64"),
     } as TurnkeyBootProofWire;
-    expect(() => approvedManifestSha256(duplicateBoot, policy, pcrs)).toThrow(
+    expect(() => approvedManifestSha256(duplicateBoot, policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
     const invalidUtf8Boot = {
       qosManifestEnvelopeB64: Buffer.from([0xff, 0xfe, 0xfd]).toString("base64"),
     } as TurnkeyBootProofWire;
-    expect(() => approvedManifestSha256(invalidUtf8Boot, policy, pcrs)).toThrow(
+    expect(() => approvedManifestSha256(invalidUtf8Boot, policy)).toThrow(
       "BootProofUnverified: manifest",
     );
   });

@@ -212,6 +212,7 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
                 .collect(),
         },
         minimum_manifest_nonce: 0,
+        allowed_qos_identity_pcrs: vec![pcrs],
         quorum_key_id: "quorum".into(),
         quorum_key_epoch: 1,
         quorum_public_key: manifest.namespace.quorum_key.clone(),
@@ -223,20 +224,74 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
         expires_at_ms: 1,
         revocation_epoch: 0,
     };
-    let digest = approved_manifest_digest(bytes, &policy, &pcrs).unwrap();
+    let (digest, matched_pcrs) = approved_manifest_digest(bytes, &policy).unwrap();
     assert_eq!(digest, canonical_json_hash(manifest));
+    assert_eq!(matched_pcrs, pcrs);
+
+    // Transition policy with 2 distinct PCR tuples matches whichever single tuple
+    // the manifest carries and returns that exact tuple for Nitro PCR binding.
+    let other_pcrs = IdentityPcrs {
+        pcr0: [0x99; SHA384_LEN],
+        pcr1: [0x88; SHA384_LEN],
+        pcr2: [0x77; SHA384_LEN],
+        pcr3: [0x66; SHA384_LEN],
+    };
+    let mut transition = policy.clone();
+    transition.allowed_qos_identity_pcrs = vec![other_pcrs, pcrs];
+    let (transition_digest, transition_matched) =
+        approved_manifest_digest(bytes, &transition).unwrap();
+    assert_eq!(transition_digest, digest);
+    assert_eq!(transition_matched, pcrs);
+
+    // Cross-entry mix-and-match is impossible: a policy whose tuple 0 matches PCR0-1
+    // and tuple 1 matches PCR2-3 must be rejected.
+    let mut split = policy.clone();
+    split.allowed_qos_identity_pcrs = vec![
+        IdentityPcrs {
+            pcr0: pcrs.pcr0,
+            pcr1: pcrs.pcr1,
+            pcr2: other_pcrs.pcr2,
+            pcr3: other_pcrs.pcr3,
+        },
+        IdentityPcrs {
+            pcr0: other_pcrs.pcr0,
+            pcr1: other_pcrs.pcr1,
+            pcr2: pcrs.pcr2,
+            pcr3: pcrs.pcr3,
+        },
+    ];
+    assert_eq!(
+        approved_manifest_digest(bytes, &split).unwrap_err().detail,
+        Some("manifest")
+    );
+
+    // If the Nitro attestation carries the OTHER allowed tuple (`other_pcrs`) while
+    // the manifest carried `pcrs`, verifying against `transition_matched` rejects it
+    // at the bindings stage (never mixing manifest tuple 0 with Nitro tuple 1).
+    let ephemeral = [0x04; QOS_P256_PUBLIC_LEN];
+    let mismatched_nitro = synthetic_boot(&transition_digest, &ephemeral, &other_pcrs.pcr0);
+    assert_eq!(
+        verify_boot_proof(
+            &ephemeral,
+            &mismatched_nitro,
+            &transition_digest,
+            &transition_matched,
+            1_000_000,
+        )
+        .unwrap_err()
+        .detail,
+        Some("bindings")
+    );
 
     let mut foreign = policy.clone();
     foreign.manifest_set.members[0].alias = "someone-else".into();
-    let error = approved_manifest_digest(bytes, &foreign, &pcrs).unwrap_err();
+    let error = approved_manifest_digest(bytes, &foreign).unwrap_err();
     assert_eq!(error.detail, Some("manifest"));
 
     let mut raised = policy.clone();
     raised.minimum_manifest_nonce = u64::from(manifest.namespace.nonce) + 1;
     assert_eq!(
-        approved_manifest_digest(bytes, &raised, &pcrs)
-            .unwrap_err()
-            .detail,
+        approved_manifest_digest(bytes, &raised).unwrap_err().detail,
         Some("manifest")
     );
 
@@ -244,7 +299,7 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
     parsed["manifest"]["namespace"]["name"] = serde_json::json!("other-namespace");
     let mutated = serde_json::to_vec(&parsed).unwrap();
     assert_eq!(
-        approved_manifest_digest(&mutated, &policy, &pcrs)
+        approved_manifest_digest(&mutated, &policy)
             .unwrap_err()
             .detail,
         Some("manifest")
@@ -254,7 +309,7 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
     parsed["manifest"]["pivot"]["debugMode"] = serde_json::json!(true);
     let debug = serde_json::to_vec(&parsed).unwrap();
     assert_eq!(
-        approved_manifest_digest(&debug, &policy, &pcrs)
+        approved_manifest_digest(&debug, &policy)
             .unwrap_err()
             .detail,
         Some("manifest")
@@ -265,7 +320,7 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
         serde_json::json!({ "FOO": { "plain": { "value": "bar" } } });
     let with_env = serde_json::to_vec(&parsed).unwrap();
     assert_eq!(
-        approved_manifest_digest(&with_env, &policy, &pcrs)
+        approved_manifest_digest(&with_env, &policy)
             .unwrap_err()
             .detail,
         Some("manifest")
@@ -275,7 +330,7 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
     parsed["manifestSetApprovals"] = serde_json::json!([]);
     let missing = serde_json::to_vec(&parsed).unwrap();
     assert_eq!(
-        approved_manifest_digest(&missing, &policy, &pcrs)
+        approved_manifest_digest(&missing, &policy)
             .unwrap_err()
             .detail,
         Some("manifest")

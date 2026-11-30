@@ -119,6 +119,7 @@ fn signed_policy(gate: &Gate) -> (SignedReleasePolicy, PinnedReleaseAuthorities)
         namespace: "fixture-namespace".into(),
         manifest_set: test_manifest_set(),
         minimum_manifest_nonce: 0,
+        allowed_qos_identity_pcrs: vec![pcrs()],
         quorum_key_id: "quorum".into(),
         quorum_key_epoch: 1,
         quorum_public_key: gate.ephemeral.clone(),
@@ -176,8 +177,8 @@ fn gate() -> (Gate, Rc<RefCell<Vec<String>>>) {
     )
 }
 
-fn pcrs() -> IdentityPcrs {
-    IdentityPcrs {
+fn pcrs() -> spr_tvc_wire::IdentityPcrs {
+    spr_tvc_wire::IdentityPcrs {
         pcr0: [1; 48],
         pcr1: [1; 48],
         pcr2: [1; 48],
@@ -198,13 +199,9 @@ fn rejects_an_endpoint_that_is_not_an_https_origin() {
         let (release, authorities) = signed_policy(&transport);
         let Err(error) = OperationsClient::connect(
             Network::Devnet,
-            OperationsConfig {
-                endpoint: invalid.into(),
-                api_key: "test-key".into(),
-            },
+            OperationsConfig::new(invalid, "test-key"),
             release,
             authorities,
-            pcrs(),
             transport,
         ) else {
             panic!("expected endpoint {invalid} to be refused");
@@ -224,13 +221,9 @@ fn the_first_operation_checks_the_boot_proof() {
     let owner = [7u8; 32];
     let client = OperationsClient::connect(
         Network::Devnet,
-        OperationsConfig {
-            endpoint: "https://gate.example".into(),
-            api_key: "test-key".into(),
-        },
+        OperationsConfig::new("https://gate.example", "test-key"),
         release,
         authorities,
-        pcrs(),
         transport,
     )
     .expect("the pin is enough to connect");
@@ -249,18 +242,278 @@ fn the_first_operation_checks_the_boot_proof() {
 }
 
 #[test]
+fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldown() {
+    use qos_core::protocol::services::boot::manifest::VersionedManifestEnvelope;
+    use spr_tvc_wire::constants::SHA384_LEN;
+
+    let manifest_bytes = include_bytes!(
+        "../../../../decryption-service/tests/fixtures/qos-0.12.1-manifest-envelope.json"
+    );
+    let versioned = VersionedManifestEnvelope::try_from_slice_compat(manifest_bytes).unwrap();
+    let VersionedManifestEnvelope::V2(envelope) = &versioned else {
+        panic!("fixture envelope is v2");
+    };
+    let manifest = &envelope.manifest;
+    let pcr = |bytes: &[u8]| -> [u8; SHA384_LEN] { bytes.try_into().unwrap() };
+    let new_pcrs = spr_tvc_wire::IdentityPcrs {
+        pcr0: pcr(&manifest.enclave.pcr0),
+        pcr1: pcr(&manifest.enclave.pcr1),
+        pcr2: pcr(&manifest.enclave.pcr2),
+        pcr3: pcr(&manifest.enclave.pcr3),
+    };
+    let old_pcrs = pcrs();
+
+    struct ReactiveGate {
+        inner: Gate,
+        manifest_b64: String,
+        cdn_body: RefCell<Option<Vec<u8>>>,
+    }
+
+    impl Transport for ReactiveGate {
+        fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
+            self.inner.urls.borrow_mut().push(format!("GET {url}"));
+            let body = self
+                .cdn_body
+                .borrow()
+                .clone()
+                .ok_or(ClientError::Transport)?;
+            if body.len() > max_bytes {
+                return Err(ClientError::ResponseTooLarge);
+            }
+            Ok(body)
+        }
+
+        fn post(&self, url: &str, body: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
+            self.inner.post(url, body, max_bytes)
+        }
+
+        fn post_with_api_key(
+            &self,
+            url: &str,
+            api_key: &str,
+            body: &str,
+            _: usize,
+        ) -> Result<Vec<u8>, ClientError> {
+            assert_eq!(api_key, "test-key");
+            self.inner.urls.borrow_mut().push(format!("POST {url}"));
+            let request: EncryptedRequest = parse_strict_json(body).unwrap();
+            let inner = self.inner.encryption.decrypt(&request.ciphertext).unwrap();
+            let inner = std::str::from_utf8(&inner).unwrap();
+            let service = parse_service_request(inner).unwrap();
+            let proof_payload = "{}";
+            let signature =
+                sign_p256_message(&self.inner.signing_secret, proof_payload.as_bytes()).unwrap();
+            let answer = serde_json::json!({
+                "response": EncryptedResponse {
+                    version: API_VERSION,
+                    request_id: service.request_id,
+                    encrypted_result: vec![0],
+                    tvc_app_proof: AppProof {
+                        scheme: TVC_APP_PROOF_SCHEME.into(),
+                        public_key: self.inner.ephemeral.clone(),
+                        proof_payload: proof_payload.into(),
+                        signature: signature.to_vec(),
+                    },
+                },
+                "bootProof": {
+                    "awsAttestationDocB64": base64::engine::general_purpose::STANDARD.encode(b"no"),
+                    "ephemeralPublicKeyHex": encode_lower_hex(&self.inner.ephemeral),
+                    "qosManifestEnvelopeB64": self.manifest_b64,
+                },
+            });
+            Ok(jcs_serialize(&answer).unwrap().into_bytes())
+        }
+    }
+
+    let (base_gate, urls) = gate();
+    let secret = [4u8; 32];
+    let point = SigningKey::from_slice(&secret)
+        .unwrap()
+        .verifying_key()
+        .to_sec1_point(false);
+    let manifest_set = ManifestSetPolicy {
+        threshold: manifest.manifest_set.threshold,
+        members: manifest
+            .manifest_set
+            .members
+            .iter()
+            .map(|member| ManifestSetMember {
+                alias: member.alias.clone(),
+                public_key: member.pub_key.clone(),
+            })
+            .collect(),
+    };
+    let make_signed = |allowed: Vec<spr_tvc_wire::IdentityPcrs>,
+                       quorum_public_key: Vec<u8>,
+                       valid_from_ms: u64| {
+        let policy = ReleasePolicy {
+            version: API_VERSION,
+            network: Network::Devnet,
+            security_domain_id: [0; 32],
+            namespace: manifest.namespace.name.clone(),
+            manifest_set: manifest_set.clone(),
+            minimum_manifest_nonce: 0,
+            allowed_qos_identity_pcrs: allowed,
+            quorum_key_id: "quorum".into(),
+            quorum_key_epoch: 1,
+            quorum_public_key,
+            allowed_operations: vec![
+                OperationKind::ServicePublicKeys,
+                OperationKind::ServiceDecrypt,
+            ],
+            max_encrypted_request_bytes: 1_000_000,
+            max_encrypted_response_bytes: 1_000_000,
+            turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID.into(),
+            valid_from_ms,
+            expires_at_ms: u64::MAX,
+            revocation_epoch: 0,
+        };
+        let signature = sign_release_policy(&policy, &secret).unwrap();
+        SignedReleasePolicy {
+            policy,
+            authority_set_id: "authorities".into(),
+            signatures: vec![ReleaseAuthoritySignature {
+                key_id: "authority".into(),
+                signature: signature.to_vec(),
+            }],
+        }
+    };
+    let authorities = PinnedReleaseAuthorities {
+        authority_set_id: "authorities".into(),
+        threshold: 1,
+        keys: vec![ReleaseAuthorityKey {
+            key_id: "authority".into(),
+            public_key: point.as_bytes().to_vec(),
+        }],
+        minimum_revocation_epoch: 0,
+    };
+
+    // Confirm that rotating from [old_pcrs] to [old_pcrs, new_pcrs] transitions the real
+    // manifest envelope from BootProofUnverified("manifest") to passing the manifest check.
+    let manifest_v1 = make_signed(vec![old_pcrs], manifest.namespace.quorum_key.clone(), 1_000);
+    let manifest_v2 = make_signed(
+        vec![old_pcrs, new_pcrs],
+        manifest.namespace.quorum_key.clone(),
+        2_000,
+    );
+    let proof_payload = "{}";
+    let proof_sig = sign_p256_message(&base_gate.signing_secret, proof_payload.as_bytes()).unwrap();
+    let app_proof = AppProof {
+        scheme: TVC_APP_PROOF_SCHEME.into(),
+        public_key: base_gate.ephemeral.clone(),
+        proof_payload: proof_payload.into(),
+        signature: proof_sig.to_vec(),
+    };
+    let real_manifest_boot = BootProof {
+        attestation: b"not-cbor".to_vec(),
+        ephemeral_public_key: base_gate.ephemeral.as_slice().try_into().unwrap(),
+        manifest_envelope: manifest_bytes.to_vec(),
+    };
+    assert!(matches!(
+        verify_reply_boot(&manifest_v1, &app_proof, &real_manifest_boot, 5_000),
+        Err(ClientError::Protocol(TvcError {
+            code: ErrorCode::BootProofUnverified,
+            detail: Some("manifest"),
+        }))
+    ));
+    assert!(matches!(
+        verify_reply_boot(&manifest_v2, &app_proof, &real_manifest_boot, 5_000),
+        Err(ClientError::Protocol(TvcError {
+            code: ErrorCode::BootProofUnverified,
+            detail: Some("decode"),
+        }))
+    ));
+
+    let policy_v1 = make_signed(vec![old_pcrs], base_gate.ephemeral.clone(), 1_000);
+    let policy_v2 = make_signed(vec![old_pcrs, new_pcrs], base_gate.ephemeral.clone(), 2_000);
+
+    // Note: initial policy_v1 starts cached at fetch time, then CDN rotates to policy_v2 before
+    // the operation reply arrives with the new_pcrs manifest envelope.
+    let transport = ReactiveGate {
+        inner: base_gate,
+        manifest_b64: base64::engine::general_purpose::STANDARD.encode(manifest_bytes),
+        cdn_body: RefCell::new(Some(jcs_serialize(&policy_v1).unwrap().into_bytes())),
+    };
+    let client = OperationsClient::connect_with_clock(
+        Network::Devnet,
+        OperationsConfig::new("https://gate.example", "test-key").with_dynamic_policy(
+            DynamicPolicyConfig {
+                policy_url: "https://cdn.example/spr-tvc/devnet.json".into(),
+                cache_ttl_ms: Some(300_000),
+                refresh_cooldown_ms: Some(10_000),
+            },
+        ),
+        Some(policy_v1),
+        authorities,
+        transport,
+        Some(|| 5_000),
+    )
+    .expect("dynamic client connects");
+
+    // Pre-warm cache with policy_v1 (simulating cache hit within TTL), then rotate CDN to policy_v2.
+    assert_eq!(
+        client
+            .session
+            .current_policy(&client.transport)
+            .unwrap()
+            .allowed_qos_identity_pcrs,
+        vec![old_pcrs]
+    );
+    *client.transport.cdn_body.borrow_mut() = Some(jcs_serialize(&policy_v2).unwrap().into_bytes());
+
+    let owner = [7u8; 32];
+    let Err(error) = client.address(&owner) else {
+        panic!("expected synthetic attestation bytes to fail at decode after manifest check");
+    };
+    // Because manifest.namespace.quorum_key != gate.ephemeral, approved_manifest_digest fails at "manifest",
+    // which triggers ONE reactive GET to the CDN and adopts policy_v2, then re-checks.
+    assert!(matches!(
+        error,
+        ClientError::Protocol(TvcError {
+            code: ErrorCode::BootProofUnverified,
+            detail: Some("manifest"),
+        })
+    ));
+    assert_eq!(
+        urls.borrow().as_slice(),
+        [
+            "GET https://cdn.example/spr-tvc/devnet.json",
+            "POST https://gate.example/v1/decryption/operations",
+            "GET https://cdn.example/spr-tvc/devnet.json",
+        ]
+    );
+    assert_eq!(
+        client
+            .session
+            .require_current()
+            .unwrap()
+            .policy
+            .allowed_qos_identity_pcrs,
+        vec![old_pcrs, new_pcrs]
+    );
+
+    // Second mismatch within cooldown does NOT hit the CDN again.
+    let _ = client.address(&owner);
+    assert_eq!(
+        urls.borrow().as_slice(),
+        [
+            "GET https://cdn.example/spr-tvc/devnet.json",
+            "POST https://gate.example/v1/decryption/operations",
+            "GET https://cdn.example/spr-tvc/devnet.json",
+            "POST https://gate.example/v1/decryption/operations",
+        ]
+    );
+}
+
+#[test]
 fn rejects_unpinned_mainnet_before_connecting() {
     let (transport, urls) = gate();
     let (release, authorities) = signed_policy(&transport);
     let Err(error) = OperationsClient::connect(
         Network::Mainnet,
-        OperationsConfig {
-            endpoint: "https://gate.example".into(),
-            api_key: "test-key".into(),
-        },
+        OperationsConfig::new("https://gate.example", "test-key"),
         release,
         authorities,
-        pcrs(),
         transport,
     ) else {
         panic!("expected unpinned mainnet to fail closed");

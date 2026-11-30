@@ -58,12 +58,14 @@ pub struct BootProof {
     pub manifest_envelope: Vec<u8>,
 }
 
-/// The manifest hash when the pinned manifest set approved this envelope.
+/// The manifest hash and matched PCR tuple when the pinned manifest set approved this envelope.
+///
+/// The caller must check the Nitro attestation document's PCR0–3 against the returned
+/// [`IdentityPcrs`] so manifest and attestation measurements never mix across allowed entries.
 pub(crate) fn approved_manifest_digest(
     envelope: &[u8],
     policy: &ReleasePolicy,
-    pcrs: &IdentityPcrs,
-) -> Result<[u8; SHA256_LEN], TvcError> {
+) -> Result<([u8; SHA256_LEN], IdentityPcrs), TvcError> {
     use qos_core::protocol::services::boot::manifest::{
         canonical_json_hash, VersionedManifestEnvelope,
     };
@@ -88,14 +90,21 @@ pub(crate) fn approved_manifest_digest(
         || manifest.namespace.name != policy.namespace
         || manifest.namespace.nonce < floor
         || manifest.namespace.quorum_key != policy.quorum_public_key
-        || !pcr_bytes(&manifest.enclave.pcr0, &pcrs.pcr0)
-        || !pcr_bytes(&manifest.enclave.pcr1, &pcrs.pcr1)
-        || !pcr_bytes(&manifest.enclave.pcr2, &pcrs.pcr2)
-        || !pcr_bytes(&manifest.enclave.pcr3, &pcrs.pcr3)
     {
         return Err(fail());
     }
-    Ok(canonical_json_hash(manifest))
+    let matched_pcrs = policy
+        .allowed_qos_identity_pcrs
+        .iter()
+        .copied()
+        .find(|pcrs| {
+            pcr_bytes(&manifest.enclave.pcr0, &pcrs.pcr0)
+                && pcr_bytes(&manifest.enclave.pcr1, &pcrs.pcr1)
+                && pcr_bytes(&manifest.enclave.pcr2, &pcrs.pcr2)
+                && pcr_bytes(&manifest.enclave.pcr3, &pcrs.pcr3)
+        })
+        .ok_or_else(fail)?;
+    Ok((canonical_json_hash(manifest), matched_pcrs))
 }
 
 fn same_manifest_set(

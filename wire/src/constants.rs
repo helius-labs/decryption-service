@@ -37,6 +37,13 @@ pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 /// Maximum length of pinned namespace and manifest-set member identifiers.
 pub const MAX_IDENTIFIER_LEN: usize = 128;
 
+/// Maximum number of distinct QOS Nitro identity PCR0–3 tuples allowed in one
+/// release policy (`1` in steady state, `2` during a zero-downtime QOS upgrade).
+pub const MAX_ALLOWED_QOS_IDENTITY_PCRS: usize = 2;
+
+/// Maximum UTF-8 response size accepted when fetching a dynamic signed release policy.
+pub const MAX_RELEASE_POLICY_BYTES: usize = 64 * 1024;
+
 /// Minimum threshold required for mainnet release authorities and manifest/share quorums.
 pub const MIN_MAINNET_THRESHOLD: u8 = 2;
 

@@ -23,14 +23,14 @@ import {
 } from "../wire/types.js";
 import { createDefaultTransport, type DecryptionServiceTransport } from "./http.js";
 import { verifyBootProof, type QosIdentityPcrs } from "../attestation/boot-proof.js";
-import { approvedManifestSha256 } from "../attestation/manifest.js";
+import { approvedManifest } from "../attestation/manifest.js";
 import type {
   TurnkeyAppProofWire,
   TurnkeyBootProofWire,
 } from "../attestation/turnkey.js";
-import { verifySignedReleasePolicy } from "../attestation/release-policy.js";
 import { fetchDiscovery, fetchPing, lookupBootProof, type EnclaveBackend } from "./backend.js";
 import { requireCurrentReleasePolicy } from "./operations.js";
+import { createPolicyStore, type PolicyStore } from "./policy.js";
 
 const PING_RESPONSE_KEYS = ["version", "tvc_app_proof"] as const;
 
@@ -49,8 +49,16 @@ export type DecryptionServiceConnectionConfig = {
   network: Network;
   /** Where the client reaches the enclave. */
   backend: EnclaveBackend;
-  /** The release the enclave is verified against. */
-  release: ReleaseTrust;
+  /** The release the enclave is verified against (or initial fallback when `policyUrl` is set). */
+  release?: ReleaseTrust;
+  /** Optional persistent policy store shared across session refreshes to preserve monotonicity. */
+  policyStore?: PolicyStore;
+  /** Optional static HTTPS URL serving a `SignedReleasePolicy` JSON document. */
+  policyUrl?: URL;
+  /** Optional CDN policy cache TTL in milliseconds (default 5 minutes). */
+  policyCacheTtlMs?: number;
+  /** Optional reactive refresh cooldown in milliseconds (default 10 seconds). */
+  policyRefreshCooldownMs?: number;
   /**
    * Verifier clock. A function, not an instant: a fixed value would freeze
    * request timestamps and certificate-chain validation for the client's
@@ -78,6 +86,7 @@ export type ConnectedTvcRuntime = {
   readonly releasePolicyValidFromMs: bigint;
   readonly releasePolicyExpiresAtMs: bigint;
   readonly nowMs: () => bigint;
+  readonly isPolicyStale?: () => boolean;
   readonly trustVerifier: {
     verifyOperationAppProof(
       proof: TurnkeyAppProofWire,
@@ -212,17 +221,61 @@ export async function verifyLiveReplica(input: VerifyLiveReplicaInput): Promise<
   }), signal);
 }
 
+function isPolicyMismatchBootError(error: unknown): boolean {
+  return (
+    error instanceof DecryptionServiceError &&
+    error.code === "BootProofUnverified" &&
+    (error.message.endsWith(": manifest") || error.message.endsWith(": bindings"))
+  );
+}
+
 export async function connectAndVerifyTvc(
   config: DecryptionServiceConnectionConfig,
   signal?: AbortSignal,
 ): Promise<ConnectedTvcRuntime> {
   signal?.throwIfAborted();
   const nowMs = config.nowMs ?? (() => BigInt(Date.now()));
-  const { backend, network, release } = config;
-  const { releasePolicy, qosIdentityPcrs } = release;
-  verifySignedReleasePolicy(releasePolicy, release.releaseAuthorities, network, nowMs());
-  const target = serviceTargetFromPolicy(releasePolicy.policy);
   const transport = config.transport ?? createDefaultTransport();
+  const { backend, network } = config;
+  const store = config.policyStore ?? (() => {
+    if (!config.release) {
+      throw new DecryptionServiceError("ReleaseNotPinned");
+    }
+    return createPolicyStore({
+      network,
+      initialPolicy: config.release.releasePolicy,
+      releaseAuthorities: config.release.releaseAuthorities,
+      mainnetTrust: null,
+      ...(config.policyUrl ? { policyUrl: config.policyUrl } : {}),
+      ...(config.policyCacheTtlMs !== undefined ? { cacheTtlMs: config.policyCacheTtlMs } : {}),
+      ...(config.policyRefreshCooldownMs !== undefined
+        ? { refreshCooldownMs: config.policyRefreshCooldownMs }
+        : {}),
+      transport,
+      nowMs,
+    });
+  })();
+
+  const activePolicy = await store.getCurrentPolicy(signal);
+  const policyGeneration = store.generation();
+  const target = serviceTargetFromPolicy(activePolicy.policy);
+
+  const verifyAgainstPolicy = async (
+    appProof: TurnkeyAppProofWire,
+    proof: TurnkeyBootProofWire,
+    policy: ReleasePolicy,
+    verificationNow: bigint,
+    verifySignal?: AbortSignal,
+  ) => {
+    const { manifestSha256, matchedPcrs } = approvedManifest(proof, policy);
+    return awaitWithSignal(verifyBootProof({
+      ephemeralPublicKey: appProof.publicKey,
+      bootProof: proof,
+      expectedManifestSha256: manifestSha256,
+      expectedPcrs: matchedPcrs,
+      nowMs: verificationNow,
+    }), verifySignal);
+  };
 
   const verifyReplica = async (
     appProof: TurnkeyAppProofWire,
@@ -231,27 +284,29 @@ export async function connectAndVerifyTvc(
     bootProof?: TurnkeyBootProofWire,
   ) => {
     const proof = bootProof ?? await lookupBootProof(backend, appProof, verifySignal);
-    return awaitWithSignal(verifyBootProof({
-      ephemeralPublicKey: appProof.publicKey,
-      bootProof: proof,
-      expectedManifestSha256: approvedManifestSha256(
-        proof,
-        releasePolicy.policy,
-        qosIdentityPcrs,
-      ),
-      expectedPcrs: qosIdentityPcrs,
-      nowMs: verificationNow,
-    }), verifySignal);
+    const current = store.requireCurrent(verificationNow);
+    try {
+      await verifyAgainstPolicy(appProof, proof, current.policy, verificationNow, verifySignal);
+    } catch (error) {
+      if (!isPolicyMismatchBootError(error)) throw error;
+      const updated = await store.tryReactiveRefresh(verifySignal);
+      if (!updated) throw error;
+      await verifyAgainstPolicy(appProof, proof, updated.policy, nowMs(), verifySignal);
+    }
   };
 
-  const releasePolicyValidFromMs = BigInt(releasePolicy.policy.validFromMs);
-  const releasePolicyExpiresAtMs = BigInt(releasePolicy.policy.expiresAtMs);
+  const releasePolicyValidFromMs = BigInt(activePolicy.policy.validFromMs);
+  const releasePolicyExpiresAtMs = BigInt(activePolicy.policy.expiresAtMs);
   const trustVerifier: ConnectedTvcRuntime["trustVerifier"] = Object.freeze({
     async verifyOperationAppProof(operationAppProof, operationSignal, bootProof) {
       operationSignal?.throwIfAborted();
       const verificationNow = nowMs();
+      const current = store.requireCurrent(verificationNow);
       requireCurrentReleasePolicy(
-        { releasePolicyValidFromMs, releasePolicyExpiresAtMs },
+        {
+          releasePolicyValidFromMs: BigInt(current.policy.validFromMs),
+          releasePolicyExpiresAtMs: BigInt(current.policy.expiresAtMs),
+        },
         verificationNow,
       );
       await verifyReplica(operationAppProof, verificationNow, operationSignal, bootProof);
@@ -265,6 +320,7 @@ export async function connectAndVerifyTvc(
     releasePolicyValidFromMs,
     releasePolicyExpiresAtMs,
     nowMs,
+    isPolicyStale: () => store.isStale() || store.generation() !== policyGeneration,
     trustVerifier,
   };
 }

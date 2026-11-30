@@ -13,9 +13,7 @@ use spr_tvc_wire::decryption_service::SERVICE_PROOF_TYPE;
 use spr_tvc_wire::encoding::jcs_serialize;
 use spr_tvc_wire::encoding::{is_rfc8785, parse_strict_json};
 use spr_tvc_wire::error::{ErrorCode, TvcError};
-use spr_tvc_wire::release::{
-    verify_signed_release_policy, IdentityPcrs, MainnetTrust, PinnedReleaseAuthorities,
-};
+use spr_tvc_wire::release::{MainnetTrust, PinnedReleaseAuthorities};
 use spr_tvc_wire::types::{AppProof, Network, OperationKind, ReleasePolicy, SignedReleasePolicy};
 #[cfg(feature = "local-dev")]
 use spr_tvc_wire::types::{QosPingChallenge, QosPingRequest, QosPingResponse, ServiceInfo};
@@ -27,31 +25,18 @@ pub(crate) fn pinned_mainnet_trust() -> Result<Option<MainnetTrust>, TvcError> {
     parse_strict_json(MAINNET_TRUST_JSON)
 }
 
+#[cfg(test)]
 pub(crate) fn bind_mainnet_release(
     release: &SignedReleasePolicy,
     authorities: &PinnedReleaseAuthorities,
-    pcrs: &IdentityPcrs,
     trust: Option<&MainnetTrust>,
 ) -> Result<(), TvcError> {
     let trust = trust.ok_or_else(|| TvcError::new(ErrorCode::ReleaseNotPinned))?;
-    trust.bind_release(release, authorities, pcrs)
-}
-
-pub(crate) fn verify_connection_release(
-    network: Network,
-    release: &SignedReleasePolicy,
-    authorities: &PinnedReleaseAuthorities,
-    pcrs: &IdentityPcrs,
-    now: u64,
-) -> Result<(), TvcError> {
-    if network == Network::Mainnet {
-        let trust = pinned_mainnet_trust()?;
-        bind_mainnet_release(release, authorities, pcrs, trust.as_ref())?;
-    }
-    verify_signed_release_policy(release, authorities, network, now)
+    trust.bind_release(release, authorities)
 }
 
 use crate::attestation::{approved_manifest_digest, now_ms, verify_boot_proof, BootProof};
+use crate::policy::{DynamicPolicyConfig, PolicyStore};
 use crate::transport::Transport;
 use crate::ClientError;
 
@@ -72,9 +57,9 @@ impl BootProofs for () {
 pub struct ConnectConfig<T, B> {
     pub network: Network,
     pub endpoint: String,
-    pub release: SignedReleasePolicy,
+    pub release: Option<SignedReleasePolicy>,
     pub authorities: PinnedReleaseAuthorities,
-    pub pcrs: IdentityPcrs,
+    pub dynamic_policy: Option<DynamicPolicyConfig>,
     pub transport: T,
     pub boot_proofs: B,
     pub now_ms: Option<fn() -> u64>,
@@ -82,10 +67,8 @@ pub struct ConnectConfig<T, B> {
 
 pub(crate) struct Session<B> {
     endpoint: String,
-    release: SignedReleasePolicy,
-    pcrs: IdentityPcrs,
+    policies: PolicyStore,
     boot_proofs: B,
-    now_ms: fn() -> u64,
     /// Set only by the loopback testkit. A reply must come from this key.
     expected_ephemeral: Option<[u8; QOS_P256_PUBLIC_LEN]>,
 }
@@ -99,20 +82,24 @@ impl<B: BootProofs> Session<B> {
         } else {
             config.now_ms.unwrap_or(now_ms)
         };
-        verify_connection_release(
+        let mainnet_trust = if config.network == Network::Mainnet {
+            pinned_mainnet_trust()?
+        } else {
+            None
+        };
+        let policies = PolicyStore::new(
             config.network,
-            &config.release,
-            &config.authorities,
-            &config.pcrs,
-            now(),
+            config.release,
+            config.authorities,
+            mainnet_trust,
+            config.dynamic_policy,
+            now,
         )?;
         Ok((
             Self {
                 endpoint: config.endpoint,
-                release: config.release,
-                pcrs: config.pcrs,
+                policies,
                 boot_proofs: config.boot_proofs,
-                now_ms: now,
                 expected_ephemeral: None,
             },
             config.transport,
@@ -124,19 +111,33 @@ impl<B: BootProofs> Session<B> {
     }
 
     pub(crate) fn now_ms(&self) -> u64 {
-        (self.now_ms)()
+        self.policies.now_ms()
     }
 
-    pub(crate) fn require_current(&self) -> Result<(), TvcError> {
-        let now = self.now_ms();
-        if now < self.release.policy.valid_from_ms || now > self.release.policy.expires_at_ms {
-            return Err(TvcError::new(ErrorCode::ExpiredRequest));
-        }
-        Ok(())
+    pub(crate) fn current_policy<T: Transport>(
+        &self,
+        transport: &T,
+    ) -> Result<ReleasePolicy, ClientError> {
+        Ok(self.policies.current_policy(transport)?.policy)
     }
 
-    pub(crate) fn verify_operation_key(&self, proof: &AppProof) -> Result<(), ClientError> {
-        self.require_current()?;
+    pub(crate) fn require_current(&self) -> Result<SignedReleasePolicy, ClientError> {
+        self.policies.require_current()
+    }
+
+    pub(crate) fn try_reactive_refresh<T: Transport>(
+        &self,
+        transport: &T,
+    ) -> Result<Option<SignedReleasePolicy>, ClientError> {
+        self.policies.try_reactive_refresh(transport)
+    }
+
+    pub(crate) fn verify_operation_key<T: Transport>(
+        &self,
+        proof: &AppProof,
+        transport: &T,
+    ) -> Result<(), ClientError> {
+        let release = self.require_current()?;
         if let Some(expected) = self.expected_ephemeral {
             let key = ephemeral_key(&proof.public_key)?;
             if key != expected {
@@ -144,39 +145,44 @@ impl<B: BootProofs> Session<B> {
             }
             return Ok(());
         }
-        verify_key(
-            &self.boot_proofs,
-            &self.release,
-            &self.pcrs,
-            proof,
-            self.now_ms(),
-        )
-    }
-
-    pub(crate) fn release(&self) -> &SignedReleasePolicy {
-        &self.release
-    }
-
-    pub(crate) fn pcrs(&self) -> &IdentityPcrs {
-        &self.pcrs
+        let key = ephemeral_key(&proof.public_key)?;
+        let boot = self.boot_proofs.boot_proof(&key)?;
+        let now = self.now_ms();
+        match verify_boot_against_policy(&key, &boot, &release.policy, now) {
+            Ok(()) => Ok(()),
+            Err(error) if is_policy_mismatch_boot_error(&error) => {
+                if let Some(updated) = self.try_reactive_refresh(transport)? {
+                    verify_boot_against_policy(&key, &boot, &updated.policy, self.now_ms())
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
 impl Session<()> {
-    pub(crate) fn verified(
-        endpoint: String,
-        release: SignedReleasePolicy,
-        pcrs: IdentityPcrs,
-        now_ms: fn() -> u64,
-    ) -> Self {
+    pub(crate) fn from_policy_store(endpoint: String, policies: PolicyStore) -> Self {
         Self {
             endpoint,
-            release,
-            pcrs,
+            policies,
             boot_proofs: (),
-            now_ms,
             expected_ephemeral: None,
         }
+    }
+
+    #[cfg(feature = "local-dev")]
+    pub(crate) fn verified_local(
+        endpoint: String,
+        release: SignedReleasePolicy,
+        now_ms: fn() -> u64,
+    ) -> Self {
+        let network = release.policy.network;
+        Self::from_policy_store(
+            endpoint,
+            PolicyStore::static_verified(network, release, now_ms),
+        )
     }
 
     #[cfg(feature = "local-dev")]
@@ -186,32 +192,36 @@ impl Session<()> {
     }
 }
 
-fn verify_key<B: BootProofs>(
-    boot_proofs: &B,
-    release: &SignedReleasePolicy,
-    pcrs: &IdentityPcrs,
-    proof: &AppProof,
+fn verify_boot_against_policy(
+    key: &[u8; QOS_P256_PUBLIC_LEN],
+    boot: &BootProof,
+    policy: &ReleasePolicy,
     now: u64,
 ) -> Result<(), ClientError> {
-    let key = ephemeral_key(&proof.public_key)?;
-    let boot = boot_proofs.boot_proof(&key)?;
-    let digest = approved_manifest_digest(&boot.manifest_envelope, &release.policy, pcrs)?;
-    verify_boot_proof(&key, &boot, &digest, pcrs, now)?;
+    let (digest, matched_pcrs) = approved_manifest_digest(&boot.manifest_envelope, policy)?;
+    verify_boot_proof(key, boot, &digest, &matched_pcrs, now)?;
     Ok(())
+}
+
+pub(crate) fn is_policy_mismatch_boot_error(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Protocol(TvcError {
+            code: ErrorCode::BootProofUnverified,
+            detail: Some("manifest" | "bindings"),
+        })
+    )
 }
 
 pub(crate) fn verify_reply_boot(
     release: &SignedReleasePolicy,
-    pcrs: &IdentityPcrs,
     proof: &AppProof,
     boot: &BootProof,
     now: u64,
 ) -> Result<(), ClientError> {
     verify_app_signature(proof)?;
     let key = ephemeral_key(&proof.public_key)?;
-    let digest = approved_manifest_digest(&boot.manifest_envelope, &release.policy, pcrs)?;
-    verify_boot_proof(&key, boot, &digest, pcrs, now)?;
-    Ok(())
+    verify_boot_against_policy(&key, boot, &release.policy, now)
 }
 
 #[cfg(feature = "local-dev")]

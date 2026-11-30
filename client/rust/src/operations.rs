@@ -2,12 +2,15 @@
 //! names the Quorum key in the signed pin. Each reply carries the Boot Proof of
 //! the replica that signed it, checked with the App Proof before the result opens.
 
-use crate::attestation::{now_ms, BootProof, IdentityPcrs};
+use crate::attestation::{now_ms, BootProof};
+use crate::policy::{DynamicPolicyConfig, PolicyStore};
 use crate::service::{
     bind_operation_proof, decrypt_items_with, fetch_address, open_keys, open_keys_for, CheckReply,
     OpenNotes, ServiceKeys, RESPONSE_ENVELOPE_SLACK,
 };
-use crate::session::{join, verify_connection_release, verify_reply_boot, Session};
+use crate::session::{
+    is_policy_mismatch_boot_error, join, pinned_mainnet_trust, verify_reply_boot, Session,
+};
 use crate::transport::Transport;
 use crate::{ClientError, OwnerSigner};
 use base64::Engine;
@@ -24,10 +27,33 @@ use spr_tvc_wire::types::{
 
 const BOOT_PROOF_SLACK: u64 = 512 * 1024;
 
-/// HTTPS origin and the API key sent as `x-api-key`.
+/// HTTPS origin, API key sent as `x-api-key`, and optional static CDN policy source.
 pub struct OperationsConfig {
     pub endpoint: String,
     pub api_key: String,
+    /// Optional static HTTPS URL serving a `SignedReleasePolicy` JSON document.
+    /// Never receives `x-api-key`, forbids redirects, and caps responses at 64 KiB.
+    pub policy: Option<DynamicPolicyConfig>,
+}
+
+impl OperationsConfig {
+    pub fn new(endpoint: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            api_key: api_key.into(),
+            policy: None,
+        }
+    }
+
+    pub fn with_policy_url(mut self, policy_url: impl Into<String>) -> Self {
+        self.policy = Some(DynamicPolicyConfig::new(policy_url));
+        self
+    }
+
+    pub fn with_dynamic_policy(mut self, policy: DynamicPolicyConfig) -> Self {
+        self.policy = Some(policy);
+        self
+    }
 }
 
 /// `keys` and `decrypt` at an HTTPS origin. Each reply's Boot Proof is checked.
@@ -43,14 +69,58 @@ impl<T: Transport> OperationsClient<T> {
         config: OperationsConfig,
         release: SignedReleasePolicy,
         authorities: PinnedReleaseAuthorities,
-        pcrs: IdentityPcrs,
         transport: T,
     ) -> Result<Self, ClientError> {
+        Self::connect_with_clock(network, config, Some(release), authorities, transport, None)
+    }
+
+    /// Connects with an optional bundled fallback policy and a configured `config.policy` URL.
+    pub fn connect_dynamic(
+        network: Network,
+        config: OperationsConfig,
+        fallback_release: Option<SignedReleasePolicy>,
+        authorities: PinnedReleaseAuthorities,
+        transport: T,
+    ) -> Result<Self, ClientError> {
+        Self::connect_with_clock(
+            network,
+            config,
+            fallback_release,
+            authorities,
+            transport,
+            None,
+        )
+    }
+
+    pub(crate) fn connect_with_clock(
+        network: Network,
+        config: OperationsConfig,
+        fallback_release: Option<SignedReleasePolicy>,
+        authorities: PinnedReleaseAuthorities,
+        transport: T,
+        clock: Option<fn() -> u64>,
+    ) -> Result<Self, ClientError> {
         require_https_origin(&config.endpoint, &config.api_key)?;
-        let now = now_ms;
-        verify_connection_release(network, &release, &authorities, &pcrs, now())?;
+        let now = if network == Network::Mainnet {
+            now_ms
+        } else {
+            clock.unwrap_or(now_ms)
+        };
+        let mainnet_trust = if network == Network::Mainnet {
+            pinned_mainnet_trust()?
+        } else {
+            None
+        };
+        let policies = PolicyStore::new(
+            network,
+            fallback_release,
+            authorities,
+            mainnet_trust,
+            config.policy,
+            now,
+        )?;
         Ok(Self {
-            session: Session::verified(config.endpoint, release, pcrs, now),
+            session: Session::from_policy_store(config.endpoint, policies),
             transport,
             api_key: config.api_key,
         })
@@ -77,16 +147,16 @@ impl<T: Transport> OperationsClient<T> {
 }
 
 impl<T: Transport> CheckReply for OperationsClient<T> {
-    fn policy(&self) -> &ReleasePolicy {
-        &self.session.release().policy
+    fn policy(&self) -> Result<ReleasePolicy, ClientError> {
+        self.session.current_policy(&self.transport)
     }
 
     fn now_ms(&self) -> u64 {
         self.session.now_ms()
     }
 
-    fn gate(&self) -> Result<(), TvcError> {
-        self.session.require_current()
+    fn gate(&self) -> Result<(), ClientError> {
+        self.session.require_current().map(|_| ())
     }
 
     fn response_overhead(&self) -> u64 {
@@ -122,13 +192,18 @@ impl<T: Transport> CheckReply for OperationsClient<T> {
         boot: Option<&BootProof>,
     ) -> Result<(), ClientError> {
         let boot = boot.ok_or_else(|| TvcError::boot("decode"))?;
-        verify_reply_boot(
-            self.session.release(),
-            self.session.pcrs(),
-            proof,
-            boot,
-            self.session.now_ms(),
-        )?;
+        let release = self.session.require_current()?;
+        match verify_reply_boot(&release, proof, boot, self.session.now_ms()) {
+            Ok(()) => {}
+            Err(error) if is_policy_mismatch_boot_error(&error) => {
+                if let Some(updated) = self.session.try_reactive_refresh(&self.transport)? {
+                    verify_reply_boot(&updated, proof, boot, self.session.now_ms())?;
+                } else {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
         bind_operation_proof(proof, request_digest, encrypted_result, request)
     }
 }

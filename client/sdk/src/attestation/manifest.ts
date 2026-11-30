@@ -20,27 +20,44 @@ import type { TurnkeyBootProofWire } from "./turnkey.js";
 const td = new TextDecoder("utf-8", { fatal: true });
 const IDENTITY_PCR_INDICES = [0, 1, 2, 3] as const;
 
+export type ApprovedManifest = {
+  readonly manifestSha256: string;
+  /** The exact PCR0–3 tuple from `policy.allowedQosIdentityPcrs` matched by the manifest. */
+  readonly matchedPcrs: QosIdentityPcrs;
+};
+
 /**
- * Hash of the Boot Proof manifest when the pinned manifest set approved it.
- * The set, the Quorum key, the namespace, and PCR0–3 come from the pin.
+ * Hash and matched PCR tuple of the Boot Proof manifest when the pinned manifest set approved it.
+ * The caller must verify the Nitro attestation document against `matchedPcrs` so manifest and
+ * attestation PCRs never mix across entries.
  */
-export function approvedManifestSha256(
+export function approvedManifest(
   bootProof: TurnkeyBootProofWire,
   policy: ReleasePolicy,
-  pcrs: QosIdentityPcrs,
-): string {
+): ApprovedManifest {
   try {
-    return encodeLowerHex(approvedDigest(bootProof, policy, pcrs));
+    const { digest, matchedPcrs } = approvedDigest(bootProof, policy);
+    return { manifestSha256: encodeLowerHex(digest), matchedPcrs };
   } catch {
     throw new DecryptionServiceError("BootProofUnverified", "manifest");
   }
 }
 
+/**
+ * Hash of the Boot Proof manifest when the pinned manifest set approved it.
+ * The set, the Quorum key, the namespace, and allowed PCR0–3 tuples come from the policy.
+ */
+export function approvedManifestSha256(
+  bootProof: TurnkeyBootProofWire,
+  policy: ReleasePolicy,
+): string {
+  return approvedManifest(bootProof, policy).manifestSha256;
+}
+
 function approvedDigest(
   bootProof: TurnkeyBootProofWire,
   policy: ReleasePolicy,
-  pcrs: QosIdentityPcrs,
-): Uint8Array {
+): { digest: Uint8Array; matchedPcrs: QosIdentityPcrs } {
   const envelope = parseStrictJson<unknown>(td.decode(decodeBase64(bootProof.qosManifestEnvelopeB64)));
   if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
     throw new DecryptionServiceError("BootProofUnverified");
@@ -83,21 +100,25 @@ function approvedDigest(
     throw new DecryptionServiceError("BootProofUnverified");
   }
   const enclave = body.enclave as Record<string, unknown> | undefined;
-  if (
-    !enclave ||
-    enclave.pcr0 !== pcrs[0] ||
-    enclave.pcr1 !== pcrs[1] ||
-    enclave.pcr2 !== pcrs[2] ||
-    enclave.pcr3 !== pcrs[3]
-  ) {
+  if (!enclave || !Array.isArray(policy.allowedQosIdentityPcrs)) {
+    throw new DecryptionServiceError("BootProofUnverified");
+  }
+  const matchedPcrs = policy.allowedQosIdentityPcrs.find(
+    (pcrs) =>
+      enclave.pcr0 === pcrs[0] &&
+      enclave.pcr1 === pcrs[1] &&
+      enclave.pcr2 === pcrs[2] &&
+      enclave.pcr3 === pcrs[3],
+  );
+  if (!matchedPcrs) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
   for (const index of IDENTITY_PCR_INDICES) {
-    if (decodeLowerHex(pcrs[index]).length !== SHA384_LEN) {
+    if (decodeLowerHex(matchedPcrs[index]).length !== SHA384_LEN) {
       throw new DecryptionServiceError("BootProofUnverified");
     }
   }
-  return digest;
+  return { digest, matchedPcrs };
 }
 
 function sameManifestSet(pinned: ManifestSetPolicy, live: unknown): boolean {

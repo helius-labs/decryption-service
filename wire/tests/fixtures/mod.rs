@@ -26,7 +26,7 @@ use spr_tvc_wire::encoding::{
 };
 use spr_tvc_wire::error::{ErrorCode, TvcError};
 use spr_tvc_wire::release::{
-    sign_release_policy, verify_signed_release_policy, PinnedReleaseAuthorities,
+    sign_release_policy, verify_signed_release_policy, IdentityPcrs, PinnedReleaseAuthorities,
     ReleaseAuthorityKey,
 };
 use spr_tvc_wire::types::{
@@ -205,6 +205,15 @@ fn sample_manifest_set() -> ManifestSetPolicy {
     }
 }
 
+fn sample_pcrs(seed: u8) -> IdentityPcrs {
+    IdentityPcrs {
+        pcr0: [seed; 48],
+        pcr1: [seed.wrapping_add(1); 48],
+        pcr2: [seed.wrapping_add(2); 48],
+        pcr3: [seed.wrapping_add(3); 48],
+    }
+}
+
 fn sample_policy(info: &ServiceInfo) -> ReleasePolicy {
     ReleasePolicy {
         version: API_VERSION,
@@ -213,6 +222,7 @@ fn sample_policy(info: &ServiceInfo) -> ReleasePolicy {
         namespace: "fixture-namespace".into(),
         manifest_set: sample_manifest_set(),
         minimum_manifest_nonce: 0,
+        allowed_qos_identity_pcrs: vec![sample_pcrs(0x10)],
         quorum_key_id: info.quorum_key_id.clone(),
         quorum_key_epoch: info.quorum_key_epoch,
         quorum_public_key: info.quorum_public_key.clone(),
@@ -481,6 +491,45 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_tvc_wire::error::
         minimum_revocation_epoch: 1,
         ..authorities.clone()
     };
+    let sign_with_key1 = |candidate: ReleasePolicy| -> Result<SignedReleasePolicy, TvcError> {
+        let sig = sign_release_policy(&candidate, &authority_sk1)?;
+        Ok(SignedReleasePolicy {
+            policy: candidate,
+            authority_set_id: authorities.authority_set_id.clone(),
+            signatures: vec![ReleaseAuthoritySignature {
+                key_id: "release-1".to_owned(),
+                signature: sig.to_vec(),
+            }],
+        })
+    };
+    let mut two_pcrs_policy = policy.clone();
+    two_pcrs_policy
+        .allowed_qos_identity_pcrs
+        .push(sample_pcrs(0x20));
+    let two_pcrs_signed = sign_with_key1(two_pcrs_policy)?;
+    verify_signed_release_policy(
+        &two_pcrs_signed,
+        &authorities,
+        Network::Devnet,
+        1_750_000_000_000,
+    )
+    .expect("two distinct PCR tuples");
+    let mut empty_pcrs_policy = policy.clone();
+    empty_pcrs_policy.allowed_qos_identity_pcrs.clear();
+    let empty_pcrs = sign_with_key1(empty_pcrs_policy)?;
+    let mut duplicate_pcrs_policy = policy.clone();
+    duplicate_pcrs_policy
+        .allowed_qos_identity_pcrs
+        .push(sample_pcrs(0x10));
+    let duplicate_pcrs = sign_with_key1(duplicate_pcrs_policy)?;
+    let mut too_many_pcrs_policy = policy.clone();
+    too_many_pcrs_policy
+        .allowed_qos_identity_pcrs
+        .push(sample_pcrs(0x20));
+    too_many_pcrs_policy
+        .allowed_qos_identity_pcrs
+        .push(sample_pcrs(0x30));
+    let too_many_pcrs = sign_with_key1(too_many_pcrs_policy)?;
     files.insert(
         "signed-release-policy.json".to_owned(),
         fixture_json(&json!({
@@ -489,6 +538,7 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_tvc_wire::error::
             "network": Network::Devnet,
             "authorities": authorities,
             "signed": signed,
+            "two_pcrs_signed": two_pcrs_signed,
             "policy_digest": encode_lower_hex(&spr_tvc_wire::release::policy_signing_digest(&policy)?),
             "empty_signatures": verify(&unsigned, &authorities, Network::Devnet, 1_750_000_000_000),
             "empty_signatures_input": unsigned,
@@ -508,6 +558,12 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_tvc_wire::error::
             "revoked_epoch_authorities": revoking_authorities,
             "wrong_network": verify(&signed, &authorities, Network::Mainnet, 1_750_000_000_000),
             "wrong_network_expected": Network::Mainnet,
+            "empty_pcrs": verify(&empty_pcrs, &authorities, Network::Devnet, 1_750_000_000_000),
+            "empty_pcrs_input": empty_pcrs,
+            "duplicate_pcrs": verify(&duplicate_pcrs, &authorities, Network::Devnet, 1_750_000_000_000),
+            "duplicate_pcrs_input": duplicate_pcrs,
+            "too_many_pcrs": verify(&too_many_pcrs, &authorities, Network::Devnet, 1_750_000_000_000),
+            "too_many_pcrs_input": too_many_pcrs,
         }))
         ,
     );
