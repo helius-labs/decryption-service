@@ -1,0 +1,56 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "spr-qos-host"
+version = "0.1.0"
+description = "Self-hosted QuorumOS host daemon (async vsock proxy, verified Boot Proof server, auto-join) and split-custody operator CLI"
+edition = "2024"
+rust-version = "1.98"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+name = "spr_qos_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spr-qos-hostd"
+path = "src/bin/spr-qos-hostd.rs"
+
+[[bin]]
+name = "spr-qos-ops"
+path = "src/bin/spr-qos-ops.rs"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1.10"
+clap = { version = "4.5", features = ["derive", "env"] }
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1.6", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+qos_core = { version = "=0.16.3" }
+qos_crypto = { version = "=0.16.3" }
+qos_nsm = { version = "=0.16.3", features = ["mock"] }
+qos_p256 = { version = "=0.16.3", default-features = false }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+spr-tvc-wire = { path = "../wire" }
+subtle = "2.6"
+tokio = { version = "1.45", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+zeroize = { version = "1.8", features = ["serde"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio-vsock = "0.7"
+
+[dev-dependencies]
+tempfile = "3.15"
+tower = { version = "0.5", features = ["util"] }
