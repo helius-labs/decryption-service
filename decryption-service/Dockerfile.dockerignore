@@ -16,7 +16,8 @@ client/sdk
 examples/turnkey
 examples/typescript
 gateway
-*.md
+docs
+**/*.md
 package.json
 pnpm-lock.yaml
 pnpm-workspace.yaml

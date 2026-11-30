@@ -46,8 +46,20 @@ headless-e2e port_offset="200": setup build-ts
 ci: fmt-check lint test setup
     bash tests/with-local-decryption.sh bash -c '{{pnpm}} ci:ts && cargo test -p spr-tvc-client --features local-dev --test loopback --locked -- --nocapture'
 
-image network="devnet":
-    docker build --platform linux/amd64 --provenance=false --build-arg SPR_NETWORK="$1" -f decryption-service/Dockerfile .
+image *args:
+    docker build --platform linux/amd64 --provenance=false --sbom=false -f decryption-service/Dockerfile {{args}} .
+
+# Build /tvc_app twice without cache and assert byte-for-byte identical SHA-256.
+image-reproducible:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker buildx build --no-cache --load --platform linux/amd64 --provenance=false --sbom=false -t spr-tvc-repro:1 -f decryption-service/Dockerfile .
+    docker buildx build --no-cache --load --platform linux/amd64 --provenance=false --sbom=false -t spr-tvc-repro:2 -f decryption-service/Dockerfile .
+    h1="$(docker run --rm --platform linux/amd64 --entrypoint sha256sum spr-tvc-repro:1 /tvc_app | awk '{print $1}')"
+    h2="$(docker run --rm --platform linux/amd64 --entrypoint sha256sum spr-tvc-repro:2 /tvc_app | awk '{print $1}')"
+    echo "build 1: $h1"
+    echo "build 2: $h2"
+    test "$h1" = "$h2"
 
 decryption-e2e: setup build-ts
     bash tests/with-local-decryption.sh bash -c '{{pnpm}} --filter @heliuslabs/spr-decryption-service exec vitest run tests/client/loopback.test.ts && {{pnpm}} --filter spr-tvc-typescript-client-example test && for example in service_address open_note open_batch nullifier_secret; do {{pnpm}} --filter spr-tvc-typescript-sdk-example example examples/$example.ts && cargo run -p spr-tvc-rust-example --locked --quiet --example $example; done && cargo test -p spr-tvc-client --features local-dev --test loopback --locked -- --nocapture'

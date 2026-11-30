@@ -8,41 +8,12 @@ use spr_tvc_wire::decryption_service::SERVICE_PROOF_TYPE;
 use spr_tvc_wire::encoding::decode_lower_hex_array;
 use spr_tvc_wire::types::{Network, OperationKind, ServiceInfo};
 
-const SPR_NETWORK: &str = match option_env!("SPR_NETWORK") {
-    Some(network) => network,
-    None => "devnet",
-};
-
-const _: () = assert!(
-    eq(SPR_NETWORK, "devnet") || eq(SPR_NETWORK, "mainnet"),
-    "SPR_NETWORK must be devnet or mainnet"
-);
-
-/// The network this image was built for: `SPR_NETWORK`, or devnet.
-pub(crate) const NETWORK: Network = if eq(SPR_NETWORK, "mainnet") {
-    Network::Mainnet
-} else {
-    Network::Devnet
-};
-
-const fn eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 // The arguments a QOS manifest starts a release with. Not a doc comment: clap would print it.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct Release {
+    #[arg(long, value_parser = network)]
+    pub network: Network,
+
     #[arg(long, value_parser = security_domain_id)]
     pub security_domain_id: [u8; 32],
 
@@ -65,7 +36,7 @@ impl Release {
     ) -> ServiceInfo {
         ServiceInfo {
             version: API_VERSION,
-            network: NETWORK,
+            network: self.network,
             security_domain_id: self.security_domain_id,
             release_id: self.release_id,
             manifest_digest,
@@ -81,6 +52,14 @@ impl Release {
             max_encrypted_response_bytes: MAX_ENCRYPTED_RESPONSE_BYTES,
             proof_type: SERVICE_PROOF_TYPE.to_owned(),
         }
+    }
+}
+
+fn network(value: &str) -> Result<Network, String> {
+    match value {
+        "devnet" => Ok(Network::Devnet),
+        "mainnet" => Ok(Network::Mainnet),
+        _ => Err("must be devnet or mainnet".to_owned()),
     }
 }
 

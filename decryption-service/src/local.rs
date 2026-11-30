@@ -5,6 +5,7 @@ use qos_p256::P256Pair;
 use serde::Deserialize;
 use spr_tvc_wire::digest::sha256;
 use spr_tvc_wire::encoding::{decode_lower_hex_array, encode_lower_hex};
+use spr_tvc_wire::types::Network;
 
 use crate::{Release, Service};
 
@@ -34,6 +35,7 @@ pub fn service() -> Service {
     let ephemeral = pair(&testkit.ephemeral_seed_hex, &testkit.ephemeral_public_key);
     let quorum = pair(&testkit.quorum_seed_hex, &testkit.quorum_public_key);
     let release = Release {
+        network: Network::Devnet,
         security_domain_id: sha256(testkit.security_domain_label.as_bytes()),
         release_id: testkit.release_id,
         quorum_key_id: testkit.quorum_key_id,
