@@ -37,7 +37,7 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Failure>
     let result = match &request.operation {
         ServiceOperation::PublicKeys { address } => {
             let address = owner::address_key(address)?.to_bytes();
-            let keys = keys::for_address(&service.quorum, &address);
+            let keys = keys::derive(&service.master_seed, &address);
             ServiceResult::PublicKeys {
                 viewing_public_key: *keys.viewing.pubkey().as_bytes(),
                 nullifier_public_key: keys.nullifier.pubkey().map_err(|_| Failure::Unavailable)?,
@@ -57,7 +57,7 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Failure>
                 now_ms: unix_now_ms()?,
             }
             .address(&service.info)?;
-            let keys = keys::for_address(&service.quorum, &address);
+            let keys = keys::derive(&service.master_seed, &address);
             let plaintexts = open_ciphertexts(&keys.viewing, items)?;
             ServiceResult::Decrypt(DecryptedOutputs {
                 nullifier_secret: *keys.nullifier.secret(),
