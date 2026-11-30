@@ -34,7 +34,14 @@ export type EncryptedRequestWire = {
 const MAX_DISCOVERY_RESPONSE_BYTES = 64n * 1024n;
 const MAX_PING_RESPONSE_BYTES = 64n * 1024n;
 const MAX_BOOT_PROOF_BYTES = 512n * 1024n;
+const HTTP_TOO_MANY_REQUESTS = 429;
 const HTTP_SERVER_ERROR_MIN = 500;
+
+function operationHttpErrorCode(status: number): string {
+  if (status === HTTP_TOO_MANY_REQUESTS) return "OperationRateLimited";
+  if (status >= HTTP_SERVER_ERROR_MIN) return "OperationUnavailable";
+  return "OperationRejected";
+}
 
 function postOperation(
   backend: EnclaveBackend,
@@ -118,8 +125,7 @@ export async function sendToEnclave(
   const response = await postJson(
     transport, endpointUrl(endpoint, "/v1/operations"), canonicalizeJsonValue(request), signal,
   );
-  const code = response.status >= HTTP_SERVER_ERROR_MIN ? "OperationUnavailable" : "OperationRejected";
-  return readAnswer(response, code, maxAnswerBytes, signal);
+  return readAnswer(response, operationHttpErrorCode(response.status), maxAnswerBytes, signal);
 }
 
 /** Posts one operation. With an API key, the answer is the enclave response plus that replica's Boot Proof. */
@@ -136,8 +142,12 @@ export async function sendOperation(
   const response = await postOperation(
     backend, "operations", transport, canonicalizeJsonValue(request), signal,
   );
-  const code = response.status >= HTTP_SERVER_ERROR_MIN ? "OperationUnavailable" : "OperationRejected";
-  const text = await readAnswer(response, code, maxAnswerBytes + MAX_BOOT_PROOF_BYTES, signal);
+  const text = await readAnswer(
+    response,
+    operationHttpErrorCode(response.status),
+    maxAnswerBytes + MAX_BOOT_PROOF_BYTES,
+    signal,
+  );
   const answer = parseStrictJson<{ response: unknown; bootProof: TurnkeyBootProofWire }>(
     text, ["response", "bootProof"],
   );

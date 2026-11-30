@@ -14,6 +14,7 @@ import {
   decodeCbor,
 } from "./cbor.js";
 import {
+  awsNitroRootValidityBoundsMs,
   type CoseSign1,
   type TurnkeyBootProofWire,
   verifyTurnkeyAwsAttestation,
@@ -49,11 +50,35 @@ type DecodedBootProof = {
   cabundle: Uint8Array[];
 };
 
+/** Time validity bounds of a cryptographically verified Boot Proof. */
+export type VerifiedBootProof = {
+  readonly attestationTimestampMs: bigint;
+  readonly rootNotBeforeMs: bigint;
+  readonly rootNotAfterMs: bigint;
+};
+
+/**
+ * Checks whether a previously verified Boot Proof's time-dependent checks
+ * (attestation freshness skew and pinned AWS root lifetime) still hold at `nowMs`.
+ */
+export function isVerifiedBootProofValidAt(
+  bounds: VerifiedBootProof,
+  nowMs: bigint,
+): boolean {
+  return (
+    nowMs > 0n &&
+    nowMs <= MAX_SAFE_INTEGER_BIGINT &&
+    bounds.attestationTimestampMs <= nowMs + MAX_CLOCK_SKEW_MS &&
+    nowMs >= bounds.rootNotBeforeMs &&
+    nowMs <= bounds.rootNotAfterMs
+  );
+}
+
 /**
  * Verifies a replica's Boot Proof with Turnkey's AWS Nitro helpers plus
  * independently pinned QOS manifest/PCR checks.
  */
-export async function verifyBootProof(input: VerifyBootProofInput): Promise<void> {
+export async function verifyBootProof(input: VerifyBootProofInput): Promise<VerifiedBootProof> {
   let stage = "decode";
   try {
     const decoded = decodeBootProof(input.bootProof);
@@ -76,6 +101,12 @@ export async function verifyBootProof(input: VerifyBootProofInput): Promise<void
       Number(input.nowMs),
       attestationTimestampMs,
     );
+    const rootBounds = awsNitroRootValidityBoundsMs();
+    return {
+      attestationTimestampMs: BigInt(attestationTimestampMs),
+      rootNotBeforeMs: rootBounds.notBeforeMs,
+      rootNotAfterMs: rootBounds.notAfterMs,
+    };
   } catch {
     // Stage names contain no proof bytes or remote error text. They make a
     // fail-closed deployment diagnosable without widening the public error

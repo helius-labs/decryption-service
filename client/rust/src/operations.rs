@@ -8,9 +8,9 @@ use crate::service::{
     bind_operation_proof, decrypt_items_with, fetch_address, open_keys, open_keys_for, CheckReply,
     OpenNotes, ServiceKeys, RESPONSE_ENVELOPE_SLACK,
 };
-use crate::session::{
-    is_policy_mismatch_boot_error, join, pinned_mainnet_trust, verify_reply_boot, Session,
-};
+#[cfg(test)]
+use crate::session::verify_reply_boot;
+use crate::session::{join, pinned_mainnet_trust, Session};
 use crate::transport::Transport;
 use crate::{ClientError, OwnerSigner};
 use base64::Engine;
@@ -192,18 +192,8 @@ impl<T: Transport> CheckReply for OperationsClient<T> {
         boot: Option<&BootProof>,
     ) -> Result<(), ClientError> {
         let boot = boot.ok_or_else(|| TvcError::boot("decode"))?;
-        let release = self.session.require_current()?;
-        match verify_reply_boot(&release, proof, boot, self.session.now_ms()) {
-            Ok(()) => {}
-            Err(error) if is_policy_mismatch_boot_error(&error) => {
-                if let Some(updated) = self.session.try_reactive_refresh(&self.transport)? {
-                    verify_reply_boot(&updated, proof, boot, self.session.now_ms())?;
-                } else {
-                    return Err(error);
-                }
-            }
-            Err(error) => return Err(error),
-        }
+        self.session
+            .verify_reply_boot_cached(proof, boot, &self.transport)?;
         bind_operation_proof(proof, request_digest, encrypted_result, request)
     }
 }

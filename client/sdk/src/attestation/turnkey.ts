@@ -28,6 +28,18 @@ IwLz3/Y=
 -----END CERTIFICATE-----`;
 
 const AWS_NITRO_ROOT_CERT = new X509Certificate(AWS_NITRO_ROOT_CERT_PEM);
+const AWS_NITRO_ROOT_NOT_BEFORE_MS = BigInt(AWS_NITRO_ROOT_CERT.notBefore.getTime());
+const AWS_NITRO_ROOT_NOT_AFTER_MS = BigInt(AWS_NITRO_ROOT_CERT.notAfter.getTime());
+
+export function awsNitroRootValidityBoundsMs(): {
+  readonly notBeforeMs: bigint;
+  readonly notAfterMs: bigint;
+} {
+  return {
+    notBeforeMs: AWS_NITRO_ROOT_NOT_BEFORE_MS,
+    notAfterMs: AWS_NITRO_ROOT_NOT_AFTER_MS,
+  };
+}
 
 export type CoseSign1 = {
   readonly protectedHeaders: Uint8Array;

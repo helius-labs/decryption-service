@@ -109,6 +109,10 @@ fn read(
     failure: ErrorCode,
 ) -> Result<Vec<u8>, ClientError> {
     if !response.status().is_success() {
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_after_secs = parse_retry_after_secs(response.headers());
+            return Err(ClientError::RateLimited { retry_after_secs });
+        }
         if response.status().is_server_error() {
             return Err(ClientError::Transport);
         }
@@ -124,6 +128,15 @@ fn read(
         return Err(ClientError::ResponseTooLarge);
     }
     Ok(bytes)
+}
+
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
 }
 
 #[cfg(feature = "local-dev")]

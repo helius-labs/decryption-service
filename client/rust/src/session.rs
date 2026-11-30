@@ -1,11 +1,17 @@
 //! The signed pin is the request target. Each reply is checked on its own.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use qos_p256::encrypt::P256EncryptPair;
 #[cfg(feature = "local-dev")]
 use qos_p256::encrypt::P256EncryptPublic;
+use sha2::{Digest, Sha256};
 #[cfg(feature = "local-dev")]
-use spr_tvc_wire::constants::{API_VERSION, SHA256_LEN, TVC_QOS_PING_PROOF_TYPE};
-use spr_tvc_wire::constants::{QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, TVC_APP_PROOF_SCHEME};
+use spr_tvc_wire::constants::{API_VERSION, TVC_QOS_PING_PROOF_TYPE};
+use spr_tvc_wire::constants::{
+    QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN, TVC_APP_PROOF_SCHEME,
+};
 use spr_tvc_wire::crypto::verify_p256_message;
 #[cfg(feature = "local-dev")]
 use spr_tvc_wire::decryption_service::SERVICE_PROOF_TYPE;
@@ -13,12 +19,13 @@ use spr_tvc_wire::decryption_service::SERVICE_PROOF_TYPE;
 use spr_tvc_wire::encoding::jcs_serialize;
 use spr_tvc_wire::encoding::{is_rfc8785, parse_strict_json};
 use spr_tvc_wire::error::{ErrorCode, TvcError};
-use spr_tvc_wire::release::{MainnetTrust, PinnedReleaseAuthorities};
+use spr_tvc_wire::release::{policy_signing_digest, MainnetTrust, PinnedReleaseAuthorities};
 use spr_tvc_wire::types::{AppProof, Network, OperationKind, ReleasePolicy, SignedReleasePolicy};
 #[cfg(feature = "local-dev")]
 use spr_tvc_wire::types::{QosPingChallenge, QosPingRequest, QosPingResponse, ServiceInfo};
 use zeroize::Zeroizing;
 
+const MAX_VERIFIED_BOOT_CACHE_ENTRIES: usize = 64;
 const MAINNET_TRUST_JSON: &str = include_str!("../../sdk/trust/mainnet.json");
 
 pub(crate) fn pinned_mainnet_trust() -> Result<Option<MainnetTrust>, TvcError> {
@@ -35,10 +42,65 @@ pub(crate) fn bind_mainnet_release(
     trust.bind_release(release, authorities)
 }
 
-use crate::attestation::{approved_manifest_digest, now_ms, verify_boot_proof, BootProof};
+use crate::attestation::{
+    approved_manifest_digest, now_ms, verify_boot_proof, BootProof, VerifiedBootBounds,
+};
 use crate::policy::{DynamicPolicyConfig, PolicyStore};
 use crate::transport::Transport;
 use crate::ClientError;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum VerifiedBootKey {
+    /// Direct enclave mode: `BootProofs::boot_proof(&ephemeral_key)` verified for `(policy_digest, ephemeral_key)`.
+    Direct {
+        policy_digest: [u8; SHA256_LEN],
+        ephemeral_key: [u8; QOS_P256_PUBLIC_LEN],
+    },
+    /// Reply-carried Boot Proof mode: binds the exact Boot Proof payload alongside policy and key.
+    Bundled {
+        policy_digest: [u8; SHA256_LEN],
+        ephemeral_key: [u8; QOS_P256_PUBLIC_LEN],
+        boot_digest: [u8; SHA256_LEN],
+    },
+}
+
+pub(crate) struct VerifiedBootCache {
+    entries: Mutex<HashMap<VerifiedBootKey, VerifiedBootBounds>>,
+}
+
+impl VerifiedBootCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn is_verified(&self, key: &VerifiedBootKey, now_ms: u64) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|bounds| bounds.is_valid_at(now_ms))
+    }
+
+    pub(crate) fn insert(&self, key: VerifiedBootKey, bounds: VerifiedBootBounds) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if !entries.contains_key(&key) && entries.len() >= MAX_VERIFIED_BOOT_CACHE_ENTRIES {
+            entries.clear();
+        }
+        entries.insert(key, bounds);
+    }
+}
+
+pub(crate) fn boot_proof_digest(boot: &BootProof) -> [u8; SHA256_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update((boot.attestation.len() as u64).to_be_bytes());
+    hasher.update(&boot.attestation);
+    hasher.update(boot.ephemeral_public_key);
+    hasher.update((boot.manifest_envelope.len() as u64).to_be_bytes());
+    hasher.update(&boot.manifest_envelope);
+    hasher.finalize().into()
+}
 
 /// Fetches the Boot Proof for the replica ephemeral key that signed a reply.
 pub trait BootProofs {
@@ -69,6 +131,7 @@ pub(crate) struct Session<B> {
     endpoint: String,
     policies: PolicyStore,
     boot_proofs: B,
+    boot_cache: VerifiedBootCache,
     /// Set only by the loopback testkit. A reply must come from this key.
     expected_ephemeral: Option<[u8; QOS_P256_PUBLIC_LEN]>,
 }
@@ -100,6 +163,7 @@ impl<B: BootProofs> Session<B> {
                 endpoint: config.endpoint,
                 policies,
                 boot_proofs: config.boot_proofs,
+                boot_cache: VerifiedBootCache::new(),
                 expected_ephemeral: None,
             },
             config.transport,
@@ -137,7 +201,7 @@ impl<B: BootProofs> Session<B> {
         proof: &AppProof,
         transport: &T,
     ) -> Result<(), ClientError> {
-        let release = self.require_current()?;
+        let (release, policy_digest) = self.policies.require_current_with_digest()?;
         if let Some(expected) = self.expected_ephemeral {
             let key = ephemeral_key(&proof.public_key)?;
             if key != expected {
@@ -146,13 +210,81 @@ impl<B: BootProofs> Session<B> {
             return Ok(());
         }
         let key = ephemeral_key(&proof.public_key)?;
-        let boot = self.boot_proofs.boot_proof(&key)?;
         let now = self.now_ms();
+        let cache_key = VerifiedBootKey::Direct {
+            policy_digest,
+            ephemeral_key: key,
+        };
+        if self.boot_cache.is_verified(&cache_key, now) {
+            return Ok(());
+        }
+        let boot = self.boot_proofs.boot_proof(&key)?;
         match verify_boot_against_policy(&key, &boot, &release.policy, now) {
-            Ok(()) => Ok(()),
+            Ok(bounds) => {
+                self.boot_cache.insert(cache_key, bounds);
+                Ok(())
+            }
             Err(error) if is_policy_mismatch_boot_error(&error) => {
                 if let Some(updated) = self.try_reactive_refresh(transport)? {
-                    verify_boot_against_policy(&key, &boot, &updated.policy, self.now_ms())
+                    let updated_key = VerifiedBootKey::Direct {
+                        policy_digest: policy_signing_digest(&updated.policy)?,
+                        ephemeral_key: key,
+                    };
+                    let refresh_now = self.now_ms();
+                    if self.boot_cache.is_verified(&updated_key, refresh_now) {
+                        return Ok(());
+                    }
+                    let bounds =
+                        verify_boot_against_policy(&key, &boot, &updated.policy, refresh_now)?;
+                    self.boot_cache.insert(updated_key, bounds);
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn verify_reply_boot_cached<T: Transport>(
+        &self,
+        proof: &AppProof,
+        boot: &BootProof,
+        transport: &T,
+    ) -> Result<(), ClientError> {
+        verify_app_signature(proof)?;
+        let key = ephemeral_key(&proof.public_key)?;
+        let (release, policy_digest) = self.policies.require_current_with_digest()?;
+        let now = self.now_ms();
+        let boot_digest = boot_proof_digest(boot);
+        let cache_key = VerifiedBootKey::Bundled {
+            policy_digest,
+            ephemeral_key: key,
+            boot_digest,
+        };
+        if self.boot_cache.is_verified(&cache_key, now) {
+            return Ok(());
+        }
+        match verify_boot_against_policy(&key, boot, &release.policy, now) {
+            Ok(bounds) => {
+                self.boot_cache.insert(cache_key, bounds);
+                Ok(())
+            }
+            Err(error) if is_policy_mismatch_boot_error(&error) => {
+                if let Some(updated) = self.try_reactive_refresh(transport)? {
+                    let updated_key = VerifiedBootKey::Bundled {
+                        policy_digest: policy_signing_digest(&updated.policy)?,
+                        ephemeral_key: key,
+                        boot_digest,
+                    };
+                    let refresh_now = self.now_ms();
+                    if self.boot_cache.is_verified(&updated_key, refresh_now) {
+                        return Ok(());
+                    }
+                    let bounds =
+                        verify_boot_against_policy(&key, boot, &updated.policy, refresh_now)?;
+                    self.boot_cache.insert(updated_key, bounds);
+                    Ok(())
                 } else {
                     Err(error)
                 }
@@ -168,6 +300,7 @@ impl Session<()> {
             endpoint,
             policies,
             boot_proofs: (),
+            boot_cache: VerifiedBootCache::new(),
             expected_ephemeral: None,
         }
     }
@@ -197,10 +330,9 @@ fn verify_boot_against_policy(
     boot: &BootProof,
     policy: &ReleasePolicy,
     now: u64,
-) -> Result<(), ClientError> {
+) -> Result<VerifiedBootBounds, ClientError> {
     let (digest, matched_pcrs) = approved_manifest_digest(&boot.manifest_envelope, policy)?;
-    verify_boot_proof(key, boot, &digest, &matched_pcrs, now)?;
-    Ok(())
+    Ok(verify_boot_proof(key, boot, &digest, &matched_pcrs, now)?)
 }
 
 pub(crate) fn is_policy_mismatch_boot_error(error: &ClientError) -> bool {
@@ -213,6 +345,7 @@ pub(crate) fn is_policy_mismatch_boot_error(error: &ClientError) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn verify_reply_boot(
     release: &SignedReleasePolicy,
     proof: &AppProof,
@@ -221,7 +354,8 @@ pub(crate) fn verify_reply_boot(
 ) -> Result<(), ClientError> {
     verify_app_signature(proof)?;
     let key = ephemeral_key(&proof.public_key)?;
-    verify_boot_against_policy(&key, boot, &release.policy, now)
+    verify_boot_against_policy(&key, boot, &release.policy, now)?;
+    Ok(())
 }
 
 #[cfg(feature = "local-dev")]

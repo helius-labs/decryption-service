@@ -8,7 +8,7 @@ import { sha256 } from "@noble/hashes/sha256";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { qosDecrypt, qosEncrypt } from "../../src/crypto/qos.js";
 import { signP256Message, signP256Prehash } from "../../src/crypto/p256.js";
-import { MAX_ENCRYPTED_REQUEST_BYTES } from "../../src/wire/constants.js";
+import { MAX_CLOCK_SKEW_MS, MAX_ENCRYPTED_REQUEST_BYTES } from "../../src/wire/constants.js";
 import { canonicalizeJsonValue } from "../../src/wire/jcs.js";
 import { decodeLowerHex, encodeLowerHex } from "../../src/wire/hex.js";
 import type {
@@ -404,5 +404,186 @@ describe("a live replica, before its release is signed", () => {
       verifyLiveReplica({ ...input, turnkeyTrustRootId: "another-root", transport: { fetch } }),
     ).rejects.toMatchObject({ code: "ReleasePolicyInvalid" });
     expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("verified Boot Proof cache", () => {
+  beforeEach(() => {
+    verifyBootProofMock.mockReset();
+  });
+
+  async function cacheFixture() {
+    const quorumPublicKey = qosPublic(secret("cache-quorum-enc"), secret("cache-quorum-sign"));
+    const ephemeralSignSecret = secret("cache-ephemeral-sign");
+    const ephemeralPublicKey = qosPublic(secret("cache-ephemeral-enc"), ephemeralSignSecret);
+    const operatorSignSecret = secret("cache-operator-sign");
+    const operatorPubKey = qosPublic(secret("cache-operator-enc"), operatorSignSecret);
+    const authoritySecret = secret("cache-authority");
+    const pcrs = {
+      0: "44".repeat(48),
+      1: "55".repeat(48),
+      2: "66".repeat(48),
+      3: "77".repeat(48),
+    } as const;
+    const manifest = {
+      version: "v2",
+      namespace: { name: "cache-ns", nonce: 0, quorumKey: quorumPublicKey },
+      manifestSet: { threshold: 1, members: [{ alias: "op1", pubKey: operatorPubKey }] },
+      enclave: { pcr0: pcrs[0], pcr1: pcrs[1], pcr2: pcrs[2], pcr3: pcrs[3] },
+      pivot: { debugMode: false, env: {} },
+    };
+    const { qosJsonHash } = await import("../../src/attestation/qos-json.js");
+    const manifestHash = qosJsonHash(manifest);
+    const approvalSig = p256.sign(sha256(manifestHash), operatorSignSecret, { lowS: true }).toCompactRawBytes();
+    const manifestEnvelopeB64 = Buffer.from(JSON.stringify({
+      manifest,
+      manifestSetApprovals: [{
+        member: { alias: "op1", pubKey: operatorPubKey },
+        signature: encodeLowerHex(approvalSig),
+      }],
+    })).toString("base64");
+    const policy: ReleasePolicy = {
+      version: 1,
+      network: "devnet",
+      securityDomainId: "33".repeat(32),
+      namespace: "cache-ns",
+      manifestSet: { threshold: 1, members: [{ alias: "op1", publicKey: operatorPubKey }] },
+      minimumManifestNonce: "0",
+      allowedQosIdentityPcrs: [pcrs],
+      quorumKeyId: "quorum-cache",
+      quorumKeyEpoch: "1",
+      quorumPublicKey,
+      allowedOperations: ["ServicePublicKeys", "ServiceDecrypt"],
+      maxEncryptedRequestBytes: MAX_ENCRYPTED_REQUEST_BYTES,
+      maxEncryptedResponseBytes: MAX_ENCRYPTED_REQUEST_BYTES,
+      turnkeyTrustRootId: "aws-nitro-root-g1",
+      validFromMs: "1700000000000",
+      expiresAtMs: "1800000000000",
+      revocationEpoch: "0",
+    };
+    const signedPolicy: SignedReleasePolicy = {
+      policy,
+      authoritySetId: "cache-authorities",
+      signatures: [{
+        keyId: "cache-authority",
+        signature: encodeLowerHex(signP256Prehash(authoritySecret, policySigningDigest(policy))),
+      }],
+    };
+    const authorities: PinnedReleaseAuthorities = {
+      authoritySetId: "cache-authorities",
+      threshold: 1,
+      minimumRevocationEpoch: "0",
+      keys: [{
+        keyId: "cache-authority",
+        publicKey: encodeLowerHex(p256.getPublicKey(authoritySecret, false)),
+      }],
+    };
+    const bootProof = {
+      ephemeralPublicKeyHex: ephemeralPublicKey,
+      awsAttestationDocB64: "valid-nitro-attestation-doc",
+      qosManifestB64: "unused",
+      qosManifestEnvelopeB64: manifestEnvelopeB64,
+      deploymentLabel: "cache-test",
+      enclaveApp: "wallet-dev",
+      owner: "zolana",
+      createdAt: { seconds: "1750000000", nanos: "0" },
+    };
+    const appProof = {
+      scheme: "SIGNATURE_SCHEME_EPHEMERAL_KEY_P256" as const,
+      publicKey: ephemeralPublicKey,
+      proofPayload: "{}",
+      signature: encodeLowerHex(signP256Message(ephemeralSignSecret, new TextEncoder().encode("{}"))),
+    };
+    return { signedPolicy, authorities, bootProof, appProof };
+  }
+
+  it("caches verified bundled Boot Proofs per (policy, key, proof digest) and misses on tamper or bound expiry", async () => {
+    const { signedPolicy, authorities, bootProof, appProof } = await cacheFixture();
+    let now = 1_750_000_600_000n;
+    const bounds = {
+      attestationTimestampMs: 1_750_000_500_000n,
+      rootNotBeforeMs: 1_600_000_000_000n,
+      rootNotAfterMs: 1_760_000_000_000n,
+    };
+    verifyBootProofMock.mockResolvedValue(bounds);
+
+    const runtime = await verify({
+      network: "devnet",
+      backend: { endpoint: new URL("https://gate.example"), apiKey: "test-key" },
+      release: { releasePolicy: signedPolicy, releaseAuthorities: authorities },
+      nowMs: () => now,
+      transport: { fetch: vi.fn() },
+    });
+
+    // First reply verifies and caches.
+    await runtime.trustVerifier.verifyOperationAppProof(appProof, undefined, bootProof);
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(1);
+
+    // Second reply with identical Boot Proof within bounds hits cache.
+    await runtime.trustVerifier.verifyOperationAppProof(appProof, undefined, bootProof);
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(1);
+
+    // Tampered Boot Proof for the same ephemeral key misses cache and re-verifies.
+    const tampered = { ...bootProof, awsAttestationDocB64: "tampered-nitro-attestation-doc" };
+    verifyBootProofMock.mockRejectedValueOnce(new Error("BootProofUnverified: aws-chain"));
+    await expect(
+      runtime.trustVerifier.verifyOperationAppProof(appProof, undefined, tampered),
+    ).rejects.toThrow("BootProofUnverified");
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(2);
+
+    // Clock moving before attestationTimestampMs - MAX_CLOCK_SKEW_MS misses cache and fails closed.
+    now = bounds.attestationTimestampMs - MAX_CLOCK_SKEW_MS - 1n;
+    verifyBootProofMock.mockRejectedValueOnce(new Error("BootProofUnverified: timestamp"));
+    await expect(
+      runtime.trustVerifier.verifyOperationAppProof(appProof, undefined, bootProof),
+    ).rejects.toThrow("BootProofUnverified");
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(3);
+
+    // Clock moving past rootNotAfterMs misses cache and fails closed.
+    now = bounds.rootNotAfterMs + 1n;
+    verifyBootProofMock.mockRejectedValueOnce(new Error("BootProofUnverified: aws-chain"));
+    await expect(
+      runtime.trustVerifier.verifyOperationAppProof(appProof, undefined, bootProof),
+    ).rejects.toThrow("BootProofUnverified");
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("caches verified direct Boot Proofs per (policy, key) to skip redundant lookups within bounds", async () => {
+    const { signedPolicy, authorities, bootProof, appProof } = await cacheFixture();
+    let now = 1_750_000_600_000n;
+    const bounds = {
+      attestationTimestampMs: 1_750_000_500_000n,
+      rootNotBeforeMs: 1_600_000_000_000n,
+      rootNotAfterMs: 1_760_000_000_000n,
+    };
+    verifyBootProofMock.mockResolvedValue(bounds);
+    const resolveBootProof = vi.fn().mockResolvedValue(bootProof);
+
+    const runtime = await verify({
+      network: "devnet",
+      backend: { endpoint: new URL("https://enclave.example"), resolveBootProof },
+      release: { releasePolicy: signedPolicy, releaseAuthorities: authorities },
+      nowMs: () => now,
+      transport: { fetch: vi.fn() },
+    });
+
+    // First reply fetches and verifies the Boot Proof once.
+    await runtime.trustVerifier.verifyOperationAppProof(appProof);
+    expect(resolveBootProof).toHaveBeenCalledTimes(1);
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(1);
+
+    // Second reply from the same replica skips both Boot Proof lookup and verification.
+    await runtime.trustVerifier.verifyOperationAppProof(appProof);
+    expect(resolveBootProof).toHaveBeenCalledTimes(1);
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(1);
+
+    // Past rootNotAfterMs: misses cache and re-fetches / re-verifies.
+    now = bounds.rootNotAfterMs + 1n;
+    verifyBootProofMock.mockRejectedValueOnce(new Error("BootProofUnverified: aws-chain"));
+    await expect(runtime.trustVerifier.verifyOperationAppProof(appProof)).rejects.toThrow(
+      "BootProofUnverified",
+    );
+    expect(resolveBootProof).toHaveBeenCalledTimes(2);
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(2);
   });
 });

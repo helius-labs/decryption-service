@@ -3,11 +3,11 @@
 
 use std::sync::Mutex;
 
-use spr_tvc_wire::constants::MAX_RELEASE_POLICY_BYTES;
+use spr_tvc_wire::constants::{MAX_RELEASE_POLICY_BYTES, SHA256_LEN};
 use spr_tvc_wire::encoding::parse_strict_json;
 use spr_tvc_wire::error::{ErrorCode, TvcError};
 use spr_tvc_wire::release::{
-    check_policy_monotonicity, verify_signed_release_policy,
+    check_policy_monotonicity, policy_signing_digest, verify_signed_release_policy,
     verify_signed_release_policy_ignoring_expiry, MainnetTrust, PinnedReleaseAuthorities,
 };
 use spr_tvc_wire::types::{Network, ReleasePolicy, SignedReleasePolicy};
@@ -59,6 +59,7 @@ pub(crate) fn require_https_policy_url(url: &str) -> Result<(), ClientError> {
 
 struct PolicyState {
     best: Option<SignedReleasePolicy>,
+    best_digest: Option<[u8; SHA256_LEN]>,
     last_fetch_ms: Option<u64>,
     last_reactive_refresh_ms: Option<u64>,
 }
@@ -81,6 +82,7 @@ impl PolicyStore {
         release: SignedReleasePolicy,
         now_ms: fn() -> u64,
     ) -> Self {
+        let best_digest = policy_signing_digest(&release.policy).ok();
         Self {
             network,
             authorities: None,
@@ -91,6 +93,7 @@ impl PolicyStore {
             now_ms,
             state: Mutex::new(PolicyState {
                 best: Some(release),
+                best_digest,
                 last_fetch_ms: None,
                 last_reactive_refresh_ms: None,
             }),
@@ -136,18 +139,22 @@ impl PolicyStore {
             return Err(TvcError::new(ErrorCode::ReleaseNotPinned).into());
         }
 
-        if let Some(initial) = &initial_policy {
-            if let Some(trust) = &mainnet_trust {
-                trust.bind_release(initial, &authorities)?;
+        let initial_digest = match &initial_policy {
+            Some(initial) => {
+                if let Some(trust) = &mainnet_trust {
+                    trust.bind_release(initial, &authorities)?;
+                }
+                if policy_url.is_some() {
+                    // Authenticate the bundled fallback as the monotonicity baseline even if its
+                    // validity window has elapsed, so the first CDN fetch can replace it cleanly.
+                    verify_signed_release_policy_ignoring_expiry(initial, &authorities, network)?;
+                } else {
+                    verify_signed_release_policy(initial, &authorities, network, now_ms())?;
+                }
+                Some(policy_signing_digest(&initial.policy)?)
             }
-            if policy_url.is_some() {
-                // Authenticate the bundled fallback as the monotonicity baseline even if its
-                // validity window has elapsed, so the first CDN fetch can replace it cleanly.
-                verify_signed_release_policy_ignoring_expiry(initial, &authorities, network)?;
-            } else {
-                verify_signed_release_policy(initial, &authorities, network, now_ms())?;
-            }
-        }
+            None => None,
+        };
 
         Ok(Self {
             network,
@@ -159,6 +166,7 @@ impl PolicyStore {
             now_ms,
             state: Mutex::new(PolicyState {
                 best: initial_policy,
+                best_digest: initial_digest,
                 last_fetch_ms: None,
                 last_reactive_refresh_ms: None,
             }),
@@ -206,15 +214,17 @@ impl PolicyStore {
                 now,
             ) {
                 Ok(fetched) => {
+                    let digest = policy_signing_digest(&fetched.policy)?;
                     state.best = Some(fetched.clone());
+                    state.best_digest = Some(digest);
                     state.last_fetch_ms = Some(now);
                     return Ok(fetched);
                 }
-                Err(ClientError::Transport) => {
+                Err(error @ (ClientError::Transport | ClientError::RateLimited { .. })) => {
                     return match state.best.as_ref() {
                         Some(best) if is_within_window(&best.policy, now) => Ok(best.clone()),
                         Some(_) => Err(TvcError::new(ErrorCode::ExpiredRequest).into()),
-                        None => Err(ClientError::Transport),
+                        None => Err(error),
                     };
                 }
                 Err(error) => return Err(error),
@@ -234,6 +244,14 @@ impl PolicyStore {
     /// Checks that the currently cached policy is still inside its validity window
     /// without performing network I/O.
     pub(crate) fn require_current(&self) -> Result<SignedReleasePolicy, ClientError> {
+        self.require_current_with_digest().map(|(signed, _)| signed)
+    }
+
+    /// Checks that the currently cached policy is still inside its validity window
+    /// and returns both the signed policy and its canonical signing digest.
+    pub(crate) fn require_current_with_digest(
+        &self,
+    ) -> Result<(SignedReleasePolicy, [u8; SHA256_LEN]), ClientError> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let best = state
             .best
@@ -243,7 +261,11 @@ impl PolicyStore {
         if !is_within_window(&best.policy, now) {
             return Err(TvcError::new(ErrorCode::ExpiredRequest).into());
         }
-        Ok(best.clone())
+        let digest = match state.best_digest {
+            Some(digest) => digest,
+            None => policy_signing_digest(&best.policy)?,
+        };
+        Ok((best.clone(), digest))
     }
 
     /// Performs at most one rate-limited refresh after a Boot Proof mismatch (`manifest` or `bindings`).
@@ -279,11 +301,13 @@ impl PolicyStore {
         ) {
             Ok(fetched) => {
                 let changed = state.best.as_ref() != Some(&fetched);
+                let digest = policy_signing_digest(&fetched.policy)?;
                 state.best = Some(fetched.clone());
+                state.best_digest = Some(digest);
                 state.last_fetch_ms = Some(now);
                 Ok(changed.then_some(fetched))
             }
-            Err(ClientError::Transport) => Ok(None),
+            Err(ClientError::Transport | ClientError::RateLimited { .. }) => Ok(None),
             Err(error) => Err(error),
         }
     }

@@ -57,6 +57,11 @@ pub trait OwnerSigner {
 pub enum ClientError {
     Protocol(TvcError),
     Transport,
+    /// The server rate-limited the request (`HTTP 429`).
+    RateLimited {
+        /// Parsed numeric `Retry-After` delay in seconds, when present and valid.
+        retry_after_secs: Option<u64>,
+    },
     ResponseTooLarge,
     Entropy,
     /// The response key could not open the ciphertext.
@@ -73,6 +78,7 @@ impl Display for ClientError {
                 None => Display::fmt(error, f),
             },
             Self::Transport => f.write_str("Transport"),
+            Self::RateLimited { .. } => f.write_str("RateLimited"),
             Self::ResponseTooLarge => f.write_str("ResponseTooLarge"),
             Self::Entropy => f.write_str("Entropy"),
             Self::InvalidEnvelope => f.write_str("InvalidEncryptedEnvelope"),
