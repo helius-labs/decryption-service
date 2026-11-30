@@ -140,8 +140,8 @@ pub fn split_new_quorum_seed(
 pub fn build_manifest(params: ManifestBuildParams) -> Result<ManifestV2> {
     let total = u32::try_from(params.operators.len()).context("too many operators")?;
     ensure!(
-        params.threshold >= 1 && params.threshold <= total,
-        "invalid threshold {} for {} operators",
+        params.threshold >= 2 && params.threshold <= total,
+        "invalid threshold {} for {} operators (production requires threshold >= 2)",
         params.threshold,
         total
     );

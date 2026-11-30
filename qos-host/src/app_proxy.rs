@@ -66,11 +66,14 @@ impl AppProxyState {
     }
 }
 
+const MAX_PING_BODY_BYTES: usize = 4_096;
+
 pub fn router(state: Arc<AppProxyState>) -> Router {
     let body_limit = state.config.max_request_bytes;
     Router::new()
         .route("/health", get(health))
         .route("/v1/info", get(proxy_get_info))
+        .route("/v1/ping", post(proxy_post_ping))
         .route("/v1/operations", post(proxy_post_operations))
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
@@ -131,7 +134,16 @@ async fn health(State(state): State<Arc<AppProxyState>>) -> Response {
 }
 
 async fn proxy_get_info(State(state): State<Arc<AppProxyState>>, headers: HeaderMap) -> Response {
-    proxy_checked(state, Method::GET, "/v1/info", headers, Bytes::new()).await
+    proxy_checked(state, Method::GET, "/v1/info", headers, Bytes::new(), 0).await
+}
+
+async fn proxy_post_ping(
+    State(state): State<Arc<AppProxyState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let limit = state.config.max_request_bytes.min(MAX_PING_BODY_BYTES);
+    proxy_checked(state, Method::POST, "/v1/ping", headers, body, limit).await
 }
 
 async fn proxy_post_operations(
@@ -139,7 +151,8 @@ async fn proxy_post_operations(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy_checked(state, Method::POST, "/v1/operations", headers, body).await
+    let limit = state.config.max_request_bytes;
+    proxy_checked(state, Method::POST, "/v1/operations", headers, body, limit).await
 }
 
 async fn proxy_checked(
@@ -148,6 +161,7 @@ async fn proxy_checked(
     path: &str,
     headers: HeaderMap,
     body: Bytes,
+    max_body_bytes: usize,
 ) -> Response {
     let Ok(_permit) = state.semaphore.clone().try_acquire_owned() else {
         return (
@@ -157,7 +171,7 @@ async fn proxy_checked(
         )
             .into_response();
     };
-    if body.len() > state.config.max_request_bytes {
+    if body.len() > max_body_bytes {
         return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
     }
     match forward_request(&state.config, method, path, headers, body).await {

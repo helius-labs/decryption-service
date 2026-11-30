@@ -10,8 +10,11 @@ use qos_crypto::sha_256;
 use qos_nsm::types::NsmResponse;
 use reqwest::header;
 
-use crate::attestation::{validate_production_manifest, verify_setup_attestation};
+use crate::attestation::{
+    nitro_pcr3_for_iam_role, validate_production_manifest, verify_setup_attestation,
+};
 use crate::server::ControlStatus;
+use qos_nsm::nitro::PCR_SHA384_LEN;
 
 #[derive(Debug, Clone)]
 pub struct AutoJoinConfig {
@@ -22,6 +25,10 @@ pub struct AutoJoinConfig {
     pub boot_proof_auth_header: Option<String>,
     pub manifest_path: PathBuf,
     pub pivot_path: PathBuf,
+    pub expected_pcr0: Option<[u8; PCR_SHA384_LEN]>,
+    pub expected_pcr1: Option<[u8; PCR_SHA384_LEN]>,
+    pub expected_pcr2: Option<[u8; PCR_SHA384_LEN]>,
+    pub expected_iam_role_arn: Option<String>,
     pub root_ca_der: Vec<u8>,
     pub provision_timeout: Duration,
 }
@@ -43,6 +50,31 @@ pub async fn run_auto_join(config: &AutoJoinConfig) -> Result<AutoJoinOutcome> {
     let VersionedManifestEnvelope::V2(ref env_v2) = envelope else {
         bail!("only ManifestEnvelopeV2 is supported");
     };
+    if let Some(exp) = &config.expected_pcr0 {
+        ensure!(
+            env_v2.manifest.enclave.pcr0.as_slice() == exp.as_slice(),
+            "manifest PCR0 does not match pinned --expected-pcr0"
+        );
+    }
+    if let Some(exp) = &config.expected_pcr1 {
+        ensure!(
+            env_v2.manifest.enclave.pcr1.as_slice() == exp.as_slice(),
+            "manifest PCR1 does not match pinned --expected-pcr1"
+        );
+    }
+    if let Some(exp) = &config.expected_pcr2 {
+        ensure!(
+            env_v2.manifest.enclave.pcr2.as_slice() == exp.as_slice(),
+            "manifest PCR2 does not match pinned --expected-pcr2"
+        );
+    }
+    if let Some(role_arn) = &config.expected_iam_role_arn {
+        let expected_pcr3 = nitro_pcr3_for_iam_role(role_arn);
+        ensure!(
+            env_v2.manifest.enclave.pcr3.as_slice() == expected_pcr3.as_slice(),
+            "manifest PCR3 does not match pinned --expected-iam-role-arn ({role_arn})"
+        );
+    }
     let pivot_bytes = std::fs::read(&config.pivot_path)
         .with_context(|| format!("read pivot binary {}", config.pivot_path.display()))?;
     let actual_pivot_hash = sha_256(&pivot_bytes);

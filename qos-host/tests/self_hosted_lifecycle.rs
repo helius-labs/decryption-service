@@ -54,6 +54,16 @@ async fn spawn_reaper_node(
     pcr2: [u8; PCR_SHA384_LEN],
     pcr3: [u8; PCR_SHA384_LEN],
 ) -> LocalReaperNode {
+    spawn_reaper_node_with_peers(pcr0, pcr1, pcr2, pcr3, None).await
+}
+
+async fn spawn_reaper_node_with_peers(
+    pcr0: [u8; PCR_SHA384_LEN],
+    pcr1: [u8; PCR_SHA384_LEN],
+    pcr2: [u8; PCR_SHA384_LEN],
+    pcr3: [u8; PCR_SHA384_LEN],
+    peers_file: Option<std::path::PathBuf>,
+) -> LocalReaperNode {
     let dir = TempDir::new().expect("tempdir");
     let sock = dir.path().join("qos.sock");
     let handles = Handles::new(
@@ -91,11 +101,13 @@ async fn spawn_reaper_node(
         ControlEndpoint::Unix(sock),
         Duration::from_secs(10),
     ));
-    let host_state = HostState::new(
+    let host_state = HostState::with_peers(
         transport,
         MOCK_ROOT_CERT_DER.to_vec(),
         Some(BOOT_PROOF_AUTH.to_owned()),
         Some(CONTROL_AUTH.to_owned()),
+        Vec::new(),
+        peers_file,
     );
 
     let bp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -207,6 +219,12 @@ fn production_manifest_validation_rejects_insecure_configs_and_bad_approvals() {
     let r1 = sign_manifest_approval(&restart_manifest, &privs[1]).unwrap();
     assert!(assemble_manifest(restart_manifest, vec![r0, r1]).is_err());
 
+    // Single-signer threshold=1 fails in production.
+    let mut single_sig = base_manifest.clone();
+    single_sig.manifest_set.threshold = 1;
+    let s0 = sign_manifest_approval(&single_sig, &privs[0]).unwrap();
+    assert!(assemble_manifest(single_sig, vec![s0]).is_err());
+
     // Wrong bridge config (port 0) fails.
     let mut port_manifest = base_manifest;
     port_manifest.pivot.bridge_config = vec![BridgeConfig::Server {
@@ -221,10 +239,21 @@ fn production_manifest_validation_rejects_insecure_configs_and_bad_approvals() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_custody_ceremony_unattended_v1_to_v2_auto_join_and_route_isolation() {
     let pcr3 = nitro_pcr3_for_iam_role(IAM_ROLE_ARN);
+    let peers_dir = TempDir::new().unwrap();
+    let node2_peers_file = peers_dir.path().join("peers.txt");
     let node1 = spawn_reaper_node(PCR0, PCR1, PCR2, pcr3).await;
-    let node2 = spawn_reaper_node(PCR0, PCR1, PCR2, pcr3).await;
+    std::fs::write(&node2_peers_file, format!("{}\n", node1.boot_proof_url)).unwrap();
+    let node2 = spawn_reaper_node_with_peers(PCR0, PCR1, PCR2, pcr3, Some(node2_peers_file)).await;
 
     let http = reqwest::Client::new();
+
+    // Unprovisioned :3001/health MUST return 503 so ALB keeps it out of rotation.
+    let unready_bp_health = http
+        .get(format!("{}/health", node1.boot_proof_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unready_bp_health.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // Boot-proof port MUST NOT expose /control/message or /control/status.
     let leaked = http
@@ -336,6 +365,15 @@ async fn split_custody_ceremony_unattended_v1_to_v2_auto_join_and_route_isolatio
         );
     }
 
+    // Background readiness sync hydrates Node 1 automatically once provisioned.
+    assert!(node1.host_state.sync_readiness().await.unwrap());
+    let ready_bp_health = http
+        .get(format!("{}/health", node1.boot_proof_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready_bp_health.status(), StatusCode::OK);
+
     let bp1: WireBootProof = http
         .get(format!("{}/internal/boot-proof", node1.boot_proof_url))
         .header(header::AUTHORIZATION, BOOT_PROOF_AUTH)
@@ -408,9 +446,18 @@ async fn split_custody_ceremony_unattended_v1_to_v2_auto_join_and_route_isolatio
         boot_proof_auth_header: Some(BOOT_PROOF_AUTH.to_owned()),
         manifest_path: manifest_v2_path,
         pivot_path: pivot_v2_path,
+        expected_pcr0: Some(PCR0),
+        expected_pcr1: Some(PCR1),
+        expected_pcr2: Some(PCR2),
+        expected_iam_role_arn: Some(IAM_ROLE_ARN.to_owned()),
         root_ca_der: MOCK_ROOT_CERT_DER.to_vec(),
         provision_timeout: Duration::from_secs(15),
     };
+
+    // Wrong pinned PCR0 must be rejected before touching any enclave.
+    let mut wrong_pcr = join_cfg.clone();
+    wrong_pcr.expected_pcr0 = Some([0xff; PCR_SHA384_LEN]);
+    assert!(run_auto_join(&wrong_pcr).await.is_err());
 
     let outcome = run_auto_join(&join_cfg).await.expect("auto-join v1 -> v2");
     assert!(!outcome.already_provisioned);
@@ -423,6 +470,37 @@ async fn split_custody_ceremony_unattended_v1_to_v2_auto_join_and_route_isolatio
         bp1.ephemeral_public_key_hex
     );
     assert!(node2.host_state.is_ready());
+
+    // Multi-node ALB lookup: querying Node 2 for Node 1's ephemeral key forwards
+    // once to Node 1, verifies its Nitro attestation, caches it, and returns 200.
+    let cross_node_bp: WireBootProof = http
+        .get(format!(
+            "{}/internal/boot-proof/{}",
+            node2.boot_proof_url, bp1.ephemeral_public_key_hex
+        ))
+        .header(header::AUTHORIZATION, BOOT_PROOF_AUTH)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cross_node_bp, bp1);
+
+    // Loop guard: unknown key with X-Qos-No-Forward returns 404 without looping.
+    let no_forward_miss = http
+        .get(format!(
+            "{}/internal/boot-proof/{unknown_key}",
+            node2.boot_proof_url
+        ))
+        .header(header::AUTHORIZATION, BOOT_PROOF_AUTH)
+        .header("x-qos-no-forward", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_forward_miss.status(), StatusCode::NOT_FOUND);
 
     // Idempotent second run succeeds without touching peers.
     let outcome2 = run_auto_join(&join_cfg)
@@ -443,6 +521,10 @@ async fn async_app_proxy_gates_readiness_forwards_requests_and_enforces_caps() {
     let mock_app = Router::new()
         .route("/health", get(|| async { r#"{"status":"Healthy"}"# }))
         .route("/v1/info", get(|| async { r#"{"release_id":"v1"}"# }))
+        .route(
+            "/v1/ping",
+            post(|body: bytes::Bytes| async move { format!(r#"{{"ping_len":{}}}"#, body.len()) }),
+        )
         .route(
             "/v1/operations",
             post(|body: bytes::Bytes| async move {
@@ -542,6 +624,23 @@ async fn async_app_proxy_gates_readiness_forwards_requests_and_enforces_caps() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+
+    // POST /v1/ping forwards cleanly.
+    let res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ping")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"ping":1}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let ping_body = axum::body::to_bytes(res.into_body(), 4_096).await.unwrap();
+    assert_eq!(ping_body.as_ref(), br#"{"ping_len":10}"#);
 
     // POST /v1/operations forwards cleanly.
     let res = router

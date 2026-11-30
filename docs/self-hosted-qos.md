@@ -66,6 +66,7 @@ spr-qos-ops build-manifest \
   --pivot ./tvc_app \
   --pcr0 "$PCR0" --pcr1 "$PCR1" --pcr2 "$PCR2" \
   --iam-role-arn "$QOS_HOST_ROLE_ARN" \
+  --quorum-public-key "$QUORUM_PUBLIC_KEY_HEX" \
   --operator-pub op-1.pub.json --operator-pub op-2.pub.json --operator-pub op-3.pub.json \
   --threshold 2 \
   --namespace spr-decryption-mainnet \
@@ -140,8 +141,9 @@ simultaneously (alerted immediately when `HealthyHostCount < 2`):
 1. Build new `tvc_app` `v2`, assemble `manifest-v2.envelope.json` with
    `nonce = previous_nonce + 1` (signed by `k`-of-`n` operators).
 2. Publish `tvc_app` `v2` + `manifest-v2.envelope.json` to the versioned S3
-   artifact prefix and roll the ASG (`min_healthy_percentage >= 50%`, keeping
-   at least 2 healthy `v1` replicas alive).
+   artifact prefix and roll the ASG (`min_healthy_percentage = 100`, keeping
+   all existing `v1` peers online until `v2` replacements finish auto-join and
+   pass `/health`).
 3. Each new `v2` instance runs `spr-qos-hostd auto-join`:
    - Verifies `sha256(tvc_app_v2)` against `manifest-v2.envelope.json`.
    - Sends `BootKeyForwardRequest` locally and verifies its real AWS Nitro Root G1 setup attestation.

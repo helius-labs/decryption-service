@@ -452,6 +452,10 @@ async fn main() -> Result<()> {
                 boot_proof_auth_header,
                 manifest_path: envelope,
                 pivot_path: pivot,
+                expected_pcr0: None,
+                expected_pcr1: None,
+                expected_pcr2: None,
+                expected_iam_role_arn: None,
                 root_ca_der,
                 provision_timeout: Duration::from_secs(provision_timeout_secs),
             })

@@ -11,7 +11,8 @@ use qos_core::protocol::services::boot::manifest::{
 };
 use qos_core::protocol::services::boot::{BridgeConfig, RestartPolicy};
 use qos_nsm::nitro::{
-    self, PCR_SHA384_LEN, Setup, attestation_doc_from_der, expected_manifest_commitment_pcr,
+    self, LIVE_MANIFEST_COMMITMENT_PCR_INDEX, Live, PCR_SHA384_LEN, Setup,
+    attestation_doc_from_der, expected_manifest_commitment_pcr,
 };
 use qos_p256::P256Public;
 use serde::{Deserialize, Serialize};
@@ -99,11 +100,28 @@ pub fn validate_production_manifest(envelope: &VersionedManifestEnvelope) -> Res
     }
 
     let threshold = manifest.manifest_set.threshold as usize;
-    ensure!(threshold >= 1, "manifest_set threshold must be >= 1");
+    ensure!(
+        threshold >= 2,
+        "manifest_set threshold must be >= 2 in production (got {threshold})"
+    );
     ensure!(
         manifest.manifest_set.members.len() >= threshold,
         "manifest_set members ({}) < threshold ({threshold})",
         manifest.manifest_set.members.len()
+    );
+    let share_threshold = manifest.share_set.threshold as usize;
+    ensure!(
+        share_threshold >= 2,
+        "share_set threshold must be >= 2 in production (got {share_threshold})"
+    );
+    ensure!(
+        manifest.share_set.members.len() >= share_threshold,
+        "share_set members ({}) < threshold ({share_threshold})",
+        manifest.share_set.members.len()
+    );
+    ensure!(
+        !nitro.aws_root_certificate.is_empty(),
+        "manifest enclave.aws_root_certificate must not be empty"
     );
 
     // Verify k-of-n unique operator P-256 approvals over canonical manifest hash.
@@ -216,8 +234,9 @@ pub fn verify_setup_attestation(
 }
 
 /// Verify a live Nitro attestation document (returned by
-/// `LiveAttestationDocResponse`) against `root_ca_der`, expected `PCR0-3`, and
-/// `PCR17` manifest commitment, producing a verified 3-field `WireBootProof`.
+/// `LiveAttestationDocResponse`) against `root_ca_der`, expected `PCR0-3`,
+/// `user_data == manifest_hash`, empty `nonce`, and exact `PCR17` live
+/// commitment, producing a verified 3-field `WireBootProof`.
 pub fn verify_live_boot_proof(
     attestation_doc_der: &[u8],
     envelope: &VersionedManifestEnvelope,
@@ -225,8 +244,18 @@ pub fn verify_live_boot_proof(
 ) -> Result<WireBootProof> {
     validate_production_manifest(envelope)?;
     let manifest = envelope.clone().manifest();
+    let expected_hash = manifest.manifest_hash();
     let doc = attestation_doc_from_der(attestation_doc_der, root_ca_der, now_unix_secs())
         .map_err(|e| anyhow::anyhow!("Nitro live attestation verification failed: {e:?}"))?;
+
+    ensure!(
+        doc.user_data.as_ref().map(|b| b.as_slice()) == Some(expected_hash.as_slice()),
+        "live attestation user_data does not match manifest hash"
+    );
+    ensure!(
+        doc.nonce.is_none(),
+        "live attestation must not contain a nonce"
+    );
 
     let nitro_cfg = manifest.enclave();
     for (idx, exp) in [
@@ -257,15 +286,19 @@ pub fn verify_live_boot_proof(
         "live attestation public_key must be {QOS_P256_PUBLIC_LEN} bytes, got {}",
         ephemeral_pub.len()
     );
+    P256Public::from_bytes(ephemeral_pub)
+        .map_err(|e| anyhow::anyhow!("invalid live ephemeral public key: {e:?}"))?;
 
+    let expected_pcr17 = expected_manifest_commitment_pcr::<Live>(&expected_hash, ephemeral_pub)
+        .map_err(|e| anyhow::anyhow!("expected PCR17 computation failed: {e:?}"))?;
     let pcr17 = doc
         .pcrs
-        .get(&17)
+        .get(&usize::from(LIVE_MANIFEST_COMMITMENT_PCR_INDEX))
         .map(|b| b.as_slice())
         .context("live attestation missing PCR17")?;
     ensure!(
-        pcr17.len() == PCR_SHA384_LEN && pcr17.iter().any(|&b| b != 0),
-        "live attestation PCR17 is empty or all-zero"
+        pcr17 == expected_pcr17.as_slice(),
+        "live attestation PCR17 mismatch"
     );
 
     let envelope_json =
@@ -276,6 +309,33 @@ pub fn verify_live_boot_proof(
         ephemeral_public_key_hex: hex::encode(ephemeral_pub),
         qos_manifest_envelope_b64: base64::engine::general_purpose::STANDARD.encode(envelope_json),
     })
+}
+
+/// Cryptographically verify a `WireBootProof` received from a peer host against
+/// `root_ca_der` and confirm its attested ephemeral key matches `expected_key_hex`.
+pub fn verify_wire_boot_proof(
+    proof: &WireBootProof,
+    expected_key_hex: &str,
+    root_ca_der: &[u8],
+) -> Result<WireBootProof> {
+    ensure!(
+        proof.ephemeral_public_key_hex == expected_key_hex,
+        "peer boot proof ephemeral key mismatch"
+    );
+    let doc_der = base64::engine::general_purpose::STANDARD
+        .decode(&proof.aws_attestation_doc_b64)
+        .context("decode peer awsAttestationDocB64")?;
+    let env_json = base64::engine::general_purpose::STANDARD
+        .decode(&proof.qos_manifest_envelope_b64)
+        .context("decode peer qosManifestEnvelopeB64")?;
+    let envelope: VersionedManifestEnvelope =
+        serde_json::from_slice(&env_json).context("parse peer ManifestEnvelopeV2 JSON")?;
+    let verified = verify_live_boot_proof(&doc_der, &envelope, root_ca_der)?;
+    ensure!(
+        verified.ephemeral_public_key_hex == expected_key_hex,
+        "verified peer boot proof key mismatch"
+    );
+    Ok(verified)
 }
 
 fn now_unix_secs() -> u64 {

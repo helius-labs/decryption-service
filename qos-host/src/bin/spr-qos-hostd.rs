@@ -19,6 +19,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use qos_nsm::mock::MOCK_ROOT_CERT_DER;
+use qos_nsm::nitro::PCR_SHA384_LEN;
 use spr_qos_host::app_proxy::{self, AppProxyConfig, AppProxyState, AppUpstream};
 use spr_qos_host::attestation::aws_nitro_root_ca_der;
 use spr_qos_host::auto_join::{AutoJoinConfig, run_auto_join};
@@ -29,6 +30,13 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 const MIN_AUTH_SECRET_LEN: usize = 32;
+
+fn parse_pcr48(label: &str, value: &str) -> Result<[u8; PCR_SHA384_LEN]> {
+    let bytes = hex::decode(value.trim()).with_context(|| format!("decode {label} hex"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{label} must be {PCR_SHA384_LEN} bytes (96 hex chars)"))
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "spr-qos-hostd", about = "Self-hosted QuorumOS host daemon")]
@@ -91,6 +99,14 @@ enum Command {
         #[arg(long, env = "QOS_HOSTD_CONTROL_TIMEOUT_MS", default_value_t = 30_000)]
         control_timeout_ms: u64,
 
+        /// Comma-separated peer Boot Proof URLs (e.g. `http://10.0.1.10:3001,http://10.0.2.11:3001`)
+        /// queried on local cache miss for multi-node ALB deployments.
+        #[arg(long, env = "QOS_HOSTD_BOOT_PROOF_PEER_URLS", value_delimiter = ',')]
+        boot_proof_peer_urls: Vec<String>,
+        /// Optional newline-delimited peer Boot Proof URL file hot-reloaded on cache miss.
+        #[arg(long, env = "QOS_HOSTD_BOOT_PROOF_PEERS_FILE")]
+        boot_proof_peers_file: Option<PathBuf>,
+
         /// Use MockNsm root CA instead of real AWS Nitro Root G1 (local dev only).
         #[arg(long, default_value_t = false)]
         mock_root: bool,
@@ -121,6 +137,18 @@ enum Command {
         manifest: PathBuf,
         #[arg(long, env = "QOS_HOSTD_PIVOT_PATH")]
         pivot: PathBuf,
+        /// Optional pinned PCR0 (96 hex chars) cross-checked against `manifest`.
+        #[arg(long, env = "QOS_HOSTD_EXPECTED_PCR0")]
+        expected_pcr0: Option<String>,
+        /// Optional pinned PCR1 (96 hex chars) cross-checked against `manifest`.
+        #[arg(long, env = "QOS_HOSTD_EXPECTED_PCR1")]
+        expected_pcr1: Option<String>,
+        /// Optional pinned PCR2 (96 hex chars) cross-checked against `manifest`.
+        #[arg(long, env = "QOS_HOSTD_EXPECTED_PCR2")]
+        expected_pcr2: Option<String>,
+        /// Optional pinned host IAM role ARN cross-checked against `manifest` PCR3.
+        #[arg(long, env = "QOS_HOSTD_EXPECTED_IAM_ROLE_ARN")]
+        expected_iam_role_arn: Option<String>,
         #[arg(long, default_value_t = 120)]
         provision_timeout_secs: u64,
         #[arg(long, default_value_t = false)]
@@ -171,6 +199,8 @@ async fn main() -> Result<()> {
             max_in_flight,
             request_timeout_ms,
             control_timeout_ms,
+            boot_proof_peer_urls,
+            boot_proof_peers_file,
             mock_root,
         } => {
             if !allow_insecure_unauthenticated {
@@ -240,11 +270,13 @@ async fn main() -> Result<()> {
                 control_endpoint,
                 Duration::from_millis(control_timeout_ms),
             ));
-            let host_state = HostState::new(
+            let host_state = HostState::with_peers(
                 transport,
                 root_ca_der,
                 boot_proof_auth_header,
                 control_auth_header,
+                boot_proof_peer_urls,
+                boot_proof_peers_file,
             );
 
             let proxy_state = AppProxyState::new(
@@ -282,6 +314,28 @@ async fn main() -> Result<()> {
             let mut rx1 = shutdown_tx.subscribe();
             let mut rx2 = shutdown_tx.subscribe();
             let mut rx3 = shutdown_tx.subscribe();
+            let mut rx_sync = shutdown_tx.subscribe();
+
+            // Background readiness sync: self-hydrates verified Boot Proof after
+            // daemon restarts or manual `provision-share`, and clears readiness if
+            // the enclave drops out of `QuorumKeyProvisioned`.
+            let sync_state = Arc::clone(&host_state);
+            let sync_task = tokio::spawn(async move {
+                loop {
+                    let delay = match sync_state.sync_readiness().await {
+                        Ok(true) => Duration::from_secs(15),
+                        Ok(false) => Duration::from_secs(2),
+                        Err(error) => {
+                            tracing::debug!(%error, "readiness sync waiting for enclave");
+                            Duration::from_secs(2)
+                        }
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = rx_sync.recv() => break,
+                    }
+                }
+            });
 
             let app_task = tokio::spawn(async move {
                 axum::serve(app_listener, app_proxy::router(proxy_state))
@@ -310,7 +364,7 @@ async fn main() -> Result<()> {
             info!("spr-qos-hostd received shutdown signal; draining");
             let _ = shutdown_tx.send(());
 
-            let (r1, r2, r3) = tokio::try_join!(app_task, bp_task, ctrl_task)?;
+            let (r1, r2, r3, _) = tokio::try_join!(app_task, bp_task, ctrl_task, sync_task)?;
             r1.context("app proxy exited with error")?;
             r2.context("boot-proof server exited with error")?;
             r3.context("control server exited with error")?;
@@ -326,6 +380,10 @@ async fn main() -> Result<()> {
             boot_proof_auth_header,
             manifest,
             pivot,
+            expected_pcr0,
+            expected_pcr1,
+            expected_pcr2,
+            expected_iam_role_arn,
             provision_timeout_secs,
             mock_root,
         } => {
@@ -342,6 +400,19 @@ async fn main() -> Result<()> {
                 boot_proof_auth_header,
                 manifest_path: manifest,
                 pivot_path: pivot,
+                expected_pcr0: expected_pcr0
+                    .as_deref()
+                    .map(|v| parse_pcr48("expected-pcr0", v))
+                    .transpose()?,
+                expected_pcr1: expected_pcr1
+                    .as_deref()
+                    .map(|v| parse_pcr48("expected-pcr1", v))
+                    .transpose()?,
+                expected_pcr2: expected_pcr2
+                    .as_deref()
+                    .map(|v| parse_pcr48("expected-pcr2", v))
+                    .transpose()?,
+                expected_iam_role_arn,
                 root_ca_der,
                 provision_timeout: Duration::from_secs(provision_timeout_secs),
             })
