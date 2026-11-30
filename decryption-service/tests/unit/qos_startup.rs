@@ -141,3 +141,70 @@ fn startup_rejects_debug_mode_and_a_pivot_environment() {
         .unwrap();
     assert!(require_hosted_pivot(&with_env, &[]).is_err());
 }
+
+#[test]
+fn launch_arguments_require_valid_network_and_bind_service_info() {
+    use clap::Parser;
+    use spr_tvc_wire::types::Network;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        release: crate::Release,
+    }
+
+    let domain = "11".repeat(32);
+    let quorum = P256Pair::from_master_seed(&[0x11; 32].into()).unwrap();
+
+    for (flag, expected) in [("devnet", Network::Devnet), ("mainnet", Network::Mainnet)] {
+        let parsed = TestCli::try_parse_from([
+            "tvc_app",
+            "--network",
+            flag,
+            "--security-domain-id",
+            &domain,
+            "--release-id",
+            "0123456789ab",
+            "--quorum-key-id",
+            "quorum-test",
+            "--quorum-key-epoch",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(parsed.release.network, expected);
+        let info = parsed.release.service_info([0x22; 32], [0x33; 32], &quorum);
+        assert_eq!(info.network, expected);
+    }
+
+    // Missing --network is refused (never defaults silently).
+    assert!(TestCli::try_parse_from([
+        "tvc_app",
+        "--security-domain-id",
+        &domain,
+        "--release-id",
+        "0123456789ab",
+        "--quorum-key-id",
+        "quorum-test",
+        "--quorum-key-epoch",
+        "1",
+    ])
+    .is_err());
+
+    // Unknown --network values are refused.
+    for invalid in ["", "testnet", "MAINNET", "Devnet"] {
+        assert!(TestCli::try_parse_from([
+            "tvc_app",
+            "--network",
+            invalid,
+            "--security-domain-id",
+            &domain,
+            "--release-id",
+            "0123456789ab",
+            "--quorum-key-id",
+            "quorum-test",
+            "--quorum-key-epoch",
+            "1",
+        ])
+        .is_err());
+    }
+}

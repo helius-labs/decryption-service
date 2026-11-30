@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use spr_tvc_wire::types::{Network, ServiceInfo};
 
 use crate::tools::{bridge, capture, capture_check, run, tvc, tvc_json, Credentials};
-use crate::{lower_hex, read_json, write_json, Release, APP, GIT_SHA_HEX_LEN, SHA256_HEX_LEN};
+use crate::{lower_hex, read_json, write_json, Release, GIT_SHA_HEX_LEN, SHA256_HEX_LEN};
 
 const PIVOT_PATH: &str = "/tvc_app";
 const SHORT_SHA_HEX_LEN: usize = 12;
@@ -35,19 +35,18 @@ pub(crate) struct Deployment {
 pub(crate) fn image_digest<'a>(
     image: &'a str,
     repository: &str,
-    network: Network,
     source_commit: Option<&str>,
 ) -> Result<&'a str> {
     let (tag, digest) = image
         .split_once("@sha256:")
         .context("image needs an immutable SHA-256 digest")?;
-    let prefix = format!("{repository}:{APP}-{network}-");
+    let prefix = format!("{repository}:");
     let suffix = tag
         .strip_prefix(&prefix)
-        .context("image must have the release network tag")?;
+        .context("image must belong to the release repository")?;
     ensure!(
         lower_hex(digest, SHA256_HEX_LEN) && lower_hex(suffix, SHORT_SHA_HEX_LEN),
-        "image needs a release commit tag and a lowercase SHA-256 digest"
+        "image needs a 12-character commit tag and a lowercase SHA-256 digest"
     );
     if let Some(commit) = source_commit {
         ensure!(
@@ -90,7 +89,7 @@ impl Release<'_> {
     fn verify_image(&self, image: &str) -> Result<()> {
         let repository = &self.config.image_repository;
         let commit = self.args.source_commit.as_deref();
-        let digest = image_digest(image, repository, self.network(), commit)?;
+        let digest = image_digest(image, repository, commit)?;
         if let Some(commit) = commit {
             run(&mut provenance_command(repository, digest, commit))?;
         }
@@ -144,6 +143,8 @@ impl Release<'_> {
                 "0.0.0.0",
                 "--port",
                 &port,
+                "--network",
+                self.network().as_str(),
                 "--security-domain-id",
                 &hex::encode(self.app.security_domain_id),
                 "--release-id",
