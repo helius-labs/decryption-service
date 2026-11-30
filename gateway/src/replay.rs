@@ -115,8 +115,14 @@ impl ReplayLedger {
 
     /// Records the outcome of a claimed ciphertext. If that fails, the claim
     /// stands until the window ends, and a resend gets `OperationInProgress`.
-    /// An answer above [`MAX_KEPT_ANSWER_BYTES`] releases the claim instead.
+    /// An ingress rate limit (`EnclaveRateLimited`) or an answer above
+    /// [`MAX_KEPT_ANSWER_BYTES`] releases the claim instead so the caller can
+    /// retry immediately.
     pub async fn record(&self, key: Key, outcome: &Outcome) {
+        if matches!(outcome, Err(ApiError::EnclaveRateLimited)) {
+            statsd_count!("operations.rate_limited_released", 1);
+            return self.release(key).await;
+        }
         if outcome
             .as_ref()
             .is_ok_and(|answer| answer.body.len() > MAX_KEPT_ANSWER_BYTES)

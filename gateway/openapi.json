@@ -144,6 +144,7 @@
               "RequestTooLarge",
               "TooManyInFlight",
               "EnclaveUnavailable",
+              "EnclaveRateLimited",
               "InvalidEnclaveAnswer",
               "UpstreamResponseTooLarge",
               "BootProofUnavailable",
