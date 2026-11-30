@@ -50,6 +50,12 @@ fn policy() -> ReleasePolicy {
             members: Vec::new(),
         },
         minimum_manifest_nonce: 0,
+        allowed_qos_identity_pcrs: vec![spr_tvc_wire::IdentityPcrs {
+            pcr0: [0; 48],
+            pcr1: [0; 48],
+            pcr2: [0; 48],
+            pcr3: [0; 48],
+        }],
         quorum_key_id: "quorum".into(),
         quorum_key_epoch: 1,
         quorum_public_key: Vec::new(),
@@ -319,18 +325,18 @@ impl StubChecker {
 }
 
 impl CheckReply for StubChecker {
-    fn policy(&self) -> &ReleasePolicy {
-        &self.policy
+    fn policy(&self) -> Result<ReleasePolicy, ClientError> {
+        Ok(self.policy.clone())
     }
 
     fn now_ms(&self) -> u64 {
         self.now_ms.get()
     }
 
-    fn gate(&self) -> Result<(), TvcError> {
+    fn gate(&self) -> Result<(), ClientError> {
         let now = self.now_ms.get();
         if now < self.policy.valid_from_ms || now > self.policy.expires_at_ms {
-            return Err(TvcError::new(ErrorCode::ExpiredRequest));
+            return Err(TvcError::new(ErrorCode::ExpiredRequest).into());
         }
         Ok(())
     }

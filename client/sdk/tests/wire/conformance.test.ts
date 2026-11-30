@@ -336,6 +336,9 @@ describe("signed release policy", () => {
     ["unknown_key_id", "unknown_key_id_input"],
     ["mutated_policy", "mutated_policy_input"],
     ["wrong_trust_root", "wrong_trust_root_input"],
+    ["empty_pcrs", "empty_pcrs_input"],
+    ["duplicate_pcrs", "duplicate_pcrs_input"],
+    ["too_many_pcrs", "too_many_pcrs_input"],
   ])("matches the Rust error code for %s", (expected, inputKey) => {
     expect(() =>
       verifySignedReleasePolicy(
@@ -345,6 +348,17 @@ describe("signed release policy", () => {
         nowMs
       )
     ).toThrowError(new RegExp(String(fixture[expected])));
+  });
+
+  it("accepts a transition policy with two distinct PCR tuples", () => {
+    expect(() =>
+      verifySignedReleasePolicy(
+        fixture.two_pcrs_signed as SignedReleasePolicy,
+        authorities,
+        network,
+        nowMs
+      )
+    ).not.toThrow();
   });
 
   it("matches the Rust error code for a revoked epoch", () => {
@@ -383,8 +397,6 @@ describe("signed release policy", () => {
 });
 
 describe("enclave verification", () => {
-  const PCRS = { 0: "44".repeat(48), 1: "55".repeat(48), 2: "66".repeat(48), 3: "77".repeat(48) };
-
   it("rejects an unsigned policy before Boot Proof", async () => {
     const policyFixture = readJson("signed-release-policy.json");
     const signed = structuredClone(
@@ -397,7 +409,6 @@ describe("enclave verification", () => {
       release: {
         releasePolicy: signed,
         releaseAuthorities: policyFixture.authorities as PinnedReleaseAuthorities,
-        qosIdentityPcrs: PCRS,
       },
       nowMs: () => BigInt(String(policyFixture.now_ms)),
       transport: {
@@ -419,7 +430,6 @@ describe("enclave verification", () => {
       release: {
         releasePolicy: policyFixture.signed as SignedReleasePolicy,
         releaseAuthorities: policyFixture.authorities as PinnedReleaseAuthorities,
-        qosIdentityPcrs: PCRS,
       },
       nowMs: () => BigInt(String(policyFixture.now_ms)),
       transport: {

@@ -20,12 +20,16 @@ mod cbor;
 #[cfg(feature = "local-dev")]
 mod local;
 mod operations;
+mod policy;
 mod service;
 mod session;
 mod transport;
 
 pub use attestation::{BootProof, IdentityPcrs};
 pub use operations::{OperationsClient, OperationsConfig};
+pub use policy::{
+    DynamicPolicyConfig, DEFAULT_POLICY_CACHE_TTL_MS, DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
+};
 pub use service::{DecryptionClient, Note, ServiceKeys, SignViewGrant};
 pub use spr_tvc_wire::decryption_service::ViewGrant;
 pub use transport::{ReqwestTransport, Transport};
@@ -91,16 +95,37 @@ impl<T: Transport, B: BootProofs> DecryptionClient<T, B> {
         endpoint: impl Into<String>,
         release: SignedReleasePolicy,
         authorities: PinnedReleaseAuthorities,
-        pcrs: IdentityPcrs,
         transport: T,
         boot_proofs: B,
     ) -> Result<Self, ClientError> {
         let (session, transport) = session::Session::connect(ConnectConfig {
             network,
             endpoint: endpoint.into(),
-            release,
+            release: Some(release),
             authorities,
-            pcrs,
+            dynamic_policy: None,
+            transport,
+            boot_proofs,
+            now_ms: None,
+        })?;
+        Ok(Self::new(session, transport))
+    }
+
+    pub fn connect_dynamic(
+        network: Network,
+        endpoint: impl Into<String>,
+        dynamic_policy: DynamicPolicyConfig,
+        fallback_release: Option<SignedReleasePolicy>,
+        authorities: PinnedReleaseAuthorities,
+        transport: T,
+        boot_proofs: B,
+    ) -> Result<Self, ClientError> {
+        let (session, transport) = session::Session::connect(ConnectConfig {
+            network,
+            endpoint: endpoint.into(),
+            release: fallback_release,
+            authorities,
+            dynamic_policy: Some(dynamic_policy),
             transport,
             boot_proofs,
             now_ms: None,

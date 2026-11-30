@@ -143,18 +143,18 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
 #[test]
 fn signed_mainnet_policy_requires_the_exact_candidate_and_distinct_authorities() {
     let now = 100;
+    let pcrs = IdentityPcrs {
+        pcr0: [0xab; 48],
+        pcr1: [0xab; 48],
+        pcr2: [0xab; 48],
+        pcr3: [0xab; 48],
+    };
     let mut trust = MainnetTrust {
         release_authorities: PinnedReleaseAuthorities {
             authority_set_id: "mainnet".into(),
             threshold: 2,
             keys: vec![],
             minimum_revocation_epoch: 1,
-        },
-        qos_identity_pcrs: IdentityPcrs {
-            pcr0: [0xab; 48],
-            pcr1: [0xab; 48],
-            pcr2: [0xab; 48],
-            pcr3: [0xab; 48],
         },
         security_domain_id: [3; 32],
         quorum_public_key: vec![],
@@ -184,6 +184,7 @@ fn signed_mainnet_policy_requires_the_exact_candidate_and_distinct_authorities()
         namespace: "spr-decryption".into(),
         manifest_set: pinned_manifest_set(),
         minimum_manifest_nonce: 0,
+        allowed_qos_identity_pcrs: vec![pcrs],
         quorum_key_id: "quorum".into(),
         quorum_key_epoch: 1,
         quorum_public_key: trust.quorum_public_key.clone(),

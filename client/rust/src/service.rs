@@ -89,16 +89,16 @@ pub(crate) trait OpenNotes {
 }
 
 impl<T: Transport, B: BootProofs> CheckReply for DecryptionClient<T, B> {
-    fn policy(&self) -> &ReleasePolicy {
-        &self.session.release().policy
+    fn policy(&self) -> Result<ReleasePolicy, ClientError> {
+        self.session.current_policy(&self.transport)
     }
 
     fn now_ms(&self) -> u64 {
         self.session.now_ms()
     }
 
-    fn gate(&self) -> Result<(), TvcError> {
-        self.session.require_current()
+    fn gate(&self) -> Result<(), ClientError> {
+        self.session.require_current().map(|_| ())
     }
 
     fn post_operation(&self, body: &str, limit: usize) -> Result<Vec<u8>, ClientError> {
@@ -131,7 +131,7 @@ impl<T: Transport, B: BootProofs> CheckReply for DecryptionClient<T, B> {
         _: Option<&BootProof>,
     ) -> Result<(), ClientError> {
         verify_app_signature(proof)?;
-        self.session.verify_operation_key(proof)?;
+        self.session.verify_operation_key(proof, &self.transport)?;
         bind_operation_proof(proof, request_digest, encrypted_result, request)
     }
 }
@@ -280,10 +280,10 @@ pub(crate) fn fetch_address(
     checker: &dyn CheckReply,
     owner: &[u8; ADDRESS_LEN],
 ) -> Result<ShieldedAddress, ClientError> {
-    let policy = checker.policy();
-    ensure_operation(policy, OperationKind::ServicePublicKeys)?;
+    let policy = checker.policy()?;
+    ensure_operation(&policy, OperationKind::ServicePublicKeys)?;
     let result = Exchange {
-        target: Target::from_policy(policy),
+        target: Target::from_policy(&policy),
         operation: ServiceOperation::PublicKeys {
             address: bs58::encode(owner).into_string(),
         },
@@ -309,7 +309,8 @@ pub(crate) fn open_keys_for<'a, C: CheckReply + OpenNotes>(
     grantee: &'a dyn OwnerSigner,
     grant: &'a ViewGrant,
 ) -> Result<ServiceKeys<'a>, ClientError> {
-    let owner = grant_owner(grantee, grant, client.policy(), client.now_ms())?;
+    let policy = client.policy()?;
+    let owner = grant_owner(grantee, grant, &policy, client.now_ms())?;
     let address = fetch_address(client, &owner)?;
     Ok(ServiceKeys::new(client, grantee, address, Some(grant)))
 }
@@ -320,12 +321,12 @@ pub(crate) fn decrypt_items_with(
     items: Vec<DecryptItem>,
     grant: Option<&ViewGrant>,
 ) -> Result<DecryptedOutputs, ClientError> {
-    let policy = checker.policy();
-    ensure_operation(policy, OperationKind::ServiceDecrypt)?;
+    let policy = checker.policy()?;
+    ensure_operation(&policy, OperationKind::ServiceDecrypt)?;
     let owner = signer.pubkey();
-    let operation = decrypt_operation(signer, items, grant, policy, checker.now_ms())?;
+    let operation = decrypt_operation(signer, items, grant, &policy, checker.now_ms())?;
     let result = Exchange {
-        target: Target::from_policy(policy),
+        target: Target::from_policy(&policy),
         operation,
         signer: Some(signer),
         owner: &owner,
@@ -410,9 +411,9 @@ impl<'a> Target<'a> {
 }
 
 pub(crate) trait CheckReply {
-    fn policy(&self) -> &ReleasePolicy;
+    fn policy(&self) -> Result<ReleasePolicy, ClientError>;
     fn now_ms(&self) -> u64;
-    fn gate(&self) -> Result<(), TvcError>;
+    fn gate(&self) -> Result<(), ClientError>;
     fn response_overhead(&self) -> u64 {
         RESPONSE_ENVELOPE_SLACK
     }

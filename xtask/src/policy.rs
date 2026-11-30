@@ -277,6 +277,7 @@ impl Release<'_> {
             namespace: approved.namespace.clone(),
             manifest_set: approved.manifest_set.clone(),
             minimum_manifest_nonce,
+            allowed_qos_identity_pcrs: vec![self.config.qos_identity_pcrs],
             quorum_key_id: self.app.quorum_key_id.clone(),
             quorum_key_epoch: self.app.quorum_key_epoch,
             quorum_public_key: approved.quorum_public_key.clone(),
@@ -312,11 +313,7 @@ impl Release<'_> {
             .as_ref()
             .map_or_else(now_ms, |signed| Ok(signed.policy.valid_from_ms))?;
         let policy = self.release_policy(&info, &approved, trust.as_ref(), valid_from_ms)?;
-        let pcrs = trust
-            .as_ref()
-            .map_or(&self.config.qos_identity_pcrs, |trust| {
-                &trust.qos_identity_pcrs
-            });
+        let pcrs = &self.config.qos_identity_pcrs;
         if let Some(signed) = &signed {
             verify_mainnet_policy(
                 signed,
@@ -364,7 +361,6 @@ impl Release<'_> {
                     &json!({
                         "releasePolicy": signed,
                         "releaseAuthorities": authorities,
-                        "qosIdentityPcrs": pcrs,
                     }),
                 )
             }

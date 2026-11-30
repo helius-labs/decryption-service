@@ -21,12 +21,7 @@ fn qos_envelope_round_trips_the_response_key() {
     assert!(pair.decrypt(&envelope[..envelope.len() - 1]).is_err());
 }
 
-fn mainnet_fixture() -> (
-    SignedReleasePolicy,
-    PinnedReleaseAuthorities,
-    IdentityPcrs,
-    MainnetTrust,
-) {
+fn mainnet_fixture() -> (SignedReleasePolicy, PinnedReleaseAuthorities, MainnetTrust) {
     let s1 = [11u8; 32];
     let s2 = [12u8; 32];
     let p1 = SigningKey::from_slice(&s1)
@@ -42,6 +37,12 @@ fn mainnet_fixture() -> (
         .as_bytes()
         .to_vec();
     let quorum = [p1.as_slice(), p2.as_slice()].concat();
+    let pcrs = spr_tvc_wire::IdentityPcrs {
+        pcr0: [1; 48],
+        pcr1: [2; 48],
+        pcr2: [3; 48],
+        pcr3: [4; 48],
+    };
     let policy = ReleasePolicy {
         version: API_VERSION,
         network: Network::Mainnet,
@@ -55,6 +56,7 @@ fn mainnet_fixture() -> (
             }],
         },
         minimum_manifest_nonce: 0,
+        allowed_qos_identity_pcrs: vec![pcrs],
         quorum_key_id: "prod-quorum".into(),
         quorum_key_epoch: 1,
         quorum_public_key: quorum.clone(),
@@ -98,37 +100,30 @@ fn mainnet_fixture() -> (
         authority_set_id: "mainnet-v1".into(),
         policy,
     };
-    let pcrs = IdentityPcrs {
-        pcr0: [1; 48],
-        pcr1: [2; 48],
-        pcr2: [3; 48],
-        pcr3: [4; 48],
-    };
     let trust = MainnetTrust {
         release_authorities: authorities.clone(),
-        qos_identity_pcrs: pcrs,
         security_domain_id: [0x22; 32],
         quorum_public_key: quorum,
         maximum_policy_lifetime_ms: 86_400_000,
     };
-    (signed, authorities, pcrs, trust)
+    (signed, authorities, trust)
 }
 
 #[test]
 fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
-    let (signed, authorities, pcrs, trust) = mainnet_fixture();
+    let (signed, authorities, trust) = mainnet_fixture();
     assert_eq!(
-        bind_mainnet_release(&signed, &authorities, &pcrs, None)
+        bind_mainnet_release(&signed, &authorities, None)
             .unwrap_err()
             .code,
         ErrorCode::ReleaseNotPinned
     );
-    bind_mainnet_release(&signed, &authorities, &pcrs, Some(&trust)).unwrap();
+    bind_mainnet_release(&signed, &authorities, Some(&trust)).unwrap();
 
-    let mut wrong_pcrs = pcrs;
-    wrong_pcrs.pcr0[0] ^= 1;
+    let mut empty_pcrs = signed.clone();
+    empty_pcrs.policy.allowed_qos_identity_pcrs.clear();
     assert_eq!(
-        bind_mainnet_release(&signed, &authorities, &wrong_pcrs, Some(&trust))
+        bind_mainnet_release(&empty_pcrs, &authorities, Some(&trust))
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -137,7 +132,7 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     let mut over_lifetime = signed.clone();
     over_lifetime.policy.expires_at_ms += 1;
     assert_eq!(
-        bind_mainnet_release(&over_lifetime, &authorities, &pcrs, Some(&trust))
+        bind_mainnet_release(&over_lifetime, &authorities, Some(&trust))
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -147,7 +142,7 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     zero_valid_from.policy.valid_from_ms = 0;
     zero_valid_from.policy.expires_at_ms = 60_000;
     assert_eq!(
-        bind_mainnet_release(&zero_valid_from, &authorities, &pcrs, Some(&trust))
+        bind_mainnet_release(&zero_valid_from, &authorities, Some(&trust))
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -157,7 +152,7 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     above_safe_int.policy.valid_from_ms = spr_tvc_wire::constants::MAX_SAFE_INTEGER;
     above_safe_int.policy.expires_at_ms = spr_tvc_wire::constants::MAX_SAFE_INTEGER + 1;
     assert_eq!(
-        bind_mainnet_release(&above_safe_int, &authorities, &pcrs, Some(&trust))
+        bind_mainnet_release(&above_safe_int, &authorities, Some(&trust))
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -166,7 +161,7 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     let mut wrong_domain = signed.clone();
     wrong_domain.policy.security_domain_id[0] ^= 1;
     assert_eq!(
-        bind_mainnet_release(&wrong_domain, &authorities, &pcrs, Some(&trust))
+        bind_mainnet_release(&wrong_domain, &authorities, Some(&trust))
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -175,7 +170,7 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     let mut wrong_quorum = signed.clone();
     wrong_quorum.policy.quorum_public_key[0] ^= 1;
     assert_eq!(
-        bind_mainnet_release(&wrong_quorum, &authorities, &pcrs, Some(&trust))
+        bind_mainnet_release(&wrong_quorum, &authorities, Some(&trust))
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -184,7 +179,7 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     let mut wrong_authorities = authorities.clone();
     wrong_authorities.authority_set_id = "other-set".into();
     assert_eq!(
-        bind_mainnet_release(&signed, &wrong_authorities, &pcrs, Some(&trust))
+        bind_mainnet_release(&signed, &wrong_authorities, Some(&trust))
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -195,7 +190,6 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
             threshold: 1,
             ..authorities.clone()
         },
-        qos_identity_pcrs: pcrs,
         security_domain_id: trust.security_domain_id,
         quorum_public_key: trust.quorum_public_key.clone(),
         maximum_policy_lifetime_ms: trust.maximum_policy_lifetime_ms,
@@ -204,23 +198,27 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
         bind_mainnet_release(
             &signed,
             &single_sig_trust.release_authorities,
-            &pcrs,
             Some(&single_sig_trust)
         )
         .unwrap_err()
         .code,
         ErrorCode::ReleasePolicyInvalid
     );
-    assert_eq!(
-        verify_connection_release(
-            Network::Mainnet,
-            &signed,
-            &authorities,
-            &pcrs,
-            1_700_000_000_001,
-        )
-        .unwrap_err()
-        .code,
-        ErrorCode::ReleaseNotPinned
-    );
+    let err = PolicyStore::new(
+        Network::Mainnet,
+        Some(signed),
+        authorities,
+        pinned_mainnet_trust().unwrap(),
+        None,
+        || 1_700_000_000_001,
+    )
+    .err()
+    .expect("unpinned mainnet fails closed");
+    assert!(matches!(
+        err,
+        ClientError::Protocol(TvcError {
+            code: ErrorCode::ReleaseNotPinned,
+            ..
+        })
+    ));
 }

@@ -49,6 +49,7 @@ function fixture() {
     namespace: "fixture-namespace",
     manifestSet: fixtureManifestSet,
     minimumManifestNonce: "0",
+    allowedQosIdentityPcrs: [{ 0: "44".repeat(48), 1: "55".repeat(48), 2: "66".repeat(48), 3: "77".repeat(48) }],
     quorumKeyId: "quorum",
     quorumKeyEpoch: "1",
     quorumPublicKey,
@@ -75,7 +76,6 @@ function fixture() {
       minimumRevocationEpoch: "0",
       keys: [{ keyId: "authority", publicKey: encodeLowerHex(p256.getPublicKey(authoritySecret, false)) }],
     },
-    qosIdentityPcrs: { 0: "44".repeat(48), 1: "55".repeat(48), 2: "66".repeat(48), 3: "77".repeat(48) },
   };
   const sessionBoot = { ephemeralPublicKeyHex: ephemeralPublicKey, awsAttestationDocB64: "session-proof" };
   const operationBoot = { ephemeralPublicKeyHex: ephemeralPublicKey, awsAttestationDocB64: "operation-proof" };

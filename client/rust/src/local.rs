@@ -60,18 +60,7 @@ pub(crate) fn connect<T: Transport>(
     if signed != expected {
         return Err(TvcError::new(ErrorCode::DiscoveryUntrusted).into());
     }
-    let session = Session::verified(
-        endpoint,
-        release,
-        IdentityPcrs {
-            pcr0: [0; SHA384_LEN],
-            pcr1: [0; SHA384_LEN],
-            pcr2: [0; SHA384_LEN],
-            pcr3: [0; SHA384_LEN],
-        },
-        now_ms,
-    )
-    .with_loopback_key(expected);
+    let session = Session::verified_local(endpoint, release, now_ms).with_loopback_key(expected);
     Ok((session, transport))
 }
 
@@ -114,6 +103,12 @@ fn release_for(testkit: &Testkit, info: &ServiceInfo) -> Result<SignedReleasePol
             namespace: "local".into(),
             manifest_set: local_manifest_set(),
             minimum_manifest_nonce: 0,
+            allowed_qos_identity_pcrs: vec![IdentityPcrs {
+                pcr0: [0; SHA384_LEN],
+                pcr1: [0; SHA384_LEN],
+                pcr2: [0; SHA384_LEN],
+                pcr3: [0; SHA384_LEN],
+            }],
             quorum_key_id: info.quorum_key_id.clone(),
             quorum_key_epoch: info.quorum_key_epoch,
             quorum_public_key: info.quorum_public_key.clone(),

@@ -88,6 +88,12 @@ function connectFixture() {
   const manifestDigest = "11".repeat(32);
   const executableDigest = "22".repeat(32);
 
+  const expectedPcrs = {
+    0: "44".repeat(48),
+    1: "55".repeat(48),
+    2: "66".repeat(48),
+    3: "77".repeat(48),
+  } as const;
   const policy: ReleasePolicy = {
     version: 1,
     network: "devnet",
@@ -95,6 +101,7 @@ function connectFixture() {
     namespace: "fixture-namespace",
     manifestSet: fixtureManifestSet,
     minimumManifestNonce: "0",
+    allowedQosIdentityPcrs: [expectedPcrs],
     quorumKeyId: "quorum-connect",
     quorumKeyEpoch: "1",
     quorumPublicKey,
@@ -145,12 +152,6 @@ function connectFixture() {
     max_encrypted_response_bytes: String(MAX_ENCRYPTED_REQUEST_BYTES),
     proof_type: "spr.tvc.decryption_service.v1",
   };
-  const expectedPcrs = {
-    0: "44".repeat(48),
-    1: "55".repeat(48),
-    2: "66".repeat(48),
-    3: "77".repeat(48),
-  } as const;
   const bootProof = {
     ephemeralPublicKeyHex: ephemeralPublicKey,
     awsAttestationDocB64: "unused-by-mock",
@@ -200,7 +201,7 @@ describe("verification", () => {
   );
 
   it("builds the request target from the pin and does not contact the enclave", async () => {
-    const { signedPolicy, authorities, expectedPcrs } = connectFixture();
+    const { signedPolicy, authorities } = connectFixture();
     const fetch = vi.fn();
     const resolveBootProof = vi.fn();
     const verified = await verify({
@@ -209,7 +210,7 @@ describe("verification", () => {
         resolveBootProof,
       },
       network: "devnet",
-      release: { releasePolicy: signedPolicy, releaseAuthorities: authorities, qosIdentityPcrs: expectedPcrs },
+      release: { releasePolicy: signedPolicy, releaseAuthorities: authorities },
       nowMs: () => 1_750_000_000_000n,
       transport: { fetch },
     });
@@ -248,7 +249,6 @@ describe("verification", () => {
       release: {
         releasePolicy: policyFixture.signed as SignedReleasePolicy,
         releaseAuthorities: policyFixture.authorities as PinnedReleaseAuthorities,
-        qosIdentityPcrs: { 0: "00", 1: "00", 2: "00", 3: "00" },
       },
       nowMs: clock,
       transport: { fetch: async () => new Response("{}", { status: 500 }) },
@@ -263,12 +263,12 @@ describe("verification", () => {
 
 describe("the client's network", () => {
   it("refuses a release for another network before it fetches anything", async () => {
-    const { signedPolicy, authorities, expectedPcrs } = connectFixture();
+    const { signedPolicy, authorities } = connectFixture();
     const fetch = vi.fn();
     const verified = verify({
       network: "mainnet",
       backend: { endpoint: new URL("https://tvc.example.invalid"), resolveBootProof: vi.fn() },
-      release: { releasePolicy: signedPolicy, releaseAuthorities: authorities, qosIdentityPcrs: expectedPcrs },
+      release: { releasePolicy: signedPolicy, releaseAuthorities: authorities },
       nowMs: () => 1_750_000_000_000n,
       transport: { fetch },
     });

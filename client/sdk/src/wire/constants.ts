@@ -42,6 +42,14 @@ export const QOS_ENCRYPTION_HMAC_MESSAGE = "qos_encryption_hmac_message";
 export const MIN_MAINNET_THRESHOLD = 2;
 export const MAX_AUTHORITY_THRESHOLD = 255;
 export const MAX_IDENTIFIER_LEN = 128;
+/** Maximum distinct QOS identity PCR0–3 tuples allowed in one release policy (1..=2). */
+export const MAX_ALLOWED_QOS_IDENTITY_PCRS = 2;
+/** Maximum UTF-8 bytes accepted when fetching a dynamic signed release policy from a CDN. */
+export const MAX_RELEASE_POLICY_BYTES = 64n * 1024n;
+/** Default CDN policy cache TTL (5 minutes). */
+export const DEFAULT_POLICY_CACHE_TTL_MS = 300_000;
+/** Default minimum interval between reactive policy refreshes after a Boot Proof mismatch. */
+export const DEFAULT_POLICY_REFRESH_COOLDOWN_MS = 10_000;
 
 export const MAX_U32 = 0xffff_ffff;
 export const MAX_U32_BIGINT = 0xffff_ffffn;

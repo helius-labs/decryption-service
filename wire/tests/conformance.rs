@@ -18,7 +18,7 @@ mod page;
 use fixtures::{
     bind_discovery_to_policy, reject_double_hashed_signature, verify_fixtures, write_fixtures,
 };
-use spr_tvc_wire::release::verify_signed_release_policy;
+use spr_tvc_wire::release::{check_policy_monotonicity, verify_signed_release_policy};
 use spr_tvc_wire::types::{HealthResponse, Network, ServiceInfo};
 use spr_tvc_wire::{PinnedReleaseAuthorities, ReleasePolicy, SignedReleasePolicy};
 
@@ -204,11 +204,112 @@ fn signed_release_policy_rejects_empty_duplicate_unknown_and_mutated() {
     assert_eq!(value["wrong_trust_root"], "ReleasePolicyInvalid");
     assert_eq!(value["revoked_epoch"], "ReleasePolicyInvalid");
     assert_eq!(value["wrong_network"], "NetworkMismatch");
+    assert_eq!(value["empty_pcrs"], "ReleasePolicyInvalid");
+    assert_eq!(value["duplicate_pcrs"], "ReleasePolicyInvalid");
+    assert_eq!(value["too_many_pcrs"], "ReleasePolicyInvalid");
+    let two_pcrs: SignedReleasePolicy =
+        serde_json::from_value(value["two_pcrs_signed"].clone()).unwrap();
+    verify_signed_release_policy(&two_pcrs, &authorities, network, now_ms).unwrap();
     let other: Network = serde_json::from_value(value["wrong_network_expected"].clone()).unwrap();
     assert_eq!(
         verify_signed_release_policy(&signed, &authorities, other, now_ms)
             .unwrap_err()
             .code,
         ErrorCode::NetworkMismatch
+    );
+}
+
+#[test]
+fn policy_monotonicity_accepts_forward_transitions_and_rejects_rollbacks() {
+    verify_committed_fixtures();
+    let body = std::fs::read_to_string(fixtures_dir().join("signed-release-policy.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let signed: SignedReleasePolicy = serde_json::from_value(value["signed"].clone()).unwrap();
+    let mut current = signed.policy;
+    current.revocation_epoch = 2;
+    current.minimum_manifest_nonce = 5;
+
+    // Identical policy is accepted (idempotent refresh).
+    check_policy_monotonicity(&current, &current).unwrap();
+
+    // Renewal with later valid_from_ms and expires_at_ms is accepted.
+    let mut renewed = current.clone();
+    renewed.valid_from_ms += 1_000;
+    renewed.expires_at_ms += 86_400_000;
+    check_policy_monotonicity(&current, &renewed).unwrap();
+
+    // Raising revocation_epoch or minimum_manifest_nonce is accepted even with shorter lifetime.
+    let mut revoked = current.clone();
+    revoked.revocation_epoch += 1;
+    revoked.expires_at_ms -= 1_000;
+    check_policy_monotonicity(&current, &revoked).unwrap();
+
+    let mut bumped_nonce = current.clone();
+    bumped_nonce.minimum_manifest_nonce += 1;
+    check_policy_monotonicity(&current, &bumped_nonce).unwrap();
+
+    // Rolling back revocation_epoch is rejected, even with later timestamps.
+    let mut older_epoch = renewed.clone();
+    older_epoch.revocation_epoch = current.revocation_epoch - 1;
+    assert_eq!(
+        check_policy_monotonicity(&current, &older_epoch)
+            .unwrap_err()
+            .code,
+        ErrorCode::ReleasePolicyInvalid
+    );
+
+    // Rolling back minimum_manifest_nonce is rejected, even when raising revocation_epoch.
+    let mut older_nonce = revoked.clone();
+    older_nonce.minimum_manifest_nonce = current.minimum_manifest_nonce - 1;
+    assert_eq!(
+        check_policy_monotonicity(&current, &older_nonce)
+            .unwrap_err()
+            .code,
+        ErrorCode::ReleasePolicyInvalid
+    );
+
+    // Replaying an older policy within the same (epoch, nonce) is rejected.
+    let mut older_valid_from = current.clone();
+    older_valid_from.valid_from_ms -= 1;
+    assert_eq!(
+        check_policy_monotonicity(&current, &older_valid_from)
+            .unwrap_err()
+            .code,
+        ErrorCode::ReleasePolicyInvalid
+    );
+
+    let mut shorter_expiry = current.clone();
+    shorter_expiry.expires_at_ms -= 1;
+    assert_eq!(
+        check_policy_monotonicity(&current, &shorter_expiry)
+            .unwrap_err()
+            .code,
+        ErrorCode::ReleasePolicyInvalid
+    );
+
+    // Cross-domain, cross-network, and cross-Quorum-key replacements are rejected.
+    let mut wrong_network = renewed.clone();
+    wrong_network.network = Network::Mainnet;
+    assert_eq!(
+        check_policy_monotonicity(&current, &wrong_network)
+            .unwrap_err()
+            .code,
+        ErrorCode::NetworkMismatch
+    );
+    let mut wrong_domain = renewed.clone();
+    wrong_domain.security_domain_id[0] ^= 1;
+    assert_eq!(
+        check_policy_monotonicity(&current, &wrong_domain)
+            .unwrap_err()
+            .code,
+        ErrorCode::ReleasePolicyInvalid
+    );
+    let mut wrong_key = renewed;
+    wrong_key.quorum_public_key[0] ^= 1;
+    assert_eq!(
+        check_policy_monotonicity(&current, &wrong_key)
+            .unwrap_err()
+            .code,
+        ErrorCode::ReleasePolicyInvalid
     );
 }

@@ -14,8 +14,9 @@ pub mod types;
 
 pub use error::{ErrorCode, TvcError};
 pub use release::{
-    policy_signing_digest, sign_release_policy, verify_signed_release_policy,
-    PinnedReleaseAuthorities, ReleaseAuthorityKey,
+    check_policy_monotonicity, policy_signing_digest, sign_release_policy,
+    verify_signed_release_policy, verify_signed_release_policy_ignoring_expiry, IdentityPcrs,
+    MainnetTrust, PinnedReleaseAuthorities, ReleaseAuthorityKey,
 };
 pub use types::{
     AppProof, DecryptItem, DecryptLabel, EncryptedRequest, EncryptedResponse, HealthResponse,

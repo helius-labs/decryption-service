@@ -4,6 +4,7 @@ import { getAddressEncoder, type Address, type MessagePartialSigner } from "@sol
 
 import type { BootProofResolver, EnclaveBackend } from "../connection/backend.js";
 import type { DecryptionServiceTransport } from "../connection/http.js";
+import { createPolicyStore, requireHttpsPolicyUrl } from "../connection/policy.js";
 import { requestScope, type DecryptionServiceRequestOptions } from "../connection/request.js";
 import { createDecryptionServiceSession, type DecryptionServiceSession } from "../connection/session.js";
 import {
@@ -21,7 +22,7 @@ import {
 import { DecryptionServiceError, DecryptionServiceHttpError } from "../wire/error.js";
 import { requireHex, decodeLowerHex, encodeLowerHex } from "../wire/hex.js";
 import { requireNetwork } from "../wire/network.js";
-import { releaseForConnection, type ReleaseTrust } from "../wire/releases.js";
+import { connectionTrust, type ReleaseTrust } from "../wire/releases.js";
 import type { DecryptItem, Network } from "../wire/types.js";
 import { batched, checkHexList } from "./items.js";
 import {
@@ -40,6 +41,15 @@ type ServiceOptions = {
   readonly endpoint: URL;
   /** Mainnet uses only the policy from an override. The SDK pins its own trust anchors. */
   readonly release?: ReleaseTrust;
+  /**
+   * Optional static HTTPS URL serving a `SignedReleasePolicy` JSON document (e.g. CloudFront/R2).
+   * Never receives `x-api-key`, rejects redirects, and caps responses at 64 KiB.
+   */
+  readonly policyUrl?: URL;
+  /** Optional CDN policy cache TTL in milliseconds (default 5 minutes). */
+  readonly policyCacheTtlMs?: number;
+  /** Optional cooldown in milliseconds between reactive refreshes on Boot Proof mismatch (default 10s). */
+  readonly policyRefreshCooldownMs?: number;
   /** Verifier clock override for development. Mainnet uses the system clock. */
   readonly nowMs?: () => bigint;
   readonly transport?: DecryptionServiceTransport;
@@ -237,12 +247,29 @@ function createClient(
 ): DecryptionService {
   const network = requireNetwork(config.network);
   const { nowMs, transport, requestTimeoutMs } = config;
+  const policyUrl = config.policyUrl ? requireHttpsPolicyUrl(config.policyUrl) : undefined;
+  const trust = connectionTrust(network, config.release, policyUrl !== undefined);
+  const effectiveNowMs = network === "devnet" && nowMs !== undefined ? nowMs : undefined;
+  const policyStore = createPolicyStore({
+    network,
+    initialPolicy: trust.initialPolicy,
+    releaseAuthorities: trust.releaseAuthorities,
+    mainnetTrust: trust.mainnetTrust,
+    requireMainnetTrust: true,
+    ...(policyUrl ? { policyUrl } : {}),
+    ...(config.policyCacheTtlMs !== undefined ? { cacheTtlMs: config.policyCacheTtlMs } : {}),
+    ...(config.policyRefreshCooldownMs !== undefined
+      ? { refreshCooldownMs: config.policyRefreshCooldownMs }
+      : {}),
+    ...(transport === undefined ? {} : { transport }),
+    ...(effectiveNowMs === undefined ? {} : { nowMs: effectiveNowMs }),
+  });
   return decryptionServiceFromSession(
     createDecryptionServiceSession({
       network,
       backend,
-      release: releaseForConnection(network, config.release),
-      ...(network === "devnet" && nowMs !== undefined ? { nowMs } : {}),
+      policyStore,
+      ...(effectiveNowMs === undefined ? {} : { nowMs: effectiveNowMs }),
       ...(transport === undefined ? {} : { transport }),
     }),
     requestTimeoutMs,

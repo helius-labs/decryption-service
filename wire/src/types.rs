@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::constants::SHA256_LEN;
 use crate::encoding::{self, decimal_u64, hex};
 use crate::error::TvcError;
+use crate::release::IdentityPcrs;
 
 /// The Solana network the release serves.
 /// Every check is equality with the network the checker expects.
@@ -216,6 +217,8 @@ pub struct ReleasePolicy {
     /// Manifests below this nonce are rejected. The floor starts at zero.
     #[serde(with = "decimal_u64")]
     pub minimum_manifest_nonce: u64,
+    /// Allowed QOS Nitro identity PCR0–3 tuples (`1..=2`, distinct).
+    pub allowed_qos_identity_pcrs: Vec<IdentityPcrs>,
     pub quorum_key_id: String,
     #[serde(with = "decimal_u64")]
     pub quorum_key_epoch: u64,

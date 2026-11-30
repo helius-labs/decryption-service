@@ -24,6 +24,7 @@ const POLICY_KEYS = [
   "namespace",
   "manifestSet",
   "minimumManifestNonce",
+  "allowedQosIdentityPcrs",
   "quorumKeyId",
   "quorumKeyEpoch",
   "quorumPublicKey",
@@ -38,17 +39,20 @@ const POLICY_KEYS = [
 
 /**
  * A pinned release file for `network`, as a client takes it: exactly the
- * three parts, a policy of exactly the protocol's fields signed by the pinned
- * authorities for `network` and in force at `nowMs`, and four PCRs.
+ * two parts, with a policy of exactly the protocol's fields (including 1..=2
+ * distinct PCR0–3 tuples) signed by the pinned authorities for `network` and
+ * in force at `nowMs`.
  */
 function verifyReleaseFile(value: unknown, network: Network, nowMs: bigint): ReleaseTrust {
-  assertExactObjectKeys(value, ["releasePolicy", "releaseAuthorities", "qosIdentityPcrs"], "ReleasePolicyInvalid");
+  assertExactObjectKeys(value, ["releasePolicy", "releaseAuthorities"], "ReleasePolicyInvalid");
   const release = value as ReleaseTrust;
   assertExactObjectKeys(release.releasePolicy, ["policy", "authoritySetId", "signatures"], "ReleasePolicyInvalid");
   assertExactObjectKeys(release.releasePolicy.policy, POLICY_KEYS, "ReleasePolicyInvalid");
   verifySignedReleasePolicy(release.releasePolicy, release.releaseAuthorities, network, nowMs);
-  assertExactObjectKeys(release.qosIdentityPcrs, ["0", "1", "2", "3"], "ReleasePolicyInvalid");
-  for (const pcr of Object.values(release.qosIdentityPcrs)) expect(pcr).toMatch(/^[0-9a-f]{96}$/);
+  for (const tuple of release.releasePolicy.policy.allowedQosIdentityPcrs) {
+    assertExactObjectKeys(tuple, ["0", "1", "2", "3"], "ReleasePolicyInvalid");
+    for (const pcr of Object.values(tuple)) expect(pcr).toMatch(/^[0-9a-f]{96}$/);
+  }
   return release;
 }
 
@@ -82,6 +86,7 @@ describe("a release file", () => {
     namespace: "fixture-namespace",
     manifestSet: fixtureManifestSet,
     minimumManifestNonce: "0",
+    allowedQosIdentityPcrs: [{ 0: "aa".repeat(48), 1: "bb".repeat(48), 2: "cc".repeat(48), 3: "dd".repeat(48) }],
     quorumKeyId: "quorum",
     quorumKeyEpoch: "1",
     quorumPublicKey: "04".repeat(130),
@@ -105,7 +110,6 @@ describe("a release file", () => {
       keys: [{ keyId: "authority", publicKey: encodeLowerHex(p256.getPublicKey(authority, false)) }],
       minimumRevocationEpoch: "0",
     },
-    qosIdentityPcrs: { 0: "aa".repeat(48), 1: "bb".repeat(48), 2: "cc".repeat(48), 3: "dd".repeat(48) },
     ...extra,
   });
   const now = 1_800_000_000_000n;

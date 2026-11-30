@@ -14,6 +14,7 @@ import { fixtureManifestSet } from "../support/manifest-set.js";
 const now = 1_800_000_000_000n;
 const secrets = [new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)];
 const publicKeys = secrets.map((secret) => encodeLowerHex(p256.getPublicKey(secret, false)));
+const pcrs = { 0: "11".repeat(48), 1: "11".repeat(48), 2: "11".repeat(48), 3: "11".repeat(48) } as const;
 const trust: MainnetTrust = {
   releaseAuthorities: {
     authoritySetId: "mainnet",
@@ -21,7 +22,6 @@ const trust: MainnetTrust = {
     minimumRevocationEpoch: "2",
     keys: publicKeys.map((publicKey, i) => ({ keyId: String(i), publicKey })),
   },
-  qosIdentityPcrs: { 0: "11".repeat(48), 1: "11".repeat(48), 2: "11".repeat(48), 3: "11".repeat(48) },
   securityDomainId: "33".repeat(32),
   quorumPublicKey: publicKeys.join(""),
   maximumPolicyLifetimeMs: 60_000,
@@ -31,6 +31,7 @@ const policy: ReleasePolicy = {
   securityDomainId: trust.securityDomainId, quorumPublicKey: trust.quorumPublicKey,
   quorumKeyId: "quorum", quorumKeyEpoch: "1", revocationEpoch: "2",
   namespace: "spr-decryption", manifestSet: fixtureManifestSet, minimumManifestNonce: "0",
+  allowedQosIdentityPcrs: [pcrs],
   allowedOperations: ["ServicePublicKeys", "ServiceDecrypt"],
   maxEncryptedRequestBytes: MAX_ENCRYPTED_REQUEST_BYTES, maxEncryptedResponseBytes: MAX_ENCRYPTED_REQUEST_BYTES,
   turnkeyTrustRootId: "aws-nitro-root-g1",
@@ -80,7 +81,7 @@ describe("mainnet pins", () => {
   });
 
   it("does not use caller-supplied trust anchors when no mainnet anchors ship", () => {
-    const supplied = { releasePolicy: signed(), releaseAuthorities: trust.releaseAuthorities, qosIdentityPcrs: trust.qosIdentityPcrs };
+    const supplied = { releasePolicy: signed(), releaseAuthorities: trust.releaseAuthorities };
     expect(() => bindMainnetRelease(supplied.releasePolicy, null)).toThrow(/ReleaseNotPinned/);
     // An untrusted bundle alone can never establish the independently compiled trust anchors.
     expect(() => releaseForConnection("mainnet", supplied)).toThrow();
