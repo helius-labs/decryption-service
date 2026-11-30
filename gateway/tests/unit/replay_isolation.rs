@@ -117,6 +117,20 @@ async fn a_resend_gets_the_first_outcome(ledger: &ReplayLedger) {
         Err(ApiError::EnclaveUnavailable)
     );
 
+    // An ingress 429 never reached the enclave, so recording it releases the
+    // claim and lets the caller retry immediately with the same ciphertext.
+    let rate_limited_req = req(b"rate-limited");
+    let Ok(Claim::New(rate_limited)) = ledger.claim(APP, &project, &rate_limited_req).await else {
+        panic!("the first claim is new");
+    };
+    ledger
+        .record(rate_limited, &Err(ApiError::EnclaveRateLimited))
+        .await;
+    assert_eq!(
+        body(ledger.claim(APP, &project, &rate_limited_req).await),
+        Ok("new".to_owned())
+    );
+
     let released_req = req(b"released");
     let Ok(Claim::New(released)) = ledger.claim(APP, &project, &released_req).await else {
         panic!("the first claim is new");

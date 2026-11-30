@@ -45,6 +45,8 @@ pub enum ApiError {
 
     #[error("the enclave did not answer")]
     EnclaveUnavailable,
+    #[error("the enclave ingress rate-limited this request")]
+    EnclaveRateLimited,
     #[error("the enclave's answer is malformed")]
     InvalidEnclaveAnswer,
     #[error("the enclave's answer is too large")]
@@ -96,7 +98,7 @@ impl ApiError {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::OperationInProgress => StatusCode::CONFLICT,
             Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::TooManyInFlight => StatusCode::TOO_MANY_REQUESTS,
+            Self::TooManyInFlight | Self::EnclaveRateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::EnclaveUnavailable
             | Self::InvalidEnclaveAnswer
             | Self::UpstreamResponseTooLarge
@@ -112,7 +114,9 @@ impl ApiError {
     /// A failure worth retrying soon with the same request.
     const fn retry_after(self) -> Option<HeaderValue> {
         match self {
-            Self::TooManyInFlight | Self::OperationInProgress => Some(RETRY_AFTER_SECS),
+            Self::TooManyInFlight | Self::EnclaveRateLimited | Self::OperationInProgress => {
+                Some(RETRY_AFTER_SECS)
+            }
             _ => None,
         }
     }

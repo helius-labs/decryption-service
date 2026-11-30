@@ -44,4 +44,27 @@ async fn a_failure_is_a_problem_document() {
             "code": "TooManyInFlight",
         })
     );
+
+    let rate_limited = ApiError::EnclaveRateLimited.into_response();
+    assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        rate_limited.headers().get(header::CONTENT_TYPE),
+        Some(&PROBLEM_JSON)
+    );
+    assert_eq!(
+        rate_limited.headers().get(header::RETRY_AFTER),
+        Some(&RETRY_AFTER_SECS)
+    );
+    let body = axum::body::to_bytes(rate_limited.into_body(), 4_096)
+        .await
+        .expect("body reads");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("body is JSON"),
+        serde_json::json!({
+            "title": "Too Many Requests",
+            "status": 429,
+            "detail": "the enclave ingress rate-limited this request",
+            "code": "EnclaveRateLimited",
+        })
+    );
 }
