@@ -1,21 +1,25 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
-use bytes::Bytes;
-use cadence_macros::statsd_count;
+use axum::http::{HeaderValue, StatusCode, header};
+use bytes::{Bytes, BytesMut};
+use cadence_macros::{statsd_count, statsd_time};
+use reqwest::redirect::Policy;
+use serde::Deserialize;
 use spr_tvc_wire::constants::{QOS_P256_PUBLIC_LEN, SEC1_COMPRESSED_LEN, SHA256_LEN};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
 use turnkey_client::generated::services::coordinator::public::v1::GetBootProofRequest;
 use turnkey_client::{TurnkeyClient, TurnkeyClientError, TurnkeyP256ApiKey};
 
-use crate::config::{TurnkeyApiKey, TurnkeyConfig};
+use crate::config::{Config, SelfHostedBootProofConfig, TurnkeyApiKey, TurnkeyConfig};
 use crate::error::ApiError;
 use crate::limits::InFlightLimiter;
 use crate::project::ProjectId;
 
 const TURNKEY_TIMEOUT: Duration = Duration::from_secs(15);
+const SELF_HOSTED_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const JSON: HeaderValue = HeaderValue::from_static("application/json");
 /// Both Turnkey keys are shared by every project, so their call rate is too.
 const MAX_CONCURRENT_TURNKEY_CALLS: usize = 32;
 /// One project's share of those calls, so no project can take them all.
@@ -27,7 +31,7 @@ const EPHEMERAL_KEY_HEX_LEN: usize = QOS_P256_PUBLIC_LEN * 2;
 const TURNKEY_PRIVATE_KEY_HEX_LEN: usize = SHA256_LEN * 2;
 const TURNKEY_PUBLIC_KEY_HEX_LEN: usize = SEC1_COMPRESSED_LEN * 2;
 
-/// Which limits a Turnkey call counts against.
+/// Which limits a Boot Proof call counts against.
 #[derive(Debug, Clone, Copy)]
 pub enum CallShare<'a> {
     /// The project's share and the shared bound: a call before any work.
@@ -40,30 +44,93 @@ pub enum CallShare<'a> {
 /// One Boot Proof lookup in flight: what it answered, once it has.
 type BootProofFlight = watch::Receiver<Option<Result<Bytes, ApiError>>>;
 
+enum BootProofBackend {
+    Turnkey {
+        tvc_organization_id: String,
+        boot_proofs: TurnkeyClient<TurnkeyP256ApiKey>,
+    },
+    SelfHosted {
+        http: reqwest::Client,
+        base_url: String,
+        auth_header: Option<HeaderValue>,
+        timeout: Duration,
+        max_body_bytes: usize,
+    },
+}
+
+/// Minimal structural check on a self-hosted Boot Proof before caching it:
+/// prevents a misrouted or malformed upstream answer from poisoning the cache.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfHostedBootProofEnvelope {
+    ephemeral_public_key_hex: String,
+    aws_attestation_doc_b64: String,
+    qos_manifest_envelope_b64: String,
+}
+
 pub struct Turnkey {
-    tvc_organization_id: String,
-    boot_proofs: TurnkeyClient<TurnkeyP256ApiKey>,
+    backend: BootProofBackend,
     boot_proof_cache: Mutex<HashMap<String, Bytes>>,
-    /// At most one Turnkey lookup per ephemeral key at a time; concurrent
+    /// At most one Boot Proof lookup per ephemeral key at a time; concurrent
     /// callers for the same key share its answer.
     boot_proof_flights: Mutex<HashMap<String, BootProofFlight>>,
     calls: Semaphore,
     project_calls: InFlightLimiter,
 }
 
-/// One Turnkey call's slots: the project's own, unless the call is exempt
+/// One Boot Proof call's slots: the project's own, unless the call is exempt
 /// from its share, and a shared one.
 type CallPermit<'a> = (Option<OwnedSemaphorePermit>, SemaphorePermit<'a>);
 
 impl Turnkey {
+    pub fn from_config(config: &Config) -> anyhow::Result<Self> {
+        if let Some(self_hosted) = &config.self_hosted_boot_proof {
+            Self::new_self_hosted(self_hosted)
+        } else {
+            Self::new(&config.turnkey)
+        }
+    }
+
     pub fn new(config: &TurnkeyConfig) -> anyhow::Result<Self> {
+        let key = config
+            .boot_proof_api_key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("turnkey.boot_proof_api_key must be configured"))?;
         Ok(Self {
-            tvc_organization_id: config.tvc_organization_id.clone(),
-            boot_proofs: client(
-                &config.api_base_url,
-                "boot_proof_api_key",
-                &config.boot_proof_api_key,
-            )?,
+            backend: BootProofBackend::Turnkey {
+                tvc_organization_id: config.tvc_organization_id.clone(),
+                boot_proofs: client(&config.api_base_url, "boot_proof_api_key", key)?,
+            },
+            boot_proof_cache: Mutex::new(HashMap::new()),
+            boot_proof_flights: Mutex::new(HashMap::new()),
+            calls: Semaphore::new(MAX_CONCURRENT_TURNKEY_CALLS),
+            project_calls: project_calls(),
+        })
+    }
+
+    pub fn new_self_hosted(config: &SelfHostedBootProofConfig) -> anyhow::Result<Self> {
+        let auth_header = config
+            .auth_header
+            .as_deref()
+            .map(HeaderValue::from_str)
+            .transpose()
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "self_hosted_boot_proof.auth_header is not a valid HTTP header: {error}"
+                )
+            })?;
+        let http = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(SELF_HOSTED_CONNECT_TIMEOUT)
+            .build()?;
+        Ok(Self {
+            backend: BootProofBackend::SelfHosted {
+                http,
+                base_url: config.base_url.clone(),
+                auth_header,
+                timeout: Duration::from_millis(config.request_timeout_ms),
+                max_body_bytes: config.max_body_bytes,
+            },
             boot_proof_cache: Mutex::new(HashMap::new()),
             boot_proof_flights: Mutex::new(HashMap::new()),
             calls: Semaphore::new(MAX_CONCURRENT_TURNKEY_CALLS),
@@ -135,22 +202,45 @@ impl Turnkey {
     }
 
     async fn fetch_boot_proof(&self, ephemeral_key: &str) -> Result<Bytes, ApiError> {
-        let response = self
-            .boot_proofs
-            .get_boot_proof(GetBootProofRequest {
-                organization_id: self.tvc_organization_id.clone(),
-                ephemeral_key: ephemeral_key.to_owned(),
-            })
-            .await
-            .map_err(|error| {
-                turnkey_failure("get_boot_proof", &error, ApiError::BootProofUnavailable)
-            })?;
-        let boot_proof = response.boot_proof.ok_or(ApiError::BootProofUnavailable)?;
-        let body = serde_json::to_vec(&boot_proof).map_err(|error| {
-            tracing::error!(%error, "boot proof did not serialize");
-            ApiError::BootProofUnavailable
-        })?;
-        Ok(Bytes::from(body))
+        match &self.backend {
+            BootProofBackend::Turnkey {
+                tvc_organization_id,
+                boot_proofs,
+            } => {
+                let response = boot_proofs
+                    .get_boot_proof(GetBootProofRequest {
+                        organization_id: tvc_organization_id.clone(),
+                        ephemeral_key: ephemeral_key.to_owned(),
+                    })
+                    .await
+                    .map_err(|error| {
+                        turnkey_failure("get_boot_proof", &error, ApiError::BootProofUnavailable)
+                    })?;
+                let boot_proof = response.boot_proof.ok_or(ApiError::BootProofUnavailable)?;
+                let body = serde_json::to_vec(&boot_proof).map_err(|error| {
+                    tracing::error!(%error, "boot proof did not serialize");
+                    ApiError::BootProofUnavailable
+                })?;
+                Ok(Bytes::from(body))
+            }
+            BootProofBackend::SelfHosted {
+                http,
+                base_url,
+                auth_header,
+                timeout,
+                max_body_bytes,
+            } => {
+                fetch_self_hosted_boot_proof(
+                    http,
+                    base_url,
+                    auth_header.as_ref(),
+                    *timeout,
+                    *max_body_bytes,
+                    ephemeral_key,
+                )
+                .await
+            }
+        }
     }
 
     /// Slots for one call: one of the project's own unless `share` exempts
@@ -265,6 +355,91 @@ fn turnkey_status(status: Option<u16>, rejected: ApiError) -> ApiError {
         Some(StatusCode::TOO_MANY_REQUESTS) => ApiError::TurnkeyRateLimited,
         Some(_) | None => ApiError::TurnkeyUnavailable,
     }
+}
+
+async fn fetch_self_hosted_boot_proof(
+    http: &reqwest::Client,
+    base_url: &str,
+    auth_header: Option<&HeaderValue>,
+    timeout: Duration,
+    max_body_bytes: usize,
+    ephemeral_key: &str,
+) -> Result<Bytes, ApiError> {
+    let url = format!("{base_url}/internal/boot-proof/{ephemeral_key}");
+    let mut request = http.get(url).header(header::ACCEPT, JSON).timeout(timeout);
+    if let Some(auth) = auth_header {
+        request = request.header(header::AUTHORIZATION, auth.clone());
+    }
+    let started = Instant::now();
+    let mut response = request.send().await.map_err(|error| {
+        tracing::warn!(%error, "self-hosted boot proof lookup failed");
+        statsd_count!("boot_proof.self_hosted_failed", 1, "reason" => "transport");
+        ApiError::BootProofUnavailable
+    })?;
+    let status = response.status();
+    statsd_time!("boot_proof.self_hosted_latency", started.elapsed(), "status" => status.as_str());
+    if status != StatusCode::OK {
+        let reason = match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "unauthorized",
+            StatusCode::NOT_FOUND => "not_found",
+            _ => "http_status",
+        };
+        tracing::warn!(%status, reason, "self-hosted boot proof endpoint rejected lookup");
+        statsd_count!("boot_proof.self_hosted_failed", 1, "reason" => reason);
+        return Err(ApiError::BootProofUnavailable);
+    }
+
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_body_bytes as u64)
+    {
+        tracing::warn!(
+            limit = max_body_bytes,
+            "self-hosted boot proof exceeded body limit"
+        );
+        statsd_count!("boot_proof.self_hosted_failed", 1, "reason" => "body_too_large");
+        return Err(ApiError::BootProofUnavailable);
+    }
+
+    let mut body = BytesMut::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        tracing::warn!(%error, "self-hosted boot proof body read failed");
+        statsd_count!("boot_proof.self_hosted_failed", 1, "reason" => "body_read");
+        ApiError::BootProofUnavailable
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_body_bytes {
+            tracing::warn!(
+                limit = max_body_bytes,
+                "self-hosted boot proof exceeded body limit"
+            );
+            statsd_count!("boot_proof.self_hosted_failed", 1, "reason" => "body_too_large");
+            return Err(ApiError::BootProofUnavailable);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body = body.freeze();
+
+    // Ensure the upstream answer matches the requested replica key and carries
+    // both required attestation payloads before caching it.
+    let envelope: SelfHostedBootProofEnvelope = serde_json::from_slice(&body).map_err(|error| {
+        tracing::warn!(%error, "self-hosted boot proof JSON invalid");
+        statsd_count!("boot_proof.self_hosted_failed", 1, "reason" => "invalid_json");
+        ApiError::BootProofUnavailable
+    })?;
+    if envelope.ephemeral_public_key_hex != ephemeral_key
+        || envelope.aws_attestation_doc_b64.is_empty()
+        || envelope.qos_manifest_envelope_b64.is_empty()
+    {
+        tracing::warn!(
+            expected = ephemeral_key,
+            got = %envelope.ephemeral_public_key_hex,
+            "self-hosted boot proof key mismatch or incomplete payload"
+        );
+        statsd_count!("boot_proof.self_hosted_failed", 1, "reason" => "key_mismatch");
+        return Err(ApiError::BootProofUnavailable);
+    }
+
+    Ok(body)
 }
 
 #[inline]

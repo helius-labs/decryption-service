@@ -84,3 +84,71 @@ fn the_committed_config_requires_a_full_length_origin_secret() {
     assert!(devnet_config_with("").is_err());
     assert!(devnet_config_with("Bearer short").is_err());
 }
+
+#[test]
+fn self_hosted_boot_proof_mode_needs_no_turnkey_credentials() {
+    let secret = "a".repeat(MIN_SECRET_LEN);
+    let config: Config = files(Path::new("configs/devnet.yaml"))
+        .expect("overlay files")
+        .merge(Serialized::defaults(serde_json::json!({
+            "origin_auth_header": secret,
+            "enclave": { "base_url": "http://qos-fleet.internal:3000" },
+            "self_hosted_boot_proof": {
+                "base_url": "http://qos-fleet.internal:3001",
+                "auth_header": format!("Bearer {}", "b".repeat(MIN_SECRET_LEN)),
+            },
+        })))
+        .extract()
+        .expect("self-hosted config extracts without turnkey keys");
+    config.validate().expect("self-hosted config validates");
+    assert!(config.turnkey.boot_proof_api_key.is_none());
+    let sh = config.self_hosted_boot_proof.expect("self-hosted config");
+    assert_eq!(sh.base_url, "http://qos-fleet.internal:3001");
+    assert_eq!(sh.request_timeout_ms, 5_000);
+    assert_eq!(sh.max_body_bytes, 65_536);
+}
+
+#[test]
+fn self_hosted_boot_proof_rejects_trailing_slash_or_short_auth_header() {
+    let secret = "a".repeat(MIN_SECRET_LEN);
+    for bad in [
+        serde_json::json!({ "base_url": "http://qos-fleet.internal:3001/" }),
+        serde_json::json!({ "base_url": "ftp://qos-fleet.internal:3001" }),
+        serde_json::json!({
+            "base_url": "http://qos-fleet.internal:3001",
+            "auth_header": "short",
+        }),
+    ] {
+        let config: Config = files(Path::new("configs/devnet.yaml"))
+            .expect("overlay")
+            .merge(Serialized::defaults(serde_json::json!({
+                "origin_auth_header": secret,
+                "self_hosted_boot_proof": bad,
+            })))
+            .extract()
+            .expect("extracts");
+        assert!(
+            config.validate().is_err(),
+            "bad self-hosted config accepted"
+        );
+    }
+}
+
+#[test]
+fn turnkey_mode_requires_boot_proof_api_key_when_self_hosted_is_absent() {
+    let secret = "a".repeat(MIN_SECRET_LEN);
+    let config: Config = files(Path::new("configs/devnet.yaml"))
+        .expect("overlay")
+        .merge(Serialized::defaults(serde_json::json!({
+            "origin_auth_header": secret,
+        })))
+        .extract()
+        .expect("extracts");
+    let err = config
+        .validate()
+        .expect_err("missing turnkey key must fail");
+    assert!(
+        err.to_string().contains("turnkey.boot_proof_api_key"),
+        "{err}"
+    );
+}

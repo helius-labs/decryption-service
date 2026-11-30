@@ -35,6 +35,11 @@ pub struct Config {
     /// The decryption-service enclave.
     pub enclave: EnclaveConfig,
     pub turnkey: TurnkeyConfig,
+    /// Optional self-hosted QuorumOS Boot Proof endpoint. When present, the
+    /// gateway fetches Boot Proofs from the self-hosted enclave fleet instead
+    /// of Turnkey and requires no Turnkey API credentials.
+    #[serde(default)]
+    pub self_hosted_boot_proof: Option<SelfHostedBootProofConfig>,
 }
 
 /// Helius dev-api (`ts-services/dev-api` in helius-labs/monorepo), which
@@ -77,7 +82,31 @@ pub struct TurnkeyConfig {
     /// Organization that owns the network's TVC application; Boot Proofs are
     /// read here.
     pub tvc_organization_id: String,
-    pub boot_proof_api_key: TurnkeyApiKey,
+    #[serde(default)]
+    pub boot_proof_api_key: Option<TurnkeyApiKey>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfHostedBootProofConfig {
+    /// Base URL of the self-hosted Boot Proof registry / hostd ALB, without a
+    /// trailing slash (e.g. `http://qos-fleet.internal:3001`).
+    pub base_url: String,
+    /// Optional `Authorization` header value sent to the internal Boot Proof endpoint.
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    #[serde(default = "default_self_hosted_boot_proof_timeout_ms")]
+    pub request_timeout_ms: u64,
+    #[serde(default = "default_self_hosted_boot_proof_max_body_bytes")]
+    pub max_body_bytes: usize,
+}
+
+const fn default_self_hosted_boot_proof_timeout_ms() -> u64 {
+    5_000
+}
+
+const fn default_self_hosted_boot_proof_max_body_bytes() -> usize {
+    65_536
 }
 
 #[derive(Clone, Deserialize)]
@@ -129,12 +158,40 @@ impl Config {
             !self.enclave.base_url.ends_with('/'),
             "enclave.base_url must not end with '/'"
         );
-        anyhow::ensure!(
-            is_canonical_uuid(&self.turnkey.tvc_organization_id),
-            "turnkey.tvc_organization_id must be the {} TVC application's organization, not {:?}",
-            self.network,
-            self.turnkey.tvc_organization_id
-        );
+        if let Some(self_hosted) = &self.self_hosted_boot_proof {
+            anyhow::ensure!(
+                ["https://", "http://"]
+                    .iter()
+                    .any(|scheme| self_hosted.base_url.starts_with(scheme)),
+                "self_hosted_boot_proof.base_url must use http:// or https://, not {:?}",
+                self_hosted.base_url
+            );
+            anyhow::ensure!(
+                !self_hosted.base_url.ends_with('/'),
+                "self_hosted_boot_proof.base_url must not end with '/'"
+            );
+            if let Some(auth) = &self_hosted.auth_header {
+                anyhow::ensure!(
+                    auth.len() >= MIN_SECRET_LEN,
+                    "self_hosted_boot_proof.auth_header must be at least {MIN_SECRET_LEN} bytes"
+                );
+            }
+            anyhow::ensure!(
+                self_hosted.request_timeout_ms > 0 && self_hosted.max_body_bytes > 0,
+                "self_hosted_boot_proof timeout and max_body_bytes must be positive"
+            );
+        } else {
+            anyhow::ensure!(
+                is_canonical_uuid(&self.turnkey.tvc_organization_id),
+                "turnkey.tvc_organization_id must be the {} TVC application's organization, not {:?}",
+                self.network,
+                self.turnkey.tvc_organization_id
+            );
+            anyhow::ensure!(
+                self.turnkey.boot_proof_api_key.is_some(),
+                "turnkey.boot_proof_api_key must be configured unless self_hosted_boot_proof is set"
+            );
+        }
         anyhow::ensure!(
             !self.dev_api.base_url.ends_with('/'),
             "dev_api.base_url must not end with '/'"

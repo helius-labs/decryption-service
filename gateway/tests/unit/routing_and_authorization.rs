@@ -423,3 +423,96 @@ async fn upstream_429_returns_problem_and_releases_replay_claim() {
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn self_hosted_boot_proof_mode_serves_operations_without_turnkey() {
+    use axum::extract::Path as AxumPath;
+    use axum::routing::{get, post};
+
+    crate::metrics::init_for_tests();
+    let ephemeral_key = "04".repeat(130);
+    let enclave_key = ephemeral_key.clone();
+
+    let mock_enclave = axum::Router::new().route(
+        "/v1/operations",
+        post(move || {
+            let key = enclave_key.clone();
+            async move {
+                axum::Json(serde_json::json!({
+                    "version": spr_tvc_wire::constants::API_VERSION,
+                    "ciphertext": "deadbeef",
+                    "tvc_app_proof": { "public_key": key },
+                }))
+            }
+        }),
+    );
+    let enclave_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let enclave_url = format!("http://{}", enclave_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(enclave_listener, mock_enclave).await });
+
+    let auth = format!("Bearer {}", "z".repeat(32));
+    let expected_auth = auth.clone();
+    let mock_boot_proof = axum::Router::new().route(
+        "/internal/boot-proof/{key}",
+        get(
+            move |AxumPath(key): AxumPath<String>, headers: axum::http::HeaderMap| {
+                let expected = expected_auth.clone();
+                async move {
+                    assert_eq!(
+                        headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some(expected.as_str())
+                    );
+                    axum::Json(serde_json::json!({
+                        "ephemeralPublicKeyHex": key,
+                        "awsAttestationDocB64": "Y29zZS1hdHRlc3RhdGlvbg==",
+                        "qosManifestEnvelopeB64": "bWFuaWZlc3QtZW52ZWxvcGU=",
+                    }))
+                }
+            },
+        ),
+    );
+    let bp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bp_url = format!("http://{}", bp_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(bp_listener, mock_boot_proof).await });
+
+    let enclave = Enclave::new(EnclaveConfig {
+        base_url: enclave_url,
+        request_timeout_ms: 2_000,
+        max_body_bytes: 4_096,
+        max_in_flight_per_project: 4,
+        replay_window_secs: 360,
+        replay_max_entries: 1_000,
+        replay_redis_url: None,
+    })
+    .unwrap();
+    let state = Arc::new(AppState {
+        origin_auth_header: ORIGIN_AUTH.to_owned(),
+        api_keys: ApiKeys::for_tests(UNREACHABLE),
+        enclave,
+        turnkey: Turnkey::for_self_hosted_tests(&bp_url, Some(&auth)),
+        limiter: InFlightLimiter::new(4, "test.in_flight_rejected"),
+        replay: ReplayLedger::Local(LocalLedger::new(Duration::from_secs(360), 1_000)),
+    });
+
+    let response = router(Arc::clone(&state), 4_096)
+        .oneshot(request(
+            "POST",
+            "/v1/decryption/operations",
+            &operation("aa"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 16_384)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["response"]["ciphertext"], "deadbeef");
+    assert_eq!(json["bootProof"]["ephemeralPublicKeyHex"], ephemeral_key);
+    assert_eq!(
+        json["bootProof"]["awsAttestationDocB64"],
+        "Y29zZS1hdHRlc3RhdGlvbg=="
+    );
+}

@@ -44,7 +44,7 @@ impl AppState {
             origin_auth_header: config.origin_auth_header.clone(),
             api_keys: ApiKeys::new(&config.dev_api)?,
             enclave: Enclave::new(config.enclave.clone())?,
-            turnkey: Turnkey::new(&config.turnkey)?,
+            turnkey: Turnkey::from_config(config)?,
             limiter: InFlightLimiter::new(
                 config.enclave.max_in_flight_per_project,
                 "enclave.in_flight_rejected",
