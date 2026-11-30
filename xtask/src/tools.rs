@@ -61,6 +61,23 @@ pub(crate) fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
+/// Runs a long-lived or interactive subprocess (e.g., `tvc deploy approve` with hardware prompts
+/// or local reproducible `docker build`) with inherited stdio and no 60s kill timeout.
+pub(crate) fn run_interactive(command: &mut Command) -> Result<()> {
+    let status = command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .with_context(|| format!("run {:?}", command.get_program()))?;
+    ensure!(
+        status.success(),
+        "{:?} failed ({status})",
+        command.get_program()
+    );
+    Ok(())
+}
+
 pub(crate) fn capture_check(command: &mut Command) -> Result<Vec<u8>> {
     let mut stdout = tempfile::tempfile()?;
     let mut child = command
@@ -91,6 +108,12 @@ pub(crate) fn capture_check(command: &mut Command) -> Result<Vec<u8>> {
 pub(crate) fn tvc(args: &[&str]) -> Command {
     let mut command = Command::new("tvc");
     command.args(args);
+    command
+}
+
+pub(crate) fn tvc_non_interactive(args: &[&str]) -> Command {
+    let mut command = tvc(args);
+    command.arg("--non-interactive");
     command
 }
 
