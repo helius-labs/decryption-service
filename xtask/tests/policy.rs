@@ -65,10 +65,19 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
     let mut manifest = envelope["manifest"].clone();
     let repository = &config.image_repository;
     let digest = "aa".repeat(32);
-    let tagged = format!("{repository}:decryption-service-devnet-0123456789ab@sha256:{digest}");
+    let tagged = format!("{repository}:0123456789ab@sha256:{digest}");
     let canonical = format!("{repository}@sha256:{digest}");
     let mut descriptor =
         release.deployment_descriptor(&tagged, manifest["pivot"]["hash"].as_str().unwrap());
+    assert!(descriptor
+        .pivot_args
+        .windows(2)
+        .any(|pair| pair == ["--network", "mainnet"]));
+    assert!(devnet
+        .deployment_descriptor(&tagged, manifest["pivot"]["hash"].as_str().unwrap())
+        .pivot_args
+        .windows(2)
+        .any(|pair| pair == ["--network", "devnet"]));
     descriptor.pivot_args.clear();
     let key = hex::decode(manifest["namespace"]["quorumKey"].as_str().unwrap()).unwrap();
     let mut api = json!({

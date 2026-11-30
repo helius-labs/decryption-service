@@ -11,7 +11,18 @@ fn a_decrypt_needs_the_owner_signature_over_this_request_and_network() {
     let valid = decrypt(&service, &owner, NETWORK, items.clone());
     assert!(call(&service, &valid).is_ok());
 
-    refused(&service, &decrypt(&service, &owner, other(NETWORK), items));
+    refused(
+        &service,
+        &decrypt(&service, &owner, other(NETWORK), items.clone()),
+    );
+
+    let mainnet = service_with_quorum_seed_and_network(1, Network::Mainnet);
+    assert!(call(
+        &mainnet,
+        &decrypt(&mainnet, &owner, Network::Mainnet, items.clone())
+    )
+    .is_ok());
+    refused(&mainnet, &decrypt(&mainnet, &owner, Network::Devnet, items));
 
     type Edit = fn(&mut ServiceRequest);
     let edits: [(&str, Edit); 8] = [

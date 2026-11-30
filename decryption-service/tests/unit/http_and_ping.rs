@@ -19,7 +19,6 @@ use spr_tvc_wire::constants::{
 };
 use spr_tvc_wire::types::{QosPingResponse, ServiceInfo};
 
-use crate::release::NETWORK;
 use crate::service::{router, Service};
 use crate::tests::testing;
 
@@ -57,7 +56,7 @@ async fn info_is_untrusted_discovery_bound_to_runtime_public_keys() {
     assert_eq!(response.status(), StatusCode::OK);
     let actual: ServiceInfo = parse_strict_json(&testing::body(response).await).unwrap();
     assert_eq!(actual, expected);
-    assert_eq!(actual.network, NETWORK);
+    assert_eq!(actual.network, testing::release().network);
 }
 
 #[tokio::test]

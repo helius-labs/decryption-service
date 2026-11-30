@@ -1,22 +1,23 @@
 FROM rust:1.98-alpine3.24@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f AS build
 
-# The network the image is built for: devnet or mainnet.
-ARG SPR_NETWORK
-ENV SPR_NETWORK=${SPR_NETWORK}
-ENV RUSTFLAGS='-C target-feature=+crt-static'
+# Single network-agnostic reproducible build; --network is a measured QOS launch arg.
+ENV SOURCE_DATE_EPOCH=0
+ENV CARGO_INCREMENTAL=0
+ENV RUSTFLAGS='-C target-feature=+crt-static --remap-path-prefix=/src=/build --remap-path-prefix=/usr/local/cargo=/cargo -C debuginfo=0 -C strip=symbols'
 ENV CARGOFLAGS="--target x86_64-unknown-linux-musl --locked --release --package spr-tvc-decryption-service --bin spr-tvc-decryption-service"
 ENV RELEASE_DIR='/src/target/x86_64-unknown-linux-musl/release'
 
-ADD . /src/
+COPY . /src/
 WORKDIR /src/
 
 RUN cargo fetch --locked
 RUN --network=none <<-EOF
     set -eu
-    case "${SPR_NETWORK}" in devnet|mainnet) ;; *) echo "--build-arg SPR_NETWORK=devnet|mainnet" >&2; exit 1 ;; esac
     cargo build ${CARGOFLAGS}
     mkdir -p /rootfs
     mv ${RELEASE_DIR}/spr-tvc-decryption-service /rootfs/tvc_app
+    chmod 0555 /rootfs/tvc_app
+    TZ=UTC touch -t 197001010000.00 /rootfs/tvc_app
     sha256sum /rootfs/tvc_app | awk '{print "SHA256=" $1}'
 EOF
 

@@ -9,10 +9,9 @@ use spr_tvc_wire::body_limit::max_inner_len;
 use spr_tvc_wire::constants::{API_VERSION, QOS_ENVELOPE_OVERHEAD, SEC1_UNCOMPRESSED_LEN};
 use spr_tvc_wire::decryption_service::{ServiceOperation, X25519_PUBLIC_KEY_LEN};
 use spr_tvc_wire::encoding::jcs_serialize;
-use spr_tvc_wire::types::{DecryptItem, DecryptLabel, EncryptedRequest, ServiceInfo};
+use spr_tvc_wire::types::{DecryptItem, DecryptLabel, EncryptedRequest, Network, ServiceInfo};
 
 use crate::cipher::open_ciphertexts;
-use crate::release::NETWORK;
 use crate::request::open_envelope;
 use crate::Release;
 
@@ -101,13 +100,14 @@ impl MaxEnvelope {
         })
         .expect("bench request");
         let info = Release {
+            network: Network::Devnet,
             security_domain_id: [0; 32],
             release_id: "bench".into(),
             quorum_key_id: String::new(),
             quorum_key_epoch: u64::MAX,
         }
         .service_info([0; 32], [0; 32], &quorum);
-        assert_eq!(info.network, NETWORK);
+        assert_eq!(info.network, Network::Devnet);
         Self {
             info,
             quorum,

@@ -9,7 +9,7 @@ use spr_tvc_wire::crypto::verify_p256_message;
 use spr_tvc_wire::digest::result_digest;
 use spr_tvc_wire::encoding::parse_strict_json;
 use spr_tvc_wire::types::{
-    EncryptedRequest, EncryptedResponse, OperationProofPayload, ServiceInfo,
+    EncryptedRequest, EncryptedResponse, Network, OperationProofPayload, ServiceInfo,
 };
 use zeroize::Zeroizing;
 
@@ -17,6 +17,7 @@ use crate::Release;
 
 pub fn release() -> Release {
     Release {
+        network: Network::Devnet,
         security_domain_id: [0x11; 32],
         release_id: "release-test".to_owned(),
         quorum_key_id: "quorum-test".to_owned(),

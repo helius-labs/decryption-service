@@ -1,26 +1,32 @@
 //! Release staging provenance, immutable image digest, and live deployment continuity tests (INV-21).
 
-use spr_tvc_wire::types::Network;
-
 use crate::stage::{image_digest, provenance_command, require_candidate};
 
 #[test]
-fn image_tag_and_digest_are_bound_to_network_and_reviewed_commit() {
+fn image_tag_and_digest_are_bound_to_reviewed_commit() {
     let repo = "ghcr.io/helius-labs/spr-tvc-decryption-service";
     let commit = "a".repeat(40);
     let digest = "b".repeat(64);
-    let tag = format!("{repo}:decryption-service-mainnet-{}", &commit[..12]);
+    let tag = format!("{repo}:{}", &commit[..12]);
     let image = format!("{tag}@sha256:{digest}");
-    assert_eq!(
-        image_digest(&image, repo, Network::Mainnet, Some(&commit)).unwrap(),
-        digest
-    );
-    for (invalid, network, sha) in [
-        (tag, Network::Mainnet, &commit),
-        (image.clone(), Network::Mainnet, &"b".repeat(40)),
-        (image.clone(), Network::Devnet, &commit),
+    assert_eq!(image_digest(&image, repo, Some(&commit)).unwrap(), digest);
+    assert_eq!(image_digest(&image, repo, None).unwrap(), digest);
+    for (invalid, sha) in [
+        (tag, Some(commit.as_str())),
+        (image.clone(), Some("b".repeat(40).as_str())),
+        (
+            format!(
+                "{repo}:decryption-service-mainnet-{}@sha256:{digest}",
+                &commit[..12]
+            ),
+            Some(commit.as_str()),
+        ),
+        (
+            format!("ghcr.io/other/repo:{}@sha256:{digest}", &commit[..12]),
+            Some(commit.as_str()),
+        ),
     ] {
-        assert!(image_digest(&invalid, repo, network, Some(sha)).is_err());
+        assert!(image_digest(&invalid, repo, sha).is_err());
     }
     let command = provenance_command(repo, &digest, &commit);
     assert_eq!(command.get_program(), "gh");

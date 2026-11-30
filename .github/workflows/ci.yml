@@ -24,16 +24,10 @@ jobs:
       - run: just ci
 
   enclave-image:
-    name: ${{ matrix.check }}
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - network: devnet
-            check: enclave-image
-          - network: mainnet
-            check: mainnet-enclave-image
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,7 +38,57 @@ jobs:
           context: .
           file: decryption-service/Dockerfile
           platforms: linux/amd64
-          push: false
-          build-args: SPR_NETWORK=${{ matrix.network }}
-          cache-from: type=gha,scope=decryption-service-${{ matrix.network }}
-          cache-to: type=gha,mode=max,scope=decryption-service-${{ matrix.network }}
+          provenance: false
+          sbom: false
+          load: true
+          tags: spr-tvc-decryption-service:ci
+          cache-from: type=gha,scope=decryption-service
+          cache-to: type=gha,mode=max,scope=decryption-service
+      - name: Verify single network-agnostic binary
+        id: build1
+        run: |
+          digest="$(docker run --rm --platform linux/amd64 --entrypoint sha256sum spr-tvc-decryption-service:ci /tvc_app | awk '{print $1}')"
+          echo "/tvc_app sha256: $digest"
+          help_out="$(docker run --rm --platform linux/amd64 --entrypoint /tvc_app spr-tvc-decryption-service:ci --help)"
+          printf '%s\n' "$help_out" | grep -q -- '--network'
+          domain="$(printf '11%.0s' {1..32})"
+          if docker run --rm --platform linux/amd64 --entrypoint /tvc_app spr-tvc-decryption-service:ci \
+            --security-domain-id "$domain" \
+            --release-id test --quorum-key-id q --quorum-key-epoch 1 >/dev/null 2>&1; then
+            echo "binary accepted missing --network" >&2
+            exit 1
+          fi
+          if docker run --rm --platform linux/amd64 --entrypoint /tvc_app spr-tvc-decryption-service:ci \
+            --network testnet \
+            --security-domain-id "$domain" \
+            --release-id test --quorum-key-id q --quorum-key-epoch 1 >/dev/null 2>&1; then
+            echo "binary accepted invalid --network" >&2
+            exit 1
+          fi
+          cid="$(docker create --platform linux/amd64 spr-tvc-decryption-service:ci /tvc_app)"
+          docker cp "$cid:/tvc_app" "$RUNNER_TEMP/tvc_app"
+          docker rm "$cid" >/dev/null
+          if grep -aEq '/src/|/usr/local/cargo/' "$RUNNER_TEMP/tvc_app"; then
+            echo "build host paths leaked into /tvc_app" >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Verify reproducible build when enclave inputs changed
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DIGEST1: ${{ steps.build1.outputs.digest }}
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename' \
+            | grep -Eq '^(decryption-service/(Dockerfile(\.dockerignore)?|Cargo\.toml|src/)|wire/|Cargo\.(toml|lock)$|rust-toolchain\.toml$)'; then
+            docker buildx build --no-cache --load --platform linux/amd64 \
+              --provenance=false --sbom=false \
+              -t spr-tvc-decryption-service:repro \
+              -f decryption-service/Dockerfile .
+            digest2="$(docker run --rm --platform linux/amd64 --entrypoint sha256sum spr-tvc-decryption-service:repro /tvc_app | awk '{print $1}')"
+            echo "repro /tvc_app sha256: $digest2"
+            test "$DIGEST1" = "$digest2"
+          else
+            echo "Enclave build inputs unchanged; skipping --no-cache reproducibility check."
+          fi

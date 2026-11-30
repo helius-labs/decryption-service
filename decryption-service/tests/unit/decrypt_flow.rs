@@ -18,11 +18,11 @@ use tower::ServiceExt as _;
 use zeroize::Zeroizing;
 
 use crate::operations::execute;
-use crate::release::NETWORK;
 use crate::request::Failure;
 use crate::service::{router, Service};
 use crate::tests::testing;
 
+const NETWORK: Network = Network::Devnet;
 const RESPONSE_SECRET: [u8; 32] = [0x42; 32];
 
 fn recipient_signer() -> SigningKey {
@@ -40,11 +40,17 @@ fn other(network: Network) -> Network {
     }
 }
 
-fn service_with_quorum_seed(quorum_seed: u8) -> Service {
+fn service_with_quorum_seed_and_network(quorum_seed: u8, network: Network) -> Service {
     let quorum = P256Pair::from_master_seed(&Zeroizing::new([quorum_seed; 32])).unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let info = testing::release().service_info([0x22; 32], [0x33; 32], &quorum);
+    let mut release = testing::release();
+    release.network = network;
+    let info = release.service_info([0x22; 32], [0x33; 32], &quorum);
     Service::new(info, ephemeral, quorum)
+}
+
+fn service_with_quorum_seed(quorum_seed: u8) -> Service {
+    service_with_quorum_seed_and_network(quorum_seed, NETWORK)
 }
 
 fn service() -> Service {
