@@ -27,22 +27,27 @@ use spr_tvc_wire::types::{
 };
 
 use crate::http::{self, PublicError};
+use crate::keys::{self, MASTER_SEED_LEN};
 use crate::request::sign_ephemeral_low_s;
 use crate::{operations, Release};
+use zeroize::Zeroizing;
 
 /// A running release: what it advertises and the QOS keys it answers with.
 pub struct Service {
     pub(crate) info: ServiceInfo,
     pub(crate) ephemeral: P256Pair,
     pub(crate) quorum: P256Pair,
+    pub(crate) master_seed: Zeroizing<[u8; MASTER_SEED_LEN]>,
 }
 
 impl Service {
     pub(crate) fn new(info: ServiceInfo, ephemeral: P256Pair, quorum: P256Pair) -> Self {
+        let master_seed = keys::master_seed(&quorum);
         Self {
             info,
             ephemeral,
             quorum,
+            master_seed,
         }
     }
 
