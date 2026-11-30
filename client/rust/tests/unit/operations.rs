@@ -438,7 +438,7 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
         Network::Devnet,
         OperationsConfig::new("https://gate.example", "test-key").with_dynamic_policy(
             DynamicPolicyConfig {
-                policy_url: "https://cdn.example/spr-tvc/devnet.json".into(),
+                policy_url: "https://cdn.example/decryption-policy/devnet.json".into(),
                 cache_ttl_ms: Some(300_000),
                 refresh_cooldown_ms: Some(10_000),
             },
@@ -477,9 +477,9 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
     assert_eq!(
         urls.borrow().as_slice(),
         [
-            "GET https://cdn.example/spr-tvc/devnet.json",
+            "GET https://cdn.example/decryption-policy/devnet.json",
             "POST https://gate.example/v1/decryption/operations",
-            "GET https://cdn.example/spr-tvc/devnet.json",
+            "GET https://cdn.example/decryption-policy/devnet.json",
         ]
     );
     assert_eq!(
@@ -497,9 +497,9 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
     assert_eq!(
         urls.borrow().as_slice(),
         [
-            "GET https://cdn.example/spr-tvc/devnet.json",
+            "GET https://cdn.example/decryption-policy/devnet.json",
             "POST https://gate.example/v1/decryption/operations",
-            "GET https://cdn.example/spr-tvc/devnet.json",
+            "GET https://cdn.example/decryption-policy/devnet.json",
             "POST https://gate.example/v1/decryption/operations",
         ]
     );
@@ -523,4 +523,38 @@ fn rejects_unpinned_mainnet_before_connecting() {
         ClientError::Protocol(ref protocol) if protocol.code == ErrorCode::ReleaseNotPinned
     ));
     assert!(urls.borrow().is_empty());
+}
+
+#[test]
+fn connect_dynamic_defaults_to_canonical_policy_cdn_url() {
+    let (transport, urls) = gate();
+    let (release, authorities) = signed_policy(&transport);
+    let client = OperationsClient::connect_dynamic(
+        Network::Devnet,
+        OperationsConfig::new("https://gate.example", "test-key"),
+        Some(release),
+        authorities,
+        transport,
+    )
+    .expect("dynamic client connects with canonical default CDN URL");
+    let owner = [7u8; 32];
+    let _ = client.address(&owner);
+    // Initial policy fetch uses the canonical CDN URL, falls back to the unexpired bundled
+    // policy on transport failure, and reactive refresh after the synthetic Boot Proof mismatch
+    // also targets the canonical CDN URL.
+    assert_eq!(
+        urls.borrow().as_slice(),
+        [
+            format!("GET {}", spr_tvc_wire::DEFAULT_DEVNET_POLICY_URL),
+            "POST https://gate.example/v1/decryption/operations".to_owned(),
+            format!("GET {}", spr_tvc_wire::DEFAULT_DEVNET_POLICY_URL),
+        ]
+    );
+
+    let configured = OperationsConfig::new("https://gate.example", "test-key")
+        .with_default_policy(Network::Mainnet);
+    assert_eq!(
+        configured.policy.as_ref().map(|p| p.policy_url.as_str()),
+        Some(spr_tvc_wire::DEFAULT_MAINNET_POLICY_URL)
+    );
 }

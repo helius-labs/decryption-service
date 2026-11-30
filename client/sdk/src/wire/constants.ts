@@ -46,6 +46,10 @@ export const MAX_IDENTIFIER_LEN = 128;
 export const MAX_ALLOWED_QOS_IDENTITY_PCRS = 2;
 /** Maximum UTF-8 bytes accepted when fetching a dynamic signed release policy from a CDN. */
 export const MAX_RELEASE_POLICY_BYTES = 64n * 1024n;
+/** Default public CloudFront CDN origin serving signed decryption-service release policies. */
+export const DEFAULT_POLICY_CDN_ORIGIN = "https://d3gbdb0egjwcw9.cloudfront.net";
+export const DEFAULT_DEVNET_POLICY_URL = `${DEFAULT_POLICY_CDN_ORIGIN}/decryption-policy/devnet.json`;
+export const DEFAULT_MAINNET_POLICY_URL = `${DEFAULT_POLICY_CDN_ORIGIN}/decryption-policy/mainnet.json`;
 /** Default CDN policy cache TTL (5 minutes). */
 export const DEFAULT_POLICY_CACHE_TTL_MS = 300_000;
 /** Default minimum interval between reactive policy refreshes after a Boot Proof mismatch. */

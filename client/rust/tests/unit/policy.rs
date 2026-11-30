@@ -207,8 +207,9 @@ fn rejects_non_https_and_malformed_policy_urls() {
             "{invalid}"
         );
     }
-    require_https_policy_url("https://releases.example/spr-tvc/mainnet.json").unwrap();
-    require_https_policy_url("https://releases.example/spr-tvc/mainnet.json?v=1").unwrap();
+    require_https_policy_url("https://releases.example/decryption-policy/mainnet.json").unwrap();
+    require_https_policy_url("https://releases.example/decryption-policy/mainnet.json?v=1")
+        .unwrap();
 }
 
 #[test]
@@ -240,7 +241,7 @@ fn fetches_verifies_caches_and_transitions_qos_pcrs_over_static_cdn() {
         authorities,
         trust,
         Some(DynamicPolicyConfig {
-            policy_url: "https://cdn.example/spr-tvc/mainnet.json".into(),
+            policy_url: "https://cdn.example/decryption-policy/mainnet.json".into(),
             cache_ttl_ms: Some(300_000),
             refresh_cooldown_ms: Some(10_000),
         }),
@@ -254,7 +255,7 @@ fn fetches_verifies_caches_and_transitions_qos_pcrs_over_static_cdn() {
     assert_eq!(
         cdn.gets.borrow().as_slice(),
         [(
-            "https://cdn.example/spr-tvc/mainnet.json".to_owned(),
+            "https://cdn.example/decryption-policy/mainnet.json".to_owned(),
             MAX_RELEASE_POLICY_BYTES
         )]
     );
@@ -296,7 +297,7 @@ fn expired_bundled_fallback_recovers_from_cdn_and_fails_closed_when_cdn_is_down(
         authorities,
         trust,
         Some(DynamicPolicyConfig::new(
-            "https://cdn.example/spr-tvc/mainnet.json",
+            "https://cdn.example/decryption-policy/mainnet.json",
         )),
         test_clock,
     )
@@ -334,7 +335,7 @@ fn transient_cdn_outage_falls_back_to_unexpired_policy_then_fails_closed_at_expi
         authorities,
         trust,
         Some(DynamicPolicyConfig::new(
-            "https://cdn.example/spr-tvc/devnet.json",
+            "https://cdn.example/decryption-policy/devnet.json",
         )),
         test_clock,
     )
@@ -374,7 +375,7 @@ fn rejects_rolled_back_forged_oversized_and_redirected_cdn_policies() {
         authorities.clone(),
         trust,
         Some(DynamicPolicyConfig {
-            policy_url: "https://cdn.example/spr-tvc/mainnet.json".into(),
+            policy_url: "https://cdn.example/decryption-policy/mainnet.json".into(),
             cache_ttl_ms: Some(0),
             refresh_cooldown_ms: Some(0),
         }),
@@ -497,7 +498,7 @@ fn reactive_refresh_updates_policy_once_and_respects_cooldown() {
         authorities,
         trust,
         Some(DynamicPolicyConfig {
-            policy_url: "https://cdn.example/spr-tvc/devnet.json".into(),
+            policy_url: "https://cdn.example/decryption-policy/devnet.json".into(),
             cache_ttl_ms: Some(300_000),
             refresh_cooldown_ms: Some(10_000),
         }),
@@ -540,7 +541,7 @@ fn cdn_429_rate_limit_falls_back_to_unexpired_policy_and_fails_closed_at_expiry(
         authorities.clone(),
         trust.clone(),
         Some(DynamicPolicyConfig {
-            policy_url: "https://cdn.example/spr-tvc/devnet.json".into(),
+            policy_url: "https://cdn.example/decryption-policy/devnet.json".into(),
             cache_ttl_ms: Some(0),
             refresh_cooldown_ms: Some(0),
         }),
@@ -580,7 +581,7 @@ fn cdn_429_rate_limit_falls_back_to_unexpired_policy_and_fails_closed_at_expiry(
         authorities,
         trust,
         Some(DynamicPolicyConfig::new(
-            "https://cdn.example/spr-tvc/devnet.json",
+            "https://cdn.example/decryption-policy/devnet.json",
         )),
         test_clock,
     )
@@ -594,4 +595,13 @@ fn cdn_429_rate_limit_falls_back_to_unexpired_policy_and_fails_closed_at_expiry(
             retry_after_secs: Some(7),
         })
     ));
+}
+
+#[test]
+fn dynamic_policy_for_network_uses_valid_canonical_cdn_urls() {
+    for network in [Network::Devnet, Network::Mainnet] {
+        let cfg = DynamicPolicyConfig::for_network(network);
+        assert_eq!(cfg.policy_url, spr_tvc_wire::default_policy_url(network));
+        require_https_policy_url(&cfg.policy_url).unwrap();
+    }
 }

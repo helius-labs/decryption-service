@@ -5,6 +5,12 @@ export {
   type DecryptionServiceConfig,
   type EnclaveDecryptionServiceConfig,
 } from "./client/decryption.js";
+export { defaultPolicyUrl } from "./connection/policy.js";
+export {
+  DEFAULT_DEVNET_POLICY_URL,
+  DEFAULT_MAINNET_POLICY_URL,
+  DEFAULT_POLICY_CDN_ORIGIN,
+} from "./wire/constants.js";
 export { MAX_VIEW_GRANT_MS, type ViewGrant } from "./wire/decryption.js";
 export { DECRYPTION_SERVICE_RELEASES } from "./wire/releases.js";
 export type { DecryptionServiceKeys } from "./client/keys.js";

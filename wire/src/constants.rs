@@ -1,11 +1,29 @@
 //! Wire versions, domains, and limits.
 
+use crate::types::Network;
+
 pub const API_VERSION: u8 = 1;
 pub const TVC_APP_PROOF_SCHEME: &str = "SIGNATURE_SCHEME_EPHEMERAL_KEY_P256";
 pub const TVC_QOS_PING_PROOF_TYPE: &str = "spr.tvc.qos_ping.v1";
 pub const EXPECTED_TURNKEY_TRUST_ROOT_ID: &str = "aws-nitro-root-g1";
 pub const RESULT_DIGEST_DOMAIN: &[u8] = b"SPR_TVC_RESULT_V1";
 pub const RELEASE_POLICY_DOMAIN: &[u8] = b"SPR_TVC_RELEASE_POLICY_V1";
+
+/// Default public CloudFront CDN origin serving signed decryption-service release
+/// policies (backed by `s3://zolana-proving-keys/decryption-policy/` in `zolana-infra`).
+pub const DEFAULT_POLICY_CDN_ORIGIN: &str = "https://d3gbdb0egjwcw9.cloudfront.net";
+pub const DEFAULT_DEVNET_POLICY_URL: &str =
+    "https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/devnet.json";
+pub const DEFAULT_MAINNET_POLICY_URL: &str =
+    "https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/mainnet.json";
+
+/// Canonical static HTTPS CDN URL serving the signed release policy for `network`.
+pub const fn default_policy_url(network: Network) -> &'static str {
+    match network {
+        Network::Devnet => DEFAULT_DEVNET_POLICY_URL,
+        Network::Mainnet => DEFAULT_MAINNET_POLICY_URL,
+    }
+}
 
 pub const SHA256_LEN: usize = 32;
 pub const SHA384_LEN: usize = 48;

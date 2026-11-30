@@ -1,4 +1,6 @@
 import {
+  DEFAULT_DEVNET_POLICY_URL,
+  DEFAULT_MAINNET_POLICY_URL,
   DEFAULT_POLICY_CACHE_TTL_MS,
   DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
   MAX_RELEASE_POLICY_BYTES,
@@ -7,6 +9,7 @@ import { decodeDecimalU64 } from "../wire/decimal.js";
 import { DecryptionServiceError, DecryptionServiceHttpError } from "../wire/error.js";
 import { canonicalizeJsonValue } from "../wire/jcs.js";
 import { assertExactObjectKeys, parseStrictJson } from "../wire/json.js";
+import { requireNetwork } from "../wire/network.js";
 import { bindMainnetRelease, type MainnetTrust } from "../wire/releases.js";
 import type {
   Network,
@@ -64,6 +67,12 @@ export type PolicyStoreConfig = {
   readonly transport?: DecryptionServiceTransport;
   readonly nowMs?: () => bigint;
 };
+
+/** Canonical static HTTPS CDN URL serving the signed release policy for `network`. */
+export function defaultPolicyUrl(network: Network): URL {
+  const valid = requireNetwork(network);
+  return new URL(valid === "devnet" ? DEFAULT_DEVNET_POLICY_URL : DEFAULT_MAINNET_POLICY_URL);
+}
 
 /** Validates a static CDN policy URL: HTTPS only, non-empty host, no credentials or fragment. */
 export function requireHttpsPolicyUrl(input: URL): URL {

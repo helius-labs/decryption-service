@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-use spr_tvc_wire::constants::{MAX_RELEASE_POLICY_BYTES, SHA256_LEN};
+use spr_tvc_wire::constants::{default_policy_url, MAX_RELEASE_POLICY_BYTES, SHA256_LEN};
 use spr_tvc_wire::encoding::parse_strict_json;
 use spr_tvc_wire::error::{ErrorCode, TvcError};
 use spr_tvc_wire::release::{
@@ -41,6 +41,11 @@ impl DynamicPolicyConfig {
             cache_ttl_ms: None,
             refresh_cooldown_ms: None,
         }
+    }
+
+    /// Uses the canonical static HTTPS policy CDN URL for `network`.
+    pub fn for_network(network: Network) -> Self {
+        Self::new(default_policy_url(network))
     }
 }
 

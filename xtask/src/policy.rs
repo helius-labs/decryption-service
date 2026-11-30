@@ -13,7 +13,7 @@ use qos_p256::P256Public;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use spr_tvc_wire::constants::{
-    API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_ALLOWED_QOS_IDENTITY_PCRS,
+    default_policy_url, API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_ALLOWED_QOS_IDENTITY_PCRS,
     MAX_ENCRYPTED_POLICY_BYTES, MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES,
     MAX_SAFE_INTEGER, MIN_MAINNET_THRESHOLD,
 };
@@ -875,8 +875,9 @@ pub(crate) fn assemble_command(args: &PolicyAssembleArgs) -> Result<()> {
         signed.policy.allowed_qos_identity_pcrs.len()
     );
     println!(
-        "Upload {} to your static HTTPS policy CDN with: Content-Type: application/json and Cache-Control: public, max-age=300",
-        out.display()
+        "Upload to the policy CDN:\n  aws s3 cp {} s3://zolana-proving-keys/decryption-policy/mainnet.json \\\n    --content-type application/json \\\n    --cache-control \"public, max-age=300\"\nCDN URL: {}",
+        out.display(),
+        default_policy_url(Network::Mainnet)
     );
     Ok(())
 }
