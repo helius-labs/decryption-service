@@ -438,7 +438,7 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
         Network::Devnet,
         OperationsConfig::new("https://gate.example", "test-key").with_dynamic_policy(
             DynamicPolicyConfig {
-                policy_url: "https://cdn.example/spr-tvc/devnet.json".into(),
+                policy_url: "https://cdn.example/decryption-policy/devnet.json".into(),
                 cache_ttl_ms: Some(300_000),
                 refresh_cooldown_ms: Some(10_000),
             },
@@ -477,9 +477,9 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
     assert_eq!(
         urls.borrow().as_slice(),
         [
-            "GET https://cdn.example/spr-tvc/devnet.json",
+            "GET https://cdn.example/decryption-policy/devnet.json",
             "POST https://gate.example/v1/decryption/operations",
-            "GET https://cdn.example/spr-tvc/devnet.json",
+            "GET https://cdn.example/decryption-policy/devnet.json",
         ]
     );
     assert_eq!(
@@ -497,9 +497,9 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
     assert_eq!(
         urls.borrow().as_slice(),
         [
-            "GET https://cdn.example/spr-tvc/devnet.json",
+            "GET https://cdn.example/decryption-policy/devnet.json",
             "POST https://gate.example/v1/decryption/operations",
-            "GET https://cdn.example/spr-tvc/devnet.json",
+            "GET https://cdn.example/decryption-policy/devnet.json",
             "POST https://gate.example/v1/decryption/operations",
         ]
     );

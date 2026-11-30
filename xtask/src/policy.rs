@@ -875,7 +875,7 @@ pub(crate) fn assemble_command(args: &PolicyAssembleArgs) -> Result<()> {
         signed.policy.allowed_qos_identity_pcrs.len()
     );
     println!(
-        "Upload to the policy CDN:\n  aws s3 cp {} s3://zolana-proving-keys/spr-tvc/mainnet.json \\\n    --content-type application/json \\\n    --cache-control \"public, max-age=300\"\nCDN URL: {}",
+        "Upload to the policy CDN:\n  aws s3 cp {} s3://zolana-proving-keys/decryption-policy/mainnet.json \\\n    --content-type application/json \\\n    --cache-control \"public, max-age=300\"\nCDN URL: {}",
         out.display(),
         default_policy_url(Network::Mainnet)
     );

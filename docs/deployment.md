@@ -187,9 +187,9 @@ Signed by a threshold (`>= 2`) of distinct keys from `releaseAuthorities` over `
 
 ### Static CDN hosting
 
-- Published as a static public HTTPS JSON object per network on the proving-keys CloudFront distribution (`s3://zolana-proving-keys/spr-tvc/` in `helius-labs/zolana-infra`):
-  - Devnet: `https://d3gbdb0egjwcw9.cloudfront.net/spr-tvc/devnet.json`
-  - Mainnet: `https://d3gbdb0egjwcw9.cloudfront.net/spr-tvc/mainnet.json`
+- Published as a static public HTTPS JSON object per network on the proving-keys CloudFront distribution (`s3://zolana-proving-keys/decryption-policy/` in `helius-labs/zolana-infra`):
+  - Devnet: `https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/devnet.json`
+  - Mainnet: `https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/mainnet.json`
 - Requires **zero** changes to Gatekeeper, Cloudflare `helius-router`, metering/billing, or `gateway`.
 - Served with `Content-Type: application/json`, `ETag`, CORS `*` + `Cross-Origin-Resource-Policy: cross-origin`, and short edge/client cache (`Cache-Control: public, max-age=300`, honoring origin `Cache-Control: no-cache` for urgent revocations), with no Helius API key required (and SDKs never send `x-api-key` to the policy CDN origin).
 - Clients default to the canonical HTTPS policy URL for the network (`default_policy_url(network)` in Rust, `defaultPolicyUrl(network)` in TypeScript; overridable for tests/mirrors or disabled with `policyUrl: null`) and verify every byte offline against `MainnetTrust`.

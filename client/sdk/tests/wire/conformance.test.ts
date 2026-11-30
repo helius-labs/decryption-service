@@ -470,7 +470,7 @@ describe("QOS live manifest PCR commitment", () => {
 describe("default policy CDN URLs", () => {
   it("matches the canonical CloudFront distribution and paths", () => {
     expect(DEFAULT_POLICY_CDN_ORIGIN).toBe("https://d3gbdb0egjwcw9.cloudfront.net");
-    expect(DEFAULT_DEVNET_POLICY_URL).toBe(`${DEFAULT_POLICY_CDN_ORIGIN}/spr-tvc/devnet.json`);
-    expect(DEFAULT_MAINNET_POLICY_URL).toBe(`${DEFAULT_POLICY_CDN_ORIGIN}/spr-tvc/mainnet.json`);
+    expect(DEFAULT_DEVNET_POLICY_URL).toBe(`${DEFAULT_POLICY_CDN_ORIGIN}/decryption-policy/devnet.json`);
+    expect(DEFAULT_MAINNET_POLICY_URL).toBe(`${DEFAULT_POLICY_CDN_ORIGIN}/decryption-policy/mainnet.json`);
   });
 });

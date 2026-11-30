@@ -333,10 +333,10 @@ fn default_policy_cdn_urls_match_canonical_origin_and_paths() {
     );
     assert_eq!(
         DEFAULT_DEVNET_POLICY_URL,
-        format!("{DEFAULT_POLICY_CDN_ORIGIN}/spr-tvc/devnet.json")
+        format!("{DEFAULT_POLICY_CDN_ORIGIN}/decryption-policy/devnet.json")
     );
     assert_eq!(
         DEFAULT_MAINNET_POLICY_URL,
-        format!("{DEFAULT_POLICY_CDN_ORIGIN}/spr-tvc/mainnet.json")
+        format!("{DEFAULT_POLICY_CDN_ORIGIN}/decryption-policy/mainnet.json")
     );
 }

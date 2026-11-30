@@ -128,16 +128,16 @@ beforeEach(() => {
 describe("policy URL validation", () => {
   it("refuses non-HTTPS, credentialed, and fragment policy URLs", () => {
     for (const invalid of [
-      "http://cdn.example/spr-tvc/mainnet.json",
-      "https://user:pass@cdn.example/spr-tvc/mainnet.json",
-      "https://cdn.example/spr-tvc/mainnet.json#frag",
+      "http://cdn.example/decryption-policy/mainnet.json",
+      "https://user:pass@cdn.example/decryption-policy/mainnet.json",
+      "https://cdn.example/decryption-policy/mainnet.json#frag",
     ]) {
       expect(() => requireHttpsPolicyUrl(new URL(invalid))).toThrow(
         expect.objectContaining({ code: "InvalidServiceConfig" }),
       );
     }
-    expect(requireHttpsPolicyUrl(new URL("https://cdn.example/spr-tvc/mainnet.json?v=1")).href)
-      .toBe("https://cdn.example/spr-tvc/mainnet.json?v=1");
+    expect(requireHttpsPolicyUrl(new URL("https://cdn.example/decryption-policy/mainnet.json?v=1")).href)
+      .toBe("https://cdn.example/decryption-policy/mainnet.json?v=1");
   });
 
   it("derives valid canonical default CDN URLs per network and returns fresh URL instances", () => {
@@ -162,7 +162,7 @@ describe("policy URL validation", () => {
           initialPolicy: initial,
           releaseAuthorities: authorities,
           mainnetTrust: trust,
-          policyUrl: new URL("https://cdn.example/spr-tvc/mainnet.json"),
+          policyUrl: new URL("https://cdn.example/decryption-policy/mainnet.json"),
           cacheTtlMs: bad,
         }),
       ).toThrow(expect.objectContaining({ code: "InvalidServiceConfig" }));
@@ -172,7 +172,7 @@ describe("policy URL validation", () => {
           initialPolicy: initial,
           releaseAuthorities: authorities,
           mainnetTrust: trust,
-          policyUrl: new URL("https://cdn.example/spr-tvc/mainnet.json"),
+          policyUrl: new URL("https://cdn.example/decryption-policy/mainnet.json"),
           refreshCooldownMs: bad,
         }),
       ).toThrow(expect.objectContaining({ code: "InvalidServiceConfig" }));
@@ -200,7 +200,7 @@ describe("PolicyStore over a static HTTPS CDN", () => {
     let now = 1_700_000_010_000n;
     const queue = [transition, steady];
     const fetch = vi.fn(async (url: URL, init?: RequestInit) => {
-      expect(url.href).toBe("https://cdn.example/spr-tvc/mainnet.json");
+      expect(url.href).toBe("https://cdn.example/decryption-policy/mainnet.json");
       expect(init?.method).toBe("GET");
       expect(init?.redirect).toBe("error");
       expect(new Headers(init?.headers).get("x-api-key")).toBeNull();
@@ -214,7 +214,7 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       releaseAuthorities: authorities,
       mainnetTrust: trust,
       requireMainnetTrust: true,
-      policyUrl: new URL("https://cdn.example/spr-tvc/mainnet.json"),
+      policyUrl: new URL("https://cdn.example/decryption-policy/mainnet.json"),
       cacheTtlMs: 300_000,
       transport: { fetch },
       nowMs: () => now,
@@ -260,7 +260,7 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       releaseAuthorities: authorities,
       mainnetTrust: trust,
       requireMainnetTrust: true,
-      policyUrl: new URL("https://cdn.example/spr-tvc/mainnet.json"),
+      policyUrl: new URL("https://cdn.example/decryption-policy/mainnet.json"),
       transport: { fetch: async () => responses.shift()!() },
       nowMs: () => now,
     });
@@ -279,7 +279,7 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       initialPolicy: fallback,
       releaseAuthorities: authorities,
       mainnetTrust: null,
-      policyUrl: new URL("https://cdn.example/spr-tvc/devnet.json"),
+      policyUrl: new URL("https://cdn.example/decryption-policy/devnet.json"),
       transport: {
         fetch: async () => new Response("unavailable", { status: 503 }),
       },
@@ -304,7 +304,7 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       releaseAuthorities: authorities,
       mainnetTrust: trust,
       requireMainnetTrust: true,
-      policyUrl: new URL("https://cdn.example/spr-tvc/mainnet.json"),
+      policyUrl: new URL("https://cdn.example/decryption-policy/mainnet.json"),
       cacheTtlMs: 0,
       transport: { fetch: async () => nextResponse() },
       nowMs: () => now,
@@ -482,7 +482,7 @@ describe("end-to-end reactive refresh on Boot Proof mismatch", () => {
       network: "devnet",
       endpoint: new URL("https://gate.example"),
       apiKey: "secret-api-key",
-      policyUrl: new URL("https://cdn.example/spr-tvc/devnet.json"),
+      policyUrl: new URL("https://cdn.example/decryption-policy/devnet.json"),
       policyCacheTtlMs: 300_000,
       policyRefreshCooldownMs: 10_000,
       nowMs: () => now,
@@ -559,9 +559,9 @@ describe("end-to-end reactive refresh on Boot Proof mismatch", () => {
       expectedPcrs: newPcrs,
     }));
     expect(calls).toEqual([
-      "GET https://cdn.example/spr-tvc/devnet.json",
+      "GET https://cdn.example/decryption-policy/devnet.json",
       "POST https://gate.example/v1/decryption/operations",
-      "GET https://cdn.example/spr-tvc/devnet.json",
+      "GET https://cdn.example/decryption-policy/devnet.json",
     ]);
 
     // If the Boot Proof suddenly fails bindings again within the 10s cooldown,
