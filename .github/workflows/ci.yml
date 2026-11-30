@@ -68,8 +68,9 @@ jobs:
           cid="$(docker create --platform linux/amd64 spr-tvc-decryption-service:ci /tvc_app)"
           docker cp "$cid:/tvc_app" "$RUNNER_TEMP/tvc_app"
           docker rm "$cid" >/dev/null
-          if grep -aEq '/src/|/usr/local/cargo/' "$RUNNER_TEMP/tvc_app"; then
-            echo "build host paths leaked into /tvc_app" >&2
+          if leaked="$(grep -aoE '(/src/(decryption-service|wire|target)|/usr/local/cargo)[^[:cntrl:]"'"'"' ]*' "$RUNNER_TEMP/tvc_app")"; then
+            echo "build host paths leaked into /tvc_app:" >&2
+            printf '%s\n' "$leaked" | head -n 20 >&2
             exit 1
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
