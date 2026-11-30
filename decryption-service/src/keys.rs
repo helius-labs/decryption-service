@@ -12,11 +12,7 @@ const VIEWING_KEY_LABEL: &[u8] = b"TSPP/decryption-service/view_key/x25519/v1";
 const NULLIFIER_KEY_LABEL: &[u8] = b"TSPP/decryption-service/nf_key/v1";
 const MASTER_SEED_LABEL: &[u8] = b"TSPP/decryption-service/seed/v1";
 
-const MASTER_SEED_LEN: usize = SHA256_LEN;
-
-pub(crate) fn for_address(quorum: &P256Pair, address: &[u8; ADDRESS_LEN]) -> ServiceKeys {
-    derive(&master_seed(quorum), address)
-}
+pub(crate) const MASTER_SEED_LEN: usize = SHA256_LEN;
 
 pub(crate) fn master_seed(quorum: &P256Pair) -> Zeroizing<[u8; MASTER_SEED_LEN]> {
     let mut seed = Zeroizing::new([0u8; MASTER_SEED_LEN]);

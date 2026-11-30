@@ -40,3 +40,20 @@ fn derivation_vectors() {
         "324d90caf8a817fc7860be3d9e975f9fe977764a751f612d3195b5370a87bbc4"
     );
 }
+
+#[test]
+fn service_precomputes_quorum_master_seed() {
+    let ephemeral = P256Pair::from_master_seed(&Zeroizing::new([0x11; 32])).unwrap();
+    let quorum = P256Pair::from_master_seed(&Zeroizing::new([0x5a; 32])).unwrap();
+    let expected = master_seed(&quorum);
+    let release = crate::Release {
+        network: spr_tvc_wire::types::Network::Devnet,
+        security_domain_id: [0; 32],
+        release_id: "test".to_owned(),
+        quorum_key_id: "quorum-1".to_owned(),
+        quorum_key_epoch: 1,
+    };
+    let info = release.service_info([0; 32], [0; 32], &quorum);
+    let service = crate::Service::new(info, ephemeral, quorum);
+    assert_eq!(service.master_seed.as_slice(), expected.as_slice());
+}
