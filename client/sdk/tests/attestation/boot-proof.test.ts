@@ -2,6 +2,7 @@
 
 import { p256 } from "@noble/curves/p256";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MAX_CLOCK_SKEW_MS } from "../../src/wire/constants.js";
 import { encodeLowerHex } from "../../src/wire/hex.js";
 import {
   appProof,
@@ -21,7 +22,7 @@ vi.mock("../../src/attestation/turnkey.js", async (importOriginal) => ({
   verifyTurnkeyAwsAttestation: verifyChainMock,
 }));
 
-const { verifyBootProof } = await import("../../src/attestation/boot-proof.js");
+const { isVerifiedBootProofValidAt, verifyBootProof } = await import("../../src/attestation/boot-proof.js");
 
 function verify(overrides: AttestationOverrides = {}, input: Record<string, unknown> = {}) {
   return verifyBootProof({
@@ -38,13 +39,23 @@ describe("verifyBootProof", () => {
   beforeEach(() => verifyChainMock.mockReset().mockResolvedValue(undefined));
 
   it("accepts a well-formed attestation and validates the chain on the verifier clock", async () => {
-    await expect(verify()).resolves.toBeUndefined();
+    const attestationMs = NOW_MS - 10_000n;
+    const verified = await verify();
+    expect(verified.attestationTimestampMs).toBe(attestationMs);
+    expect(verified.rootNotBeforeMs).toBeLessThan(NOW_MS);
+    expect(verified.rootNotAfterMs).toBeGreaterThan(NOW_MS);
+    expect(isVerifiedBootProofValidAt(verified, NOW_MS)).toBe(true);
+    expect(isVerifiedBootProofValidAt(verified, 0n)).toBe(false);
+    expect(isVerifiedBootProofValidAt(verified, attestationMs - MAX_CLOCK_SKEW_MS)).toBe(true);
+    expect(isVerifiedBootProofValidAt(verified, attestationMs - MAX_CLOCK_SKEW_MS - 1n)).toBe(false);
+    expect(isVerifiedBootProofValidAt(verified, verified.rootNotAfterMs + 1n)).toBe(false);
     expect(verifyChainMock).toHaveBeenCalledTimes(1);
     expect(verifyChainMock.mock.calls[0]?.[3]).toBe(Number(NOW_MS));
   });
 
   it("accepts old boot evidence when a current App Proof proves the attested key is live", async () => {
-    await expect(verify({}, { nowMs: NOW_MS + 86_400_000n })).resolves.toBeUndefined();
+    const verified = await verify({}, { nowMs: NOW_MS + 86_400_000n });
+    expect(verified.attestationTimestampMs).toBe(NOW_MS - 10_000n);
     expect(verifyChainMock).toHaveBeenCalledTimes(1);
     expect(verifyChainMock.mock.calls[0]?.[3]).toBe(Number(NOW_MS + 86_400_000n));
   });

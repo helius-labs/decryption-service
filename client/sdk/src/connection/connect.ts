@@ -1,3 +1,4 @@
+import { sha256 } from "@noble/hashes/sha256";
 import { awaitWithSignal } from "./request.js";
 import { verifyP256Message } from "../crypto/p256.js";
 import { parseQosP256Public, qosEncrypt } from "../crypto/qos.js";
@@ -22,8 +23,14 @@ import {
   type ServiceInfo,
 } from "../wire/types.js";
 import { createDefaultTransport, type DecryptionServiceTransport } from "./http.js";
-import { verifyBootProof, type QosIdentityPcrs } from "../attestation/boot-proof.js";
+import {
+  isVerifiedBootProofValidAt,
+  verifyBootProof,
+  type QosIdentityPcrs,
+  type VerifiedBootProof,
+} from "../attestation/boot-proof.js";
 import { approvedManifest } from "../attestation/manifest.js";
+import { policySigningDigest } from "../attestation/release-policy.js";
 import type {
   TurnkeyAppProofWire,
   TurnkeyBootProofWire,
@@ -31,6 +38,9 @@ import type {
 import { fetchDiscovery, fetchPing, lookupBootProof, type EnclaveBackend } from "./backend.js";
 import { requireCurrentReleasePolicy } from "./operations.js";
 import { createPolicyStore, type PolicyStore } from "./policy.js";
+
+const MAX_VERIFIED_BOOT_CACHE_ENTRIES = 64;
+const te = new TextEncoder();
 
 const PING_RESPONSE_KEYS = ["version", "tvc_app_proof"] as const;
 
@@ -229,6 +239,44 @@ function isPolicyMismatchBootError(error: unknown): boolean {
   );
 }
 
+function isVerifiedBootBounds(value: unknown): value is VerifiedBootProof {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<VerifiedBootProof>;
+  return (
+    typeof candidate.attestationTimestampMs === "bigint" &&
+    typeof candidate.rootNotBeforeMs === "bigint" &&
+    typeof candidate.rootNotAfterMs === "bigint"
+  );
+}
+
+function bootProofCacheDigest(proof: TurnkeyBootProofWire): string | null {
+  if (
+    typeof proof.awsAttestationDocB64 !== "string" ||
+    typeof proof.ephemeralPublicKeyHex !== "string" ||
+    (proof.qosManifestEnvelopeB64 !== undefined && typeof proof.qosManifestEnvelopeB64 !== "string")
+  ) {
+    return null;
+  }
+  const hasher = sha256.create();
+  for (const field of [
+    proof.awsAttestationDocB64,
+    proof.ephemeralPublicKeyHex,
+    proof.qosManifestEnvelopeB64,
+  ]) {
+    if (field === undefined) {
+      hasher.update(Uint8Array.of(0));
+    } else {
+      const bytes = te.encode(field);
+      const len = new Uint8Array(4);
+      new DataView(len.buffer).setUint32(0, bytes.length, false);
+      hasher.update(Uint8Array.of(1));
+      hasher.update(len);
+      hasher.update(bytes);
+    }
+  }
+  return encodeLowerHex(hasher.digest());
+}
+
 export async function connectAndVerifyTvc(
   config: DecryptionServiceConnectionConfig,
   signal?: AbortSignal,
@@ -260,6 +308,40 @@ export async function connectAndVerifyTvc(
   const policyGeneration = store.generation();
   const target = serviceTargetFromPolicy(activePolicy.policy);
 
+  const policyDigests = new WeakMap<ReleasePolicy, string>();
+  const verifiedBootCache = new Map<string, VerifiedBootProof>();
+
+  const policyDigestHex = (policy: ReleasePolicy): string => {
+    let digest = policyDigests.get(policy);
+    if (digest === undefined) {
+      digest = encodeLowerHex(policySigningDigest(policy));
+      policyDigests.set(policy, digest);
+    }
+    return digest;
+  };
+
+  const cacheKeyFor = (
+    policy: ReleasePolicy,
+    ephemeralPublicKey: string,
+    bootProof?: TurnkeyBootProofWire,
+  ): string | null => {
+    const pDigest = policyDigestHex(policy);
+    if (bootProof === undefined) {
+      return `direct:${pDigest}:${ephemeralPublicKey}`;
+    }
+    const bDigest = bootProofCacheDigest(bootProof);
+    if (bDigest === null) return null;
+    return `bundled:${pDigest}:${ephemeralPublicKey}:${bDigest}`;
+  };
+
+  const rememberVerifiedBoot = (key: string | null, verified: unknown): void => {
+    if (key === null || !isVerifiedBootBounds(verified)) return;
+    if (!verifiedBootCache.has(key) && verifiedBootCache.size >= MAX_VERIFIED_BOOT_CACHE_ENTRIES) {
+      verifiedBootCache.clear();
+    }
+    verifiedBootCache.set(key, verified);
+  };
+
   const verifyAgainstPolicy = async (
     appProof: TurnkeyAppProofWire,
     proof: TurnkeyBootProofWire,
@@ -283,15 +365,44 @@ export async function connectAndVerifyTvc(
     verifySignal?: AbortSignal,
     bootProof?: TurnkeyBootProofWire,
   ) => {
-    const proof = bootProof ?? await lookupBootProof(backend, appProof, verifySignal);
     const current = store.requireCurrent(verificationNow);
+    const cacheKey = cacheKeyFor(current.policy, appProof.publicKey, bootProof);
+    if (cacheKey !== null) {
+      const cached = verifiedBootCache.get(cacheKey);
+      if (cached !== undefined && isVerifiedBootProofValidAt(cached, verificationNow)) {
+        return;
+      }
+    }
+    const proof = bootProof ?? await lookupBootProof(backend, appProof, verifySignal);
     try {
-      await verifyAgainstPolicy(appProof, proof, current.policy, verificationNow, verifySignal);
+      const verified = await verifyAgainstPolicy(
+        appProof,
+        proof,
+        current.policy,
+        verificationNow,
+        verifySignal,
+      );
+      rememberVerifiedBoot(cacheKey, verified);
     } catch (error) {
       if (!isPolicyMismatchBootError(error)) throw error;
       const updated = await store.tryReactiveRefresh(verifySignal);
       if (!updated) throw error;
-      await verifyAgainstPolicy(appProof, proof, updated.policy, nowMs(), verifySignal);
+      const refreshNow = nowMs();
+      const updatedKey = cacheKeyFor(updated.policy, appProof.publicKey, bootProof);
+      if (updatedKey !== null) {
+        const cached = verifiedBootCache.get(updatedKey);
+        if (cached !== undefined && isVerifiedBootProofValidAt(cached, refreshNow)) {
+          return;
+        }
+      }
+      const verified = await verifyAgainstPolicy(
+        appProof,
+        proof,
+        updated.policy,
+        refreshNow,
+        verifySignal,
+      );
+      rememberVerifiedBoot(updatedKey, verified);
     }
   };
 

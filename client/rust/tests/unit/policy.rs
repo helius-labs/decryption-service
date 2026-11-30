@@ -522,3 +522,76 @@ fn reactive_refresh_updates_policy_once_and_respects_cooldown() {
     assert_eq!(store.try_reactive_refresh(&cdn).unwrap(), Some(third));
     assert_eq!(cdn.gets.borrow().len(), 2);
 }
+
+#[test]
+fn cdn_429_rate_limit_falls_back_to_unexpired_policy_and_fails_closed_at_expiry() {
+    let PolicyFixture {
+        policy: base,
+        authorities,
+        trust,
+        keys,
+    } = fixture(Network::Devnet);
+    let fallback = sign(base.clone(), &authorities.authority_set_id, &keys);
+
+    set_clock(base.valid_from_ms + 1_000);
+    let store = PolicyStore::new(
+        Network::Devnet,
+        Some(fallback.clone()),
+        authorities.clone(),
+        trust.clone(),
+        Some(DynamicPolicyConfig {
+            policy_url: "https://cdn.example/spr-tvc/devnet.json".into(),
+            cache_ttl_ms: Some(0),
+            refresh_cooldown_ms: Some(0),
+        }),
+        test_clock,
+    )
+    .unwrap();
+
+    // Unexpired fallback survives a transient CDN 429.
+    let rate_limited = MockCdn::new(vec![
+        Err(ClientError::RateLimited {
+            retry_after_secs: Some(3),
+        }),
+        Err(ClientError::RateLimited {
+            retry_after_secs: Some(3),
+        }),
+        Err(ClientError::RateLimited {
+            retry_after_secs: Some(3),
+        }),
+    ]);
+    assert_eq!(store.current_policy(&rate_limited).unwrap(), fallback);
+    assert_eq!(store.try_reactive_refresh(&rate_limited).unwrap(), None);
+
+    // Once expired, a CDN 429 fails closed with ExpiredRequest.
+    set_clock(base.expires_at_ms + 1);
+    assert!(matches!(
+        store.current_policy(&rate_limited),
+        Err(ClientError::Protocol(TvcError {
+            code: ErrorCode::ExpiredRequest,
+            ..
+        }))
+    ));
+
+    // Without any fallback policy, a CDN 429 propagates RateLimited.
+    let cold_store = PolicyStore::new(
+        Network::Devnet,
+        None,
+        authorities,
+        trust,
+        Some(DynamicPolicyConfig::new(
+            "https://cdn.example/spr-tvc/devnet.json",
+        )),
+        test_clock,
+    )
+    .unwrap();
+    let cold_429 = MockCdn::new(vec![Err(ClientError::RateLimited {
+        retry_after_secs: Some(7),
+    })]);
+    assert!(matches!(
+        cold_store.current_policy(&cold_429),
+        Err(ClientError::RateLimited {
+            retry_after_secs: Some(7),
+        })
+    ));
+}

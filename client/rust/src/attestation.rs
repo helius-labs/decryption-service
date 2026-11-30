@@ -58,6 +58,27 @@ pub struct BootProof {
     pub manifest_envelope: Vec<u8>,
 }
 
+/// Time validity bounds of a cryptographically verified Boot Proof.
+///
+/// Reusing a cached entry when [`VerifiedBootBounds::is_valid_at`] holds under
+/// the exact same policy, ephemeral key, and Boot Proof bytes is equivalent to
+/// re-running `approved_manifest_digest` and `verify_boot_proof`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedBootBounds {
+    pub(crate) attestation_ms: u64,
+    pub(crate) root_not_before_ms: u64,
+    pub(crate) root_not_after_ms: u64,
+}
+
+impl VerifiedBootBounds {
+    pub(crate) fn is_valid_at(self, now_ms: u64) -> bool {
+        now_ms > 0
+            && self.attestation_ms <= now_ms.saturating_add(MAX_CLOCK_SKEW_MS)
+            && now_ms >= self.root_not_before_ms
+            && now_ms <= self.root_not_after_ms
+    }
+}
+
 /// The manifest hash and matched PCR tuple when the pinned manifest set approved this envelope.
 ///
 /// The caller must check the Nitro attestation document's PCR0–3 against the returned
@@ -128,7 +149,7 @@ pub(crate) fn verify_boot_proof(
     manifest_digest: &[u8; SHA256_LEN],
     expected: &IdentityPcrs,
     now_ms: u64,
-) -> Result<(), TvcError> {
+) -> Result<VerifiedBootBounds, TvcError> {
     let decoded = decode_attestation(boot).map_err(|_| TvcError::boot("decode"))?;
     let attestation_ms = validate_shape(&decoded.document).map_err(|_| TvcError::boot("shape"))?;
     assert_fresh(attestation_ms, now_ms).map_err(|_| TvcError::boot("timestamp"))?;
@@ -140,7 +161,7 @@ pub(crate) fn verify_boot_proof(
         expected,
     )
     .map_err(|_| TvcError::boot("bindings"))?;
-    verify_aws(
+    let (root_not_before_ms, root_not_after_ms) = verify_aws(
         &decoded.protected,
         &decoded.payload,
         &decoded.signature,
@@ -148,7 +169,12 @@ pub(crate) fn verify_boot_proof(
         attestation_ms,
         now_ms,
     )
-    .map_err(|_| TvcError::boot("aws-chain"))
+    .map_err(|_| TvcError::boot("aws-chain"))?;
+    Ok(VerifiedBootBounds {
+        attestation_ms,
+        root_not_before_ms,
+        root_not_after_ms,
+    })
 }
 
 struct DecodedAttestation {
@@ -179,7 +205,7 @@ fn verify_aws(
     attestation: &Cbor,
     attestation_ms: u64,
     now_ms: u64,
-) -> Result<(), TvcError> {
+) -> Result<(u64, u64), TvcError> {
     let certificate = attestation
         .map_get(&CborKey::Text("certificate".into()))?
         .as_bytes()?;
@@ -330,7 +356,7 @@ fn verify_certificate_chain(
     cabundle: &[impl AsRef<[u8]>],
     attestation_ms: u64,
     now_ms: u64,
-) -> Result<(), TvcError> {
+) -> Result<(u64, u64), TvcError> {
     let root_der = pinned_root_der()?;
     verify_certificate_chain_against_root(leaf, cabundle, root_der, attestation_ms, now_ms)
 }
@@ -341,10 +367,11 @@ fn verify_certificate_chain_against_root(
     root_der: &[u8],
     attestation_ms: u64,
     now_ms: u64,
-) -> Result<(), TvcError> {
+) -> Result<(u64, u64), TvcError> {
     let root = Certificate::from_der(root_der).map_err(|_| unverified())?;
     assert_cert_valid_at(&root, now_ms)?;
     assert_cert_valid_at(&root, attestation_ms)?;
+    let root_bounds = cert_validity_bounds_ms(&root)?;
 
     let root_cert_der = CertificateDer::from(root_der);
     let anchor = anchor_from_trusted_cert(&root_cert_der).map_err(|_| unverified())?;
@@ -373,8 +400,28 @@ fn verify_certificate_chain_against_root(
             None,
             None,
         )
-        .map(|_| ())
+        .map(|_| root_bounds)
         .map_err(|_| unverified())
+}
+
+fn cert_validity_bounds_ms(cert: &Certificate) -> Result<(u64, u64), TvcError> {
+    let validity = &cert.tbs_certificate.validity;
+    let not_before = validity
+        .not_before
+        .to_system_time()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| unverified())?;
+    let not_after = validity
+        .not_after
+        .to_system_time()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| unverified())?;
+    let not_before_ms = u64::try_from(not_before.as_millis()).map_err(|_| unverified())?;
+    let not_after_ms = u64::try_from(not_after.as_millis()).map_err(|_| unverified())?;
+    if not_before_ms > not_after_ms {
+        return Err(unverified());
+    }
+    Ok((not_before_ms, not_after_ms))
 }
 
 fn assert_key_cert_sign_if_present(der: &[u8]) -> Result<(), TvcError> {

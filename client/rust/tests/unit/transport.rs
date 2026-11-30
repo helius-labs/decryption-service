@@ -91,50 +91,103 @@ fn does_not_follow_redirects_or_forward_api_keys() {
     ));
 }
 
-/// Negative (INV-28): maps non-2xx HTTP statuses per route (4xx to protocol errors, 5xx to
-/// Transport) and rejects invalid header characters in the API key before connecting.
+/// Negative (INV-28): maps non-2xx HTTP statuses per route (429 to RateLimited with parsed
+/// Retry-After, other 4xx to protocol errors, 5xx to Transport) and rejects invalid header
+/// characters in the API key before connecting.
 #[test]
 fn maps_http_error_statuses_and_rejects_malformed_api_key_headers() {
+    #[derive(Debug)]
+    enum Expected {
+        Protocol(ErrorCode),
+        RateLimited(Option<u64>),
+        Transport,
+    }
+
     let cases = [
         (
             "/v1/decryption/operations",
             400,
-            Some(ErrorCode::TurnkeyEvidenceInvalid),
+            None,
+            Expected::Protocol(ErrorCode::TurnkeyEvidenceInvalid),
         ),
         (
             "/v1/decryption/operations",
             429,
-            Some(ErrorCode::TurnkeyEvidenceInvalid),
+            Some("5"),
+            Expected::RateLimited(Some(5)),
         ),
-        ("/v1/ping", 400, Some(ErrorCode::BootProofUnverified)),
-        ("/v1/info", 404, Some(ErrorCode::DiscoveryUntrusted)),
-        ("/v1/decryption/operations", 503, None),
+        (
+            "/v1/decryption/operations",
+            429,
+            None,
+            Expected::RateLimited(None),
+        ),
+        (
+            "/v1/decryption/operations",
+            429,
+            Some("Wed, 21 Oct 2026 07:28:00 GMT"),
+            Expected::RateLimited(None),
+        ),
+        (
+            "/v1/decryption/operations",
+            429,
+            Some("+5"),
+            Expected::RateLimited(None),
+        ),
+        (
+            "/v1/ping",
+            400,
+            None,
+            Expected::Protocol(ErrorCode::BootProofUnverified),
+        ),
+        (
+            "/v1/info",
+            404,
+            None,
+            Expected::Protocol(ErrorCode::DiscoveryUntrusted),
+        ),
+        ("/v1/decryption/operations", 503, None, Expected::Transport),
     ];
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let expected_statuses: Vec<u16> = cases.iter().map(|(_, status, _)| *status).collect();
+    let server_cases: Vec<(u16, Option<&'static str>)> = cases
+        .iter()
+        .map(|(_, status, retry_after, _)| (*status, *retry_after))
+        .collect();
     let server = thread::spawn(move || {
-        for status in expected_statuses {
+        for (status, retry_after) in server_cases {
             let (mut stream, _) = listener.accept().unwrap();
             let mut req = [0u8; 1024];
             let _ = stream.read(&mut req);
-            let response =
-                format!("HTTP/1.1 {status} Err\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            let extra = retry_after
+                .map(|value| format!("Retry-After: {value}\r\n"))
+                .unwrap_or_default();
+            let response = format!(
+                "HTTP/1.1 {status} Err\r\n{extra}Connection: close\r\nContent-Length: 0\r\n\r\n"
+            );
             stream.write_all(response.as_bytes()).unwrap();
         }
     });
 
     let transport = ReqwestTransport::new().unwrap();
-    for (path, _status, expected_code) in cases {
+    for (path, _status, _retry_after, expected) in cases {
         let url = format!("http://{addr}{path}");
         let result = transport.post_with_api_key(&url, "test-key", "{}", 1024);
-        match expected_code {
-            Some(code) => assert!(
+        match expected {
+            Expected::Protocol(code) => assert!(
                 matches!(result, Err(ClientError::Protocol(ref err)) if err.code == code),
                 "expected {code:?} for {path}, got {result:?}"
             ),
-            None => assert!(
+            Expected::RateLimited(expected_secs) => {
+                let err = result.expect_err("expected RateLimited");
+                assert!(
+                    matches!(err, ClientError::RateLimited { retry_after_secs } if retry_after_secs == expected_secs),
+                    "expected RateLimited({expected_secs:?}) for {path}, got {err:?}"
+                );
+                assert_eq!(err.to_string(), "RateLimited");
+            }
+            Expected::Transport => assert!(
                 matches!(result, Err(ClientError::Transport)),
                 "expected Transport for 5xx on {path}, got {result:?}"
             ),
