@@ -185,7 +185,9 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // create_new(true) guarantees atomic 0600 creation (immune to symlink/TOCTOU
+    // races) and refuses to silently clobber an existing operator key or share.
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -194,12 +196,6 @@ fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     let mut file = opts
         .open(path)
         .with_context(|| format!("create secret file {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 0600 {}", path.display()))?;
-    }
     file.write_all(content.as_bytes())
         .with_context(|| format!("write {}", path.display()))?;
     file.sync_all()

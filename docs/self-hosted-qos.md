@@ -28,9 +28,11 @@ AWS Nitro sets `PCR3 = SHA384(0^48 || iam_role_arn)`.
 - Every Nitro host across all AZs (and multi-region DR) **must share one single
   global IAM role** (e.g., `arn:aws:iam::<account>:role/zolnet-<env>-qos-host`)
   so `PCR3` is identical across the fleet and `ExportKey` succeeds cross-AZ.
-- That IAM role requires **zero KMS permissions** — only SSM, CloudWatch Logs,
-  EC2 tag read (peer discovery), and read-only access to the immutable artifact
-  S3 bucket.
+- That IAM role requires **zero KMS permissions** — only CloudWatch Logs,
+  EC2 instance discovery (scoped to VPC + host SG + `QosFleet` tag),
+  Secrets Manager read for the two fleet bearer tokens, and read-only access to
+  the immutable artifact S3 bucket (`enable_ssm` is `false` by default and
+  opt-in for break-glass debugging only).
 - **Never delete/recreate or rename the role** without a planned `ReleasePolicy`
   `allowed_qos_identity_pcrs` transition (`PR #84`).
 
@@ -132,7 +134,7 @@ simultaneously (alerted immediately when `HealthyHostCount < 2`):
    `QuorumKeyProvisioned`, caches its verified `WireBootProof`, and flips
    `/health` to `200 OK`.
 3. **Remaining replicas join automatically** via `spr-qos-hostd auto-join`
-   (`systemd` `qos-auto-join.service`) using zero Shamir shares.
+   (`systemd` `zolana-qos-auto-join.service`) using zero Shamir shares.
 
 ---
 

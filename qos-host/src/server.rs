@@ -39,11 +39,16 @@ type InflightLookupMap = Arc<StdMutex<HashMap<String, InflightLookupRx>>>;
 struct InflightLookupGuard {
     map: InflightLookupMap,
     key: String,
+    rx: InflightLookupRx,
 }
 
 impl Drop for InflightLookupGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.map.lock() {
+        if let Ok(mut guard) = self.map.lock()
+            && guard
+                .get(&self.key)
+                .is_some_and(|existing| existing.same_channel(&self.rx))
+        {
             guard.remove(&self.key);
         }
     }
@@ -135,12 +140,25 @@ impl HostState {
         self.store.read().expect("store lock").active_key.is_some()
     }
 
+    fn clear_readiness(&self) {
+        let mut store = self.store.write().expect("store lock");
+        store.active_key = None;
+        store.local_identity = None;
+    }
+
     /// Synchronizes readiness with the enclave: auto-hydrates the verified live
-    /// Boot Proof once `QuorumKeyProvisioned`, or clears readiness on reset.
+    /// Boot Proof once `QuorumKeyProvisioned`, or clears readiness on reset or
+    /// unreachable enclave control socket.
     pub async fn sync_readiness(&self) -> Result<bool> {
-        let ProtocolMsg::StatusResponse(phase) =
-            self.control.send(ProtocolMsg::StatusRequest).await?
-        else {
+        let resp = match self.control.send(ProtocolMsg::StatusRequest).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.clear_readiness();
+                return Err(err);
+            }
+        };
+        let ProtocolMsg::StatusResponse(phase) = resp else {
+            self.clear_readiness();
             bail!("unexpected StatusResponse");
         };
         if matches!(phase, ProtocolPhase::QuorumKeyProvisioned) {
@@ -149,9 +167,7 @@ impl HostState {
             }
             Ok(true)
         } else {
-            let mut store = self.store.write().expect("store lock");
-            store.active_key = None;
-            store.local_identity = None;
+            self.clear_readiness();
             Ok(false)
         }
     }
@@ -166,6 +182,7 @@ impl HostState {
         } = &msg
         {
             validate_production_manifest(manifest_envelope)?;
+            self.clear_readiness();
         }
         self.control.send(msg).await
     }
@@ -269,41 +286,43 @@ impl HostState {
             Saturated,
         }
 
-        let action = {
-            let mut inflight = self.inflight_peer_lookups.lock().expect("inflight lock");
-            if let Some(existing_rx) = inflight.get(key_hex).cloned() {
-                LookupAction::Wait(existing_rx)
-            } else if inflight.len() >= MAX_INFLIGHT_PEER_LOOKUPS {
-                LookupAction::Saturated
-            } else {
-                let (tx, rx) = watch::channel(None);
-                inflight.insert(key_hex.to_owned(), rx);
-                LookupAction::Run(
-                    tx,
-                    InflightLookupGuard {
-                        map: Arc::clone(&self.inflight_peer_lookups),
-                        key: key_hex.to_owned(),
-                    },
-                )
+        let (tx, _guard) = loop {
+            if let Some(cached) = self.cached_boot_proof(key_hex) {
+                return Some(cached);
+            }
+            let action = {
+                let mut inflight = self.inflight_peer_lookups.lock().expect("inflight lock");
+                if let Some(existing_rx) = inflight.get(key_hex).cloned() {
+                    LookupAction::Wait(existing_rx)
+                } else if inflight.len() >= MAX_INFLIGHT_PEER_LOOKUPS {
+                    LookupAction::Saturated
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    inflight.insert(key_hex.to_owned(), rx.clone());
+                    LookupAction::Run(
+                        tx,
+                        InflightLookupGuard {
+                            map: Arc::clone(&self.inflight_peer_lookups),
+                            key: key_hex.to_owned(),
+                            rx,
+                        },
+                    )
+                }
+            };
+
+            match action {
+                LookupAction::Wait(mut rx) => {
+                    // If the leading caller was cancelled before publishing a result,
+                    // `wait_for` returns Err(RecvError); loop so this caller retries.
+                    if let Ok(answer) = rx.wait_for(|v| v.is_some()).await {
+                        return answer.clone().flatten();
+                    }
+                    continue;
+                }
+                LookupAction::Saturated => return None,
+                LookupAction::Run(tx, guard) => break (tx, guard),
             }
         };
-
-        let (tx, _guard) = match action {
-            LookupAction::Wait(mut rx) => {
-                return rx
-                    .wait_for(|v| v.is_some())
-                    .await
-                    .ok()
-                    .and_then(|v| v.clone().flatten());
-            }
-            LookupAction::Saturated => return None,
-            LookupAction::Run(tx, guard) => (tx, guard),
-        };
-
-        if let Some(cached) = self.cached_boot_proof(key_hex) {
-            let _ = tx.send(Some(Some(cached.clone())));
-            return Some(cached);
-        }
 
         let mut set = tokio::task::JoinSet::new();
         for peer in peers {
