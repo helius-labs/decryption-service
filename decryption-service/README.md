@@ -5,6 +5,6 @@ This process derives a viewing key and a nullifier key for a Solana address, ope
 Production callers reach it through the public Helius edge proxy. The [spec](../docs/spec.md) is that path and the trust assumptions. [Wire](../wire/README.md) is the byte layout.
 
 ```sh
-cargo test --locked -p spr-tvc-decryption-service
+cargo test --locked -p spr-decryption-service
 just decryption-e2e
 ```

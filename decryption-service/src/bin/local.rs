@@ -4,10 +4,10 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use clap::Parser;
-use spr_tvc_decryption_service::{local_unattested_service, serve, DEFAULT_BIND_PORT};
+use spr_decryption_service::{local_unattested_service, serve, DEFAULT_BIND_PORT};
 
 #[derive(Debug, Parser)]
-#[command(name = "spr-tvc-decryption-service-local")]
+#[command(name = "spr-decryption-service-local")]
 struct Cli {
     #[arg(long, default_value = "127.0.0.1")]
     host: IpAddr,

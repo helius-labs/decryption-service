@@ -6,15 +6,15 @@ use axum::response::IntoResponse;
 use p256::ecdsa::Signature;
 use qos_p256::encrypt::P256EncryptPublic;
 use qos_p256::P256Pair;
-use spr_tvc_wire::constants::{
+use spr_decryption_wire::constants::{
     API_VERSION, MAX_ENCRYPTED_RESPONSE_BYTES, SHA256_LEN, TVC_APP_PROOF_SCHEME,
 };
-use spr_tvc_wire::decryption_service::{
+use spr_decryption_wire::decryption_service::{
     jcs_serialize_service_result, ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
 };
-use spr_tvc_wire::digest::result_digest;
-use spr_tvc_wire::encoding::{jcs_serialize, parse_strict_canonical_value};
-use spr_tvc_wire::types::{
+use spr_decryption_wire::digest::result_digest;
+use spr_decryption_wire::encoding::{jcs_serialize, parse_strict_canonical_value};
+use spr_decryption_wire::types::{
     jcs_serialize_encrypted_response, parse_encrypted_request, AppProof, EncryptedResponse,
     OperationProofPayload, ServiceInfo,
 };

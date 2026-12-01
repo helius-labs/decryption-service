@@ -4,11 +4,11 @@
 mod support;
 
 use serde::Deserialize;
-use spr_tvc_wire::encoding::parse_strict_json;
-use spr_tvc_wire::release::PinnedReleaseAuthorities;
-use spr_tvc_wire::SignedReleasePolicy;
+use spr_decryption_wire::encoding::parse_strict_json;
+use spr_decryption_wire::release::PinnedReleaseAuthorities;
+use spr_decryption_wire::SignedReleasePolicy;
 
-use spr_tvc_client::{OperationsClient, OperationsConfig, ReqwestTransport};
+use spr_decryption_client::{OperationsClient, OperationsConfig, ReqwestTransport};
 
 use support::{one_note, replay, Key, Tape};
 

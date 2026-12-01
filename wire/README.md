@@ -14,9 +14,9 @@ X25519 coordinate `u`.
 
 | Domain | Payload |
 | --- | --- |
-| `SPR_TVC_DECRYPTION_SERVICE_REQUEST_V1` | `JCS(request)` with `operation.signature` omitted |
-| `SPR_TVC_RESULT_V1` | Encrypted result bytes |
-| `SPR_TVC_RELEASE_POLICY_V1` | `JCS(policy)` |
+| `SPR_DECRYPTION_SERVICE_REQUEST_V1` | `JCS(request)` with `operation.signature` omitted |
+| `SPR_DECRYPTION_SERVICE_RESULT_V1` | Encrypted result bytes |
+| `SPR_DECRYPTION_SERVICE_RELEASE_POLICY_V1` | `JCS(policy)` |
 
 ## QOS request and reply envelopes
 
@@ -57,7 +57,7 @@ The payload is `TSPP/decryption-service/decrypt/v1/<network>/<hex request digest
 An absent `grant` means `signer` is the owner. A present `grant` means `signer`
 is the grantee. The owner signs it locally, over
 `TSPP/decryption-service/view-grant/v1/<hex grant digest>`, where the digest is
-`H(SPR_TVC_VIEW_GRANT_V1, JCS(grant))` without `signature`. The signed fields
+`H(SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1, JCS(grant))` without `signature`. The signed fields
 are `owner`, `grantee`, `network`, `quorum_key_id`, `quorum_key_epoch`,
 `not_before_ms`, and `expiry_ms`. The enclave accepts the grant while its
 clock is inside `[not_before_ms, expiry_ms)` and that span is at most 30
@@ -69,7 +69,7 @@ The response contains `version`, `request_id`, `encrypted_result`, and
 (`SIGNATURE_SCHEME_EPHEMERAL_KEY_P256`), the replica's QOS `public_key`,
 `proof_payload` (a JCS string), and `signature`. The replica's ephemeral
 signing key signs the exact UTF-8 payload with P-256/SHA-256. The payload carries
-`type = spr.tvc.decryption_service.v1`, `version`, `request_id`,
+`type = spr.decryption_service.v1`, `version`, `request_id`,
 `request_digest`, `result_digest`, and `operation` (`ServicePublicKeys`
 or `ServiceDecrypt`). The SDK verifies the signature, replica attestation,
 and all bindings before opening the result. The HTTP request body and the
@@ -117,7 +117,7 @@ policy's validity window and revocation floor. See
 
 - `GET /v1/info` is for the release tool and the local testkit. A wallet does not read it.
 - `POST /v1/ping` takes `version` and `encrypted_challenge`. The decrypted
-  JSON has `type = spr.tvc.qos_ping.v1`, `version`, and a random 32-byte
+  JSON has `type = spr.decryption_service.qos_ping.v1`, `version`, and a random 32-byte
   `challenge`. The response contains `version` and an App Proof on the
   exact challenge JSON.
 - `GET /health` reports process readiness.

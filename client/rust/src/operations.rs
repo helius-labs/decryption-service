@@ -15,15 +15,17 @@ use crate::transport::Transport;
 use crate::{ClientError, OwnerSigner};
 use base64::Engine;
 use serde::Deserialize;
-use spr_keypair::ShieldedAddress;
-use spr_tvc_wire::constants::{QOS_P256_PUBLIC_LEN, SHA256_LEN};
-use spr_tvc_wire::decryption_service::{DecryptedOutputs, ServiceRequest, ViewGrant, ADDRESS_LEN};
-use spr_tvc_wire::encoding::{decode_lower_hex, parse_strict_json};
-use spr_tvc_wire::error::{ErrorCode, TvcError};
-use spr_tvc_wire::release::PinnedReleaseAuthorities;
-use spr_tvc_wire::types::{
+use spr_decryption_wire::constants::{QOS_P256_PUBLIC_LEN, SHA256_LEN};
+use spr_decryption_wire::decryption_service::{
+    DecryptedOutputs, ServiceRequest, ViewGrant, ADDRESS_LEN,
+};
+use spr_decryption_wire::encoding::{decode_lower_hex, parse_strict_json};
+use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::release::PinnedReleaseAuthorities;
+use spr_decryption_wire::types::{
     AppProof, DecryptItem, EncryptedResponse, Network, ReleasePolicy, SignedReleasePolicy,
 };
+use spr_keypair::ShieldedAddress;
 
 const BOOT_PROOF_SLACK: u64 = 512 * 1024;
 

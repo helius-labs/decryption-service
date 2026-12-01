@@ -22,7 +22,7 @@ Run from the repository root.
 
 ```sh
 just setup build-ts
-npx --yes pnpm@9.15.0 --filter spr-tvc-typescript-client-example example
+npx --yes pnpm@9.15.0 --filter decryption-service-typescript-client-example example
 ```
 
 The signer uses Turnkey raw Ed25519 signing for off-chain approvals and

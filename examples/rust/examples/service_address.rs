@@ -1,7 +1,7 @@
 //! The address a sender pays before the owner registers a shielded wallet.
 
-use spr_tvc_rust_example::{local_client, owner};
-use spr_tvc_wire::encoding::encode_lower_hex;
+use decryption_service_rust_example::{local_client, owner};
+use spr_decryption_wire::encoding::encode_lower_hex;
 
 fn main() {
     let client = local_client();

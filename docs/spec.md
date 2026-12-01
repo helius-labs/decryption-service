@@ -221,12 +221,12 @@ Two Ed25519 signatures. Each is a Solana off-chain message v0 with one signer, a
 
 ```mermaid
 flowchart TB
-  fields["grant fields, signature omitted"] --> gdigest["H of SPR_TVC_VIEW_GRANT_V1 and JCS"]
+  fields["grant fields, signature omitted"] --> gdigest["H of SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1 and JCS"]
   gdigest --> gmsg["off-chain message, view-grant/v1"]
   owner["owner key"] --> gsig["owner signature"]
   gmsg --> gsig
   gsig --> request["ServiceRequest, decrypt signature omitted"]
-  request --> rdigest["H of SPR_TVC_DECRYPTION_SERVICE_REQUEST_V1 and JCS"]
+  request --> rdigest["H of SPR_DECRYPTION_SERVICE_REQUEST_V1 and JCS"]
   rdigest --> rmsg["off-chain message, decrypt/v1 and the network"]
   grantee["grantee key"] --> rsig["grantee signature"]
   rmsg --> rsig
@@ -234,8 +234,8 @@ flowchart TB
 
 | Signature | Who | What it covers |
 | --- | --- | --- |
-| Grant | The owner | `owner`, `grantee`, `network`, `quorum_key_id`, `quorum_key_epoch`, `not_before_ms`, and `expiry_ms`. The digest is `H(SPR_TVC_VIEW_GRANT_V1, JCS(grant))` with `signature` removed. The message domain is `SHA256("TSPP/decryption-service/view-grant/v1")`. The payload is `TSPP/decryption-service/view-grant/v1/<hex digest>`. |
-| Decrypt | The grantee | Quorum key id and epoch, request id, ordered items, response public key, and the grant, including the owner's signature. The digest is `H(SPR_TVC_DECRYPTION_SERVICE_REQUEST_V1, JCS(request))` with the decrypt `signature` removed. The message domain is `SHA256("TSPP/decryption-service/decrypt/v1")`. The payload is `TSPP/decryption-service/decrypt/v1/<network>/<hex digest>`. |
+| Grant | The owner | `owner`, `grantee`, `network`, `quorum_key_id`, `quorum_key_epoch`, `not_before_ms`, and `expiry_ms`. The digest is `H(SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1, JCS(grant))` with `signature` removed. The message domain is `SHA256("TSPP/decryption-service/view-grant/v1")`. The payload is `TSPP/decryption-service/view-grant/v1/<hex digest>`. |
+| Decrypt | The grantee | Quorum key id and epoch, request id, ordered items, response public key, and the grant, including the owner's signature. The digest is `H(SPR_DECRYPTION_SERVICE_REQUEST_V1, JCS(request))` with the decrypt `signature` removed. The message domain is `SHA256("TSPP/decryption-service/decrypt/v1")`. The payload is `TSPP/decryption-service/decrypt/v1/<network>/<hex digest>`. |
 
 The owner's message names the owner. The grantee's message names the grantee and the network.
 

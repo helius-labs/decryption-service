@@ -3,7 +3,7 @@
 use std::io::Cursor;
 
 use serde_json::json;
-use spr_tvc_wire::types::Network;
+use spr_decryption_wire::types::Network;
 
 use crate::policy::DeploymentSummary;
 use crate::stage::{
@@ -14,7 +14,7 @@ use crate::stage::{
 
 #[test]
 fn image_tag_and_digest_are_bound_to_reviewed_commit() {
-    let repo = "ghcr.io/helius-labs/spr-tvc-decryption-service";
+    let repo = "ghcr.io/helius-labs/decryption-service";
     let commit = "a".repeat(40);
     let digest = "b".repeat(64);
     let tag = format!("{repo}:{}", &commit[..12]);
@@ -45,9 +45,9 @@ fn image_tag_and_digest_are_bound_to_reviewed_commit() {
         "verify",
         &format!("oci://{repo}@sha256:{digest}"),
         "--repo",
-        "helius-labs/spr-tvc",
+        "helius-labs/decryption-service",
         "--signer-workflow",
-        "helius-labs/spr-tvc/.github/workflows/publish-enclave-image.yml",
+        "helius-labs/decryption-service/.github/workflows/publish-enclave-image.yml",
         "--source-ref",
         "refs/heads/main",
         "--source-digest",
@@ -59,7 +59,7 @@ fn image_tag_and_digest_are_bound_to_reviewed_commit() {
 
 #[test]
 fn normalize_deployment_image_handles_tagged_and_canonical_digest_refs() {
-    let repo = "ghcr.io/helius-labs/spr-tvc-decryption-service";
+    let repo = "ghcr.io/helius-labs/decryption-service";
     let commit = "c".repeat(40);
     let digest = "d".repeat(64);
     let expected = format!("{repo}:{}@sha256:{digest}", &commit[..12]);
@@ -91,7 +91,7 @@ fn normalize_deployment_image_handles_tagged_and_canonical_digest_refs() {
 
 #[test]
 fn parse_repo_digest_requires_one_exact_repository_digest() {
-    let repo = "ghcr.io/helius-labs/spr-tvc-decryption-service";
+    let repo = "ghcr.io/helius-labs/decryption-service";
     let digest = "f".repeat(64);
     let ok = serde_json::to_vec(&vec![format!("{repo}@sha256:{digest}")]).unwrap();
     assert_eq!(parse_repo_digest(&ok, repo).unwrap(), digest);
@@ -163,7 +163,7 @@ fn candidate_nonce_confirmation_diff_and_rollback_hint_enforce_operator_gates() 
 
     let summary = |id: &str, nonce: u32, hash: &str| DeploymentSummary {
         deploy_id: id.into(),
-        container_url: format!("ghcr.io/helius-labs/spr-tvc-decryption-service@sha256:{hash}"),
+        container_url: format!("ghcr.io/helius-labs/decryption-service@sha256:{hash}"),
         qos_version: "0.12.1".into(),
         executable_digest: hash.into(),
         manifest_digest: "11".repeat(32),

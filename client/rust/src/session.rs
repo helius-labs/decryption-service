@@ -8,21 +8,23 @@ use qos_p256::encrypt::P256EncryptPair;
 use qos_p256::encrypt::P256EncryptPublic;
 use sha2::{Digest, Sha256};
 #[cfg(feature = "local-dev")]
-use spr_tvc_wire::constants::{API_VERSION, TVC_QOS_PING_PROOF_TYPE};
-use spr_tvc_wire::constants::{
+use spr_decryption_wire::constants::{API_VERSION, TVC_QOS_PING_PROOF_TYPE};
+use spr_decryption_wire::constants::{
     QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN, TVC_APP_PROOF_SCHEME,
 };
-use spr_tvc_wire::crypto::verify_p256_message;
+use spr_decryption_wire::crypto::verify_p256_message;
 #[cfg(feature = "local-dev")]
-use spr_tvc_wire::decryption_service::SERVICE_PROOF_TYPE;
+use spr_decryption_wire::decryption_service::SERVICE_PROOF_TYPE;
 #[cfg(feature = "local-dev")]
-use spr_tvc_wire::encoding::jcs_serialize;
-use spr_tvc_wire::encoding::{is_rfc8785, parse_strict_json};
-use spr_tvc_wire::error::{ErrorCode, TvcError};
-use spr_tvc_wire::release::{policy_signing_digest, MainnetTrust, PinnedReleaseAuthorities};
-use spr_tvc_wire::types::{AppProof, Network, OperationKind, ReleasePolicy, SignedReleasePolicy};
+use spr_decryption_wire::encoding::jcs_serialize;
+use spr_decryption_wire::encoding::{is_rfc8785, parse_strict_json};
+use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::release::{policy_signing_digest, MainnetTrust, PinnedReleaseAuthorities};
+use spr_decryption_wire::types::{
+    AppProof, Network, OperationKind, ReleasePolicy, SignedReleasePolicy,
+};
 #[cfg(feature = "local-dev")]
-use spr_tvc_wire::types::{QosPingChallenge, QosPingRequest, QosPingResponse, ServiceInfo};
+use spr_decryption_wire::types::{QosPingChallenge, QosPingRequest, QosPingResponse, ServiceInfo};
 use zeroize::Zeroizing;
 
 const MAX_VERIFIED_BOOT_CACHE_ENTRIES: usize = 64;
@@ -448,7 +450,7 @@ fn ephemeral_key(bytes: &[u8]) -> Result<[u8; QOS_P256_PUBLIC_LEN], TvcError> {
 
 #[cfg(feature = "local-dev")]
 fn parse_qos_ping_response(text: &str) -> Result<QosPingResponse, TvcError> {
-    spr_tvc_wire::encoding::parse_strict_json(text)
+    spr_decryption_wire::encoding::parse_strict_json(text)
 }
 
 pub(crate) fn response_keypair() -> (P256EncryptPair, Vec<u8>) {

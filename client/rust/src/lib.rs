@@ -31,20 +31,20 @@ pub use policy::{
     DynamicPolicyConfig, DEFAULT_POLICY_CACHE_TTL_MS, DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
 };
 pub use service::{DecryptionClient, Note, ServiceKeys, SignViewGrant};
-pub use spr_tvc_wire::constants::{
+pub use spr_decryption_wire::constants::{
     default_policy_url, DEFAULT_DEVNET_POLICY_URL, DEFAULT_MAINNET_POLICY_URL,
     DEFAULT_POLICY_CDN_ORIGIN,
 };
-pub use spr_tvc_wire::decryption_service::ViewGrant;
+pub use spr_decryption_wire::decryption_service::ViewGrant;
 pub use transport::{ReqwestTransport, Transport};
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use spr_tvc_wire::decryption_service::{ADDRESS_LEN, ED25519_SIGNATURE_LEN};
-use spr_tvc_wire::error::TvcError;
-use spr_tvc_wire::release::PinnedReleaseAuthorities;
-use spr_tvc_wire::Network;
-use spr_tvc_wire::SignedReleasePolicy;
+use spr_decryption_wire::decryption_service::{ADDRESS_LEN, ED25519_SIGNATURE_LEN};
+use spr_decryption_wire::error::TvcError;
+use spr_decryption_wire::release::PinnedReleaseAuthorities;
+use spr_decryption_wire::Network;
+use spr_decryption_wire::SignedReleasePolicy;
 
 use crate::session::ConnectConfig;
 

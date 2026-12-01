@@ -8,11 +8,11 @@ import { encodeLowerHex } from "./hex.js";
 import { canonicalizeJsonValue } from "./jcs.js";
 import type { DecryptItem, Network } from "./types.js";
 
-export const SERVICE_PROOF_TYPE = "spr.tvc.decryption_service.v1";
-const SERVICE_REQUEST_DIGEST_DOMAIN = "SPR_TVC_DECRYPTION_SERVICE_REQUEST_V1";
+export const SERVICE_PROOF_TYPE = "spr.decryption_service.v1";
+const SERVICE_REQUEST_DIGEST_DOMAIN = "SPR_DECRYPTION_SERVICE_REQUEST_V1";
 const DECRYPT_LABEL = "TSPP/decryption-service/decrypt/v1";
 const VIEW_GRANT_LABEL = "TSPP/decryption-service/view-grant/v1";
-const VIEW_GRANT_DIGEST_DOMAIN = "SPR_TVC_VIEW_GRANT_V1";
+const VIEW_GRANT_DIGEST_DOMAIN = "SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1";
 /** Longest accepted view-grant window. The enclave stores nothing, so expiry is the only revocation. */
 export const MAX_VIEW_GRANT_MS = 30n * 60n * 1000n;
 

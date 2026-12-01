@@ -2,17 +2,17 @@
   "algorithm": "sha256",
   "files": {
     "canonical-u64.json": "adf29d66e4dd4509698b0eb48d17da07130cbbb9249779cd85bf245291fa10ec",
-    "digests.json": "3b654b106c7c31402a0fa7288bdf0302ff9a2d334c1f9ef3088d1b449a96bf0d",
-    "discovery-binding.json": "cd75457376ed5526e2090e8df3b6afd8568644e442606904c2dbb9e21c435337",
-    "http-skeleton.json": "ea4a346b4cc25de7b4c5c691d40fcc84a8dbf0b15fff5b9dd0a4b1836c461f77",
+    "digests.json": "4d97104cd260d056ce40ade440c79dd6448b1f655df0c59b80ddedb970dd4d44",
+    "discovery-binding.json": "543830e0dbb1c15577e25c4692d44f46a05fcf27cc6c594262de64fa712f3dc1",
+    "http-skeleton.json": "3b1b963750080c3997f3945e7751c33063aae8e9df8cec69f285ec6f12f40955",
     "jcs-object-sort.json": "58d5e81815ffd1c39ec0cd3a3fda05ca50901875a13821ff05756f8f92a5783e",
     "json-reject.json": "3108301e4d4e0f648add6e0e9bc1b835b7ea1921ac24ff0b7f7e2a1cd5f79640",
-    "p256-signatures.json": "bd63af33f03a91c8507157f4f4c8ad8c1b7374db5d7fec547238d7a4e1332c6e",
+    "p256-signatures.json": "dd4ca4b508d49f6e3e5b8b4c85a1eb84d4dc9a1314c354e489031750636fd502",
     "page-limit.json": "d8c2754e4b543ad45b2b4825e6a75d122d1001ba4a94cc0b868084243ec84151",
-    "proof-payload-utf8.json": "bc7d9a8900531349636d080355fa1585eae0f44b32ac110e7fdbfaf94d2c04a6",
-    "qos-borsh-envelope.json": "aab2e45e9e745e985def39f8ce31a97b4c092e96690144bea4154fd8a4a3bccf",
-    "qos-negative.json": "74d215e4ad1c910ac65795924d298e6bd286aa55d50b84c1ed92aae409ad4984",
-    "qos-p256-public.json": "230e6543b4bb7206c8cdfdd24092d34a367665df149b1a9b7e568eb396cfb57c",
-    "signed-release-policy.json": "4b076a5fa9e907766dc3ab44ae0f6ec9ef0d75aa03289a86751b0c292b338a93"
+    "proof-payload-utf8.json": "546ae658e81b2ad97cbcb5cb6ab8131e3df4821c5a1e23813481cc57c92c9f9e",
+    "qos-borsh-envelope.json": "85ac11014446f6c16c22f02e81b5fdcd234718a7e30ac9349da5f3a7d484bf7e",
+    "qos-negative.json": "19bf5dcfe70b708c166fb2ae5246ca8f2d9e0f5361d95b7f2809ddc0de4e59de",
+    "qos-p256-public.json": "d484dd0f7552bba714064cf8c5ebeb936300d62ab46abc533286fac4b5cc4a1b",
+    "signed-release-policy.json": "e0409a510cedd5722aea055f59604db9c0518bd09b2cc2e59066cdeda8893ae5"
   }
 }

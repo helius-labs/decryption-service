@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use qos_core::protocol::services::boot::manifest::ManifestEnvelopeV2;
-use spr_tvc_wire::encoding::encode_lower_hex;
+use spr_decryption_wire::encoding::encode_lower_hex;
 
 use std::io;
 use std::sync::Arc;
@@ -55,7 +55,7 @@ fn load_with_nsm(
     clock_max_staleness: Duration,
 ) -> io::Result<Service> {
     let id = encode_lower_hex(&*qos_p256::bytes_os_rng::<16>());
-    let dir = std::env::temp_dir().join(format!("spr-tvc-qos-{id}"));
+    let dir = std::env::temp_dir().join(format!("decryption-service-qos-{id}"));
     fs::create_dir(&dir).unwrap();
     let dir = FixtureDir(dir);
     let path = |name: &str| dir.0.join(name.trim_start_matches('/'));
@@ -175,7 +175,7 @@ fn startup_rejects_debug_mode_and_a_pivot_environment() {
 #[test]
 fn launch_arguments_require_valid_network_and_bind_service_info() {
     use clap::Parser;
-    use spr_tvc_wire::types::Network;
+    use spr_decryption_wire::types::Network;
 
     #[derive(Parser)]
     struct TestCli {

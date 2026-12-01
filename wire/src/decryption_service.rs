@@ -14,14 +14,14 @@ use crate::encoding::{
 use crate::error::{ErrorCode, TvcError};
 use crate::types::{DecryptItem, Network, OperationKind};
 
-pub const SERVICE_PROOF_TYPE: &str = "spr.tvc.decryption_service.v1";
-pub const SERVICE_REQUEST_DIGEST_DOMAIN: &[u8] = b"SPR_TVC_DECRYPTION_SERVICE_REQUEST_V1";
+pub const SERVICE_PROOF_TYPE: &str = "spr.decryption_service.v1";
+pub const SERVICE_REQUEST_DIGEST_DOMAIN: &[u8] = b"SPR_DECRYPTION_SERVICE_REQUEST_V1";
 
 /// Label of the message that authorizes a `Decrypt`.
 pub const DECRYPT_LABEL: &str = "TSPP/decryption-service/decrypt/v1";
 /// Label of the message that authorizes a view grant.
 pub const VIEW_GRANT_LABEL: &str = "TSPP/decryption-service/view-grant/v1";
-pub const VIEW_GRANT_DIGEST_DOMAIN: &[u8] = b"SPR_TVC_VIEW_GRANT_V1";
+pub const VIEW_GRANT_DIGEST_DOMAIN: &[u8] = b"SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1";
 /// Longest accepted view-grant window. The enclave stores nothing, so expiry is the only revocation.
 pub const MAX_VIEW_GRANT_MS: u64 = 30 * 60 * 1000;
 
@@ -422,7 +422,7 @@ mod single_pass_tests {
             request_id: [0xdd; 32],
             encrypted_result: vec![0x01, 0x23, 0x45, 0xef],
             tvc_app_proof: AppProof {
-                scheme: "spr.tvc.app_proof.v1".to_owned(),
+                scheme: "spr.decryption_service.app_proof.v1".to_owned(),
                 public_key: vec![0x02; 33],
                 proof_payload: "{\"a\":\"b\",\"c\":1}".to_owned(),
                 signature: vec![0x99; 64],

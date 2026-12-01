@@ -3,12 +3,12 @@
 //! Set `SPR_E2E_ENDPOINT`, `HELIUS_API_KEY` or `API_KEY`, and
 //! `SPR_E2E_RELEASE_PIN` to the signed release JSON.
 
+use decryption_service_rust_example::{note_for, owner};
 use serde::Deserialize;
-use spr_tvc_client::{OperationsClient, OperationsConfig, ReqwestTransport};
-use spr_tvc_rust_example::{note_for, owner};
-use spr_tvc_wire::encoding::parse_strict_json;
-use spr_tvc_wire::release::PinnedReleaseAuthorities;
-use spr_tvc_wire::SignedReleasePolicy;
+use spr_decryption_client::{OperationsClient, OperationsConfig, ReqwestTransport};
+use spr_decryption_wire::encoding::parse_strict_json;
+use spr_decryption_wire::release::PinnedReleaseAuthorities;
+use spr_decryption_wire::SignedReleasePolicy;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

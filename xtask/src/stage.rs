@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use spr_tvc_wire::types::{Network, ServiceInfo};
+use spr_decryption_wire::types::{Network, ServiceInfo};
 
 use crate::policy::{
     check_live_info_matches_deployment, check_policy_accepts_deployment,
@@ -123,9 +123,9 @@ pub(crate) fn provenance_command(repository: &str, digest: &str, commit: &str) -
         "verify",
         &format!("oci://{repository}@sha256:{digest}"),
         "--repo",
-        "helius-labs/spr-tvc",
+        "helius-labs/decryption-service",
         "--signer-workflow",
-        "helius-labs/spr-tvc/.github/workflows/publish-enclave-image.yml",
+        "helius-labs/decryption-service/.github/workflows/publish-enclave-image.yml",
         "--source-ref",
         "refs/heads/main",
         "--source-digest",
@@ -416,7 +416,7 @@ fn reproduce_pivot_digest(commit: &str) -> Result<String> {
 
     let temp_image = TempDockerImage {
         tag: format!(
-            "spr-tvc-repro:{}-{}",
+            "decryption-service-repro:{}-{}",
             &commit[..SHORT_SHA_HEX_LEN],
             std::process::id()
         ),
@@ -551,7 +551,7 @@ impl ReleaseContext<'_> {
     fn load_verified_active_policy(
         &self,
         explicit_path: Option<&Path>,
-        mainnet_trust: Option<&spr_tvc_wire::release::MainnetTrust>,
+        mainnet_trust: Option<&spr_decryption_wire::release::MainnetTrust>,
     ) -> Result<Option<LoadedPolicy>> {
         let loaded = match explicit_path {
             Some(path) => Some(load_policy_file(path, self.network(), mainnet_trust)?),
@@ -944,7 +944,7 @@ impl ReleaseContext<'_> {
                     .args([
                         "test",
                         "-p",
-                        "spr-tvc-client",
+                        "spr-decryption-client",
                         "--test",
                         "hosted_operations",
                         "--locked",

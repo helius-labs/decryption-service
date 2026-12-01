@@ -9,27 +9,27 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::page::{page_encrypted_request_len, page_inner_json};
-use spr_tvc_wire::constants::{
+use spr_decryption_wire::constants::{
     API_VERSION, EMPTY_RECIPIENT_CIPHERTEXT_LEN, EXPECTED_TURNKEY_TRUST_ROOT_ID,
     MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES, NOTES_PER_SIGNATURE,
     QOS_ENVELOPE_OVERHEAD, QOS_P256_PUBLIC_LEN,
 };
-use spr_tvc_wire::crypto::{
+use spr_decryption_wire::crypto::{
     public_key_uncompressed, sign_p256_prehash, verify_p256_message, verify_p256_prehash,
 };
-use spr_tvc_wire::decryption_service::{
+use spr_decryption_wire::decryption_service::{
     NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
 };
-use spr_tvc_wire::digest::result_digest;
-use spr_tvc_wire::encoding::{
+use spr_decryption_wire::digest::result_digest;
+use spr_decryption_wire::encoding::{
     canonicalize_json_value, decode_lower_hex, encode_decimal_u64, encode_lower_hex, jcs_serialize,
 };
-use spr_tvc_wire::error::{ErrorCode, TvcError};
-use spr_tvc_wire::release::{
+use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::release::{
     sign_release_policy, verify_signed_release_policy, IdentityPcrs, PinnedReleaseAuthorities,
     ReleaseAuthorityKey,
 };
-use spr_tvc_wire::types::{
+use spr_decryption_wire::types::{
     HealthResponse, HealthStatus, ManifestSetMember, ManifestSetPolicy, Network, OperationKind,
     OperationProofPayload, ReleaseAuthoritySignature, ReleasePolicy, ServiceInfo,
     SignedReleasePolicy,
@@ -37,9 +37,9 @@ use spr_tvc_wire::types::{
 
 // The SDK reproduces this fixed envelope and qos_p256 decrypts it.
 const QOS_ENVELOPE: &str = concat!(
-    "26018fef8da4e29fc11c20a604b636d5d32d823641eeb4f10a7b82d2f73697528ceb5bd81854283a",
-    "026cbbdbb7131bb86f456f3234e8305d2edaa8a3471ac31871f96112ecb853433106bc1234260000",
-    "002963d43dc6083407842edd32a554cc57d136c5f7e32b55a54a3d031375dbd5ff17ebb7dc3378",
+    "b8eed57f215ff730803d234304155e35a882f0a6e145dee2c97429b1236cfa62107872a33c25537",
+    "cbf61930c324a75b0d7e0979d0df22fdb74b834294a0f69192f7704c41be1615225d4ee68452600",
+    "00005cd56a73bfd2a1f67113b8c52e2d69a9ead364f101fabe9d87a937b2d47204958014e7d39805",
 );
 
 const OPERATIONS: [OperationKind; 2] = [
@@ -166,9 +166,9 @@ struct Running {
 fn sample_running() -> Running {
     Running {
         release_id: "fixture-devnet".to_owned(),
-        manifest_digest: sha256_label("spr-tvc-test-manifest"),
-        executable_digest: sha256_label("spr-tvc-test-executable"),
-        security_domain_id: sha256_label("spr-tvc-test-security-domain"),
+        manifest_digest: sha256_label("decryption-service-test-manifest"),
+        executable_digest: sha256_label("decryption-service-test-executable"),
+        security_domain_id: sha256_label("decryption-service-test-security-domain"),
         quorum_key_id: "quorum-dev-1".to_owned(),
         quorum_key_epoch: 1,
     }
@@ -194,8 +194,8 @@ fn sample_info(quorum: Vec<u8>) -> ServiceInfo {
 }
 
 fn sample_manifest_set() -> ManifestSetPolicy {
-    let encrypt = authority_public(&sha256_label("spr-tvc-test-manifest-encrypt"));
-    let sign = authority_public(&sha256_label("spr-tvc-test-manifest-sign"));
+    let encrypt = authority_public(&sha256_label("decryption-service-test-manifest-encrypt"));
+    let sign = authority_public(&sha256_label("decryption-service-test-manifest-sign"));
     ManifestSetPolicy {
         threshold: 1,
         members: vec![ManifestSetMember {
@@ -247,14 +247,14 @@ fn authority_public(secret: &[u8; 32]) -> Vec<u8> {
 }
 
 /// Build the committed fixture set. File bodies are compact JSON objects.
-pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_tvc_wire::error::TvcError> {
-    let client_sk = sha256_label("spr-tvc-test-client-sk");
-    let encryption_sk = sha256_label("spr-tvc-test-encryption-sk");
-    let signing_sk = sha256_label("spr-tvc-test-signing-sk");
-    let ephemeral_sk = sha256_label("spr-tvc-test-ephemeral-sk");
-    let wrong_sk = sha256_label("spr-tvc-test-wrong-sk");
+pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_decryption_wire::error::TvcError> {
+    let client_sk = sha256_label("decryption-service-test-client-sk");
+    let encryption_sk = sha256_label("decryption-service-test-encryption-sk");
+    let signing_sk = sha256_label("decryption-service-test-signing-sk");
+    let ephemeral_sk = sha256_label("decryption-service-test-ephemeral-sk");
+    let wrong_sk = sha256_label("decryption-service-test-wrong-sk");
     let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&sha256_label("spr-tvc-test-nonce")[..12]);
+    nonce.copy_from_slice(&sha256_label("decryption-service-test-nonce")[..12]);
 
     let client_public = public_key_uncompressed(
         &SecretKey::from_slice(&client_sk)
@@ -295,7 +295,7 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_tvc_wire::error::
         ,
     );
 
-    let message = "spr-tvc-test-signature";
+    let message = "decryption-service-test-signature";
     let digest: [u8; 32] = Sha256::digest(message.as_bytes()).into();
     let raw_sig = sign_p256_prehash(&client_sk, &digest)?;
     verify_p256_prehash(&client_public, &digest, &raw_sig).expect("raw sig");
@@ -379,11 +379,12 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_tvc_wire::error::
         operation: OperationKind::ServiceDecrypt,
     };
     let proof_payload = jcs_serialize(&proof)?;
-    let proof_sig = spr_tvc_wire::crypto::sign_p256_message(&signing_sk, proof_payload.as_bytes())?;
+    let proof_sig =
+        spr_decryption_wire::crypto::sign_p256_message(&signing_sk, proof_payload.as_bytes())?;
     let high_s_sig = high_s_signature(&proof_sig);
     let non_jcs_payload = serde_json::to_string(&proof).unwrap();
     let non_jcs_sig =
-        spr_tvc_wire::crypto::sign_p256_message(&signing_sk, non_jcs_payload.as_bytes())?;
+        spr_decryption_wire::crypto::sign_p256_message(&signing_sk, non_jcs_payload.as_bytes())?;
     files.insert(
         "proof-payload-utf8.json".to_owned(),
         fixture_json(&json!({
@@ -432,9 +433,9 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_tvc_wire::error::
     );
     reject_double_hashed_signature(&client_public, &digest, &double_sig)?;
 
-    let authority_sk1 = sha256_label("spr-tvc-test-release-authority-1");
-    let authority_sk2 = sha256_label("spr-tvc-test-release-authority-2");
-    let authority_sk3 = sha256_label("spr-tvc-test-release-authority-3");
+    let authority_sk1 = sha256_label("decryption-service-test-release-authority-1");
+    let authority_sk2 = sha256_label("decryption-service-test-release-authority-2");
+    let authority_sk3 = sha256_label("decryption-service-test-release-authority-3");
     let policy = sample_policy(&info);
     let authorities = PinnedReleaseAuthorities {
         authority_set_id: "dev-release-1".to_owned(),
@@ -539,7 +540,7 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_tvc_wire::error::
             "authorities": authorities,
             "signed": signed,
             "two_pcrs_signed": two_pcrs_signed,
-            "policy_digest": encode_lower_hex(&spr_tvc_wire::release::policy_signing_digest(&policy)?),
+            "policy_digest": encode_lower_hex(&spr_decryption_wire::release::policy_signing_digest(&policy)?),
             "empty_signatures": verify(&unsigned, &authorities, Network::Devnet, 1_750_000_000_000),
             "empty_signatures_input": unsigned,
             "duplicate_key_id": verify(&duplicate, &authorities, Network::Devnet, 1_750_000_000_000),
@@ -582,7 +583,7 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_tvc_wire::error::
     }
     {
         let mut m = info.clone();
-        m.proof_type = "spr.tvc.other.v1".to_owned();
+        m.proof_type = "spr.decryption_service.other.v1".to_owned();
         binding_cases.push(("proof_type", m));
     }
     {
@@ -683,7 +684,7 @@ pub fn manifest_for(files: &BTreeMap<String, String>) -> Value {
     })
 }
 
-pub fn write_fixtures(dir: &Path) -> Result<(), spr_tvc_wire::error::TvcError> {
+pub fn write_fixtures(dir: &Path) -> Result<(), spr_decryption_wire::error::TvcError> {
     std::fs::create_dir_all(dir).expect("create fixtures dir");
     let files = fixture_files()?;
     let manifest = serde_json::to_string_pretty(&manifest_for(&files)).expect("manifest");
@@ -694,7 +695,7 @@ pub fn write_fixtures(dir: &Path) -> Result<(), spr_tvc_wire::error::TvcError> {
     Ok(())
 }
 
-pub fn verify_fixtures(dir: &Path) -> Result<(), spr_tvc_wire::error::TvcError> {
+pub fn verify_fixtures(dir: &Path) -> Result<(), spr_decryption_wire::error::TvcError> {
     let files = fixture_files()?;
     let committed_manifest: Value =
         serde_json::from_slice(&std::fs::read(dir.join("MANIFEST.json")).expect("read manifest"))

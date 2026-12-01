@@ -49,7 +49,7 @@
     "signatures": [
       {
         "keyId": "local-a3bff1d85778f146-authority-1",
-        "signature": "75fe74785fdda8850ce3975007529d356091e0918ade50b98cc3705591d277437b0695d233db0e3f982376216510385703c0dda3b643f87c74cda18b527f9588"
+        "signature": "437c53e217b630dd81879541643086a22b04a36758e47c9bfd3d24f4d7d6a63d55db311493351f3136f678ce1308b2d78333acf08da96c17219d1d2156ccc047"
       }
     ]
   },
@@ -59,7 +59,7 @@
     "keys": [
       {
         "keyId": "local-a3bff1d85778f146-authority-1",
-        "publicKey": "04954f4a306197662e746395a069bfdd07c7645241ef51590fd757e116d560ef98230028fe49ccde241fd8d63f699cae803a27a34cc7fa04e7be8f874cedc96491"
+        "publicKey": "045205ce0146e01a7e827859d0be78c1f1ab8e52078231dcbc32b28346ea2dab55fce6855a41344d78606a7e0f6b1d792f7c989a054449236db29e472977c386f1"
       }
     ],
     "minimumRevocationEpoch": "0"

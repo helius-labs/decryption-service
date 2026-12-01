@@ -1,9 +1,9 @@
 //! Shared loopback setup for the decryption-client examples.
 
 use ed25519_dalek::{Signer, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
+use spr_decryption_client::{ClientError, DecryptionClient, Note, OwnerSigner, ReqwestTransport};
+use spr_decryption_wire::DecryptLabel;
 use spr_keypair::{random_salt, ShieldedAddress, ViewingKey};
-use spr_tvc_client::{ClientError, DecryptionClient, Note, OwnerSigner, ReqwestTransport};
-use spr_tvc_wire::DecryptLabel;
 
 const DEMO_OWNER_SEED_BYTE: u8 = 7;
 

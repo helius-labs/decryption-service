@@ -8,8 +8,8 @@ use base64::Engine as _;
 use qos_nsm::nitro::unsafe_attestation_doc_from_der;
 use qos_nsm::types::{NsmRequest, NsmResponse};
 use qos_nsm::NsmProvider;
-use spr_tvc_wire::constants::{QOS_P256_PUBLIC_LEN, SHA256_LEN};
-use spr_tvc_wire::encoding::encode_lower_hex;
+use spr_decryption_wire::constants::{QOS_P256_PUBLIC_LEN, SHA256_LEN};
+use spr_decryption_wire::encoding::encode_lower_hex;
 
 /// Pre-serialized Boot Proof JSON (`{"awsAttestationDocB64":...,"ephemeralPublicKeyHex":...,"qosManifestEnvelopeB64":...}`)
 /// alongside the hypervisor-signed timestamp from the attestation document.

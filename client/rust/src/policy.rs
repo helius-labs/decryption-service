@@ -3,14 +3,14 @@
 
 use std::sync::Mutex;
 
-use spr_tvc_wire::constants::{default_policy_url, MAX_RELEASE_POLICY_BYTES, SHA256_LEN};
-use spr_tvc_wire::encoding::parse_strict_json;
-use spr_tvc_wire::error::{ErrorCode, TvcError};
-use spr_tvc_wire::release::{
+use spr_decryption_wire::constants::{default_policy_url, MAX_RELEASE_POLICY_BYTES, SHA256_LEN};
+use spr_decryption_wire::encoding::parse_strict_json;
+use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::release::{
     check_policy_monotonicity, policy_signing_digest, verify_signed_release_policy,
     verify_signed_release_policy_ignoring_expiry, MainnetTrust, PinnedReleaseAuthorities,
 };
-use spr_tvc_wire::types::{Network, ReleasePolicy, SignedReleasePolicy};
+use spr_decryption_wire::types::{Network, ReleasePolicy, SignedReleasePolicy};
 
 use crate::transport::Transport;
 use crate::ClientError;

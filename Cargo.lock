@@ -845,6 +845,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "decryption-service-rust-example"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "spr-decryption-client",
+ "spr-decryption-wire",
+ "spr-keypair",
+]
+
+[[package]]
 name = "defmt"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3346,6 +3357,76 @@ dependencies = [
 ]
 
 [[package]]
+name = "spr-decryption-client"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bs58",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "hex",
+ "hkdf",
+ "p256 0.14.0",
+ "p384",
+ "qos_core",
+ "qos_p256",
+ "reqwest",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "spr-decryption-wire",
+ "spr-keypair",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
+name = "spr-decryption-service"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "clap",
+ "criterion",
+ "ed25519-dalek",
+ "hex",
+ "hkdf",
+ "http-body-util",
+ "mimalloc",
+ "p256 0.14.0",
+ "qos_core",
+ "qos_nsm",
+ "qos_p256",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "solana-pubkey",
+ "spr-decryption-wire",
+ "spr-keypair",
+ "strum",
+ "tokio",
+ "tower",
+ "zeroize",
+]
+
+[[package]]
+name = "spr-decryption-wire"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "p256 0.14.0",
+ "qos_p256",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "spr-keypair",
+ "strum",
+ "zeroize",
+]
+
+[[package]]
 name = "spr-hasher"
 version = "0.8.0"
 source = "git+https://github.com/helius-labs/zolana.git?rev=c5297afa13e8bfb6edadf6408304ef3fc2f8c676#c5297afa13e8bfb6edadf6408304ef3fc2f8c676"
@@ -3380,87 +3461,6 @@ dependencies = [
  "spr-hasher",
  "thiserror 2.0.18",
  "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "spr-tvc-client"
-version = "0.1.0"
-dependencies = [
- "base64",
- "bs58",
- "ed25519-dalek",
- "getrandom 0.2.17",
- "hex",
- "hkdf",
- "p256 0.14.0",
- "p384",
- "qos_core",
- "qos_p256",
- "reqwest",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "spr-keypair",
- "spr-tvc-wire",
- "x509-cert",
- "zeroize",
-]
-
-[[package]]
-name = "spr-tvc-decryption-service"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64",
- "clap",
- "criterion",
- "ed25519-dalek",
- "hex",
- "hkdf",
- "http-body-util",
- "mimalloc",
- "p256 0.14.0",
- "qos_core",
- "qos_nsm",
- "qos_p256",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "solana-pubkey",
- "spr-keypair",
- "spr-tvc-wire",
- "strum",
- "tokio",
- "tower",
- "zeroize",
-]
-
-[[package]]
-name = "spr-tvc-rust-example"
-version = "0.0.0"
-dependencies = [
- "ed25519-dalek",
- "serde",
- "spr-keypair",
- "spr-tvc-client",
- "spr-tvc-wire",
-]
-
-[[package]]
-name = "spr-tvc-wire"
-version = "0.1.0"
-dependencies = [
- "hex",
- "p256 0.14.0",
- "qos_p256",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "spr-keypair",
- "strum",
  "zeroize",
 ]
 
@@ -4339,7 +4339,7 @@ dependencies = [
  "qos_p256",
  "serde",
  "serde_json",
- "spr-tvc-wire",
+ "spr-decryption-wire",
  "tempfile",
  "toml_edit",
  "wait-timeout",

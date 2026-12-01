@@ -6,5 +6,5 @@ These programs run against the loopback enclave from `just decryption-e2e`. The 
 
 ```sh
 just decryption-e2e
-pnpm --filter spr-tvc-typescript-sdk-example example examples/open_note.ts
+pnpm --filter decryption-service-typescript-sdk-example example examples/open_note.ts
 ```

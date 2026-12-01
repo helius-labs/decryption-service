@@ -1,6 +1,6 @@
 //! The owner opens two notes in one decrypt. The plaintexts stay in order.
 
-use spr_tvc_rust_example::{local_client, note_for, owner};
+use decryption_service_rust_example::{local_client, note_for, owner};
 
 fn main() {
     let client = local_client();

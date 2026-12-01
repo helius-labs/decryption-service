@@ -176,8 +176,10 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
     use qos_core::protocol::services::boot::manifest::{
         canonical_json_hash, VersionedManifestEnvelope,
     };
-    use spr_tvc_wire::constants::{API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID};
-    use spr_tvc_wire::types::{ManifestSetMember, ManifestSetPolicy, Network, ReleasePolicy};
+    use spr_decryption_wire::constants::{API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID};
+    use spr_decryption_wire::types::{
+        ManifestSetMember, ManifestSetPolicy, Network, ReleasePolicy,
+    };
 
     let bytes = include_bytes!(
         "../../../../decryption-service/tests/fixtures/qos-0.12.1-manifest-envelope.json"

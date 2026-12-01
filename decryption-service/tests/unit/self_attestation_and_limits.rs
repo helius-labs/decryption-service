@@ -17,13 +17,13 @@ use qos_nsm::mock::{MockNsm, MOCK_ATTESTATION_DOC_TIMESTAMP, MOCK_SECONDS_SINCE_
 use qos_nsm::types::{NsmErrorCode, NsmRequest, NsmResponse};
 use qos_nsm::{nitro, NsmProvider};
 use qos_p256::P256Pair;
-use spr_tvc_wire::constants::API_VERSION;
-use spr_tvc_wire::decryption_service::{
+use spr_decryption_wire::constants::API_VERSION;
+use spr_decryption_wire::decryption_service::{
     decrypt_message, service_request_digest, view_grant_digest, view_grant_message,
     ServiceOperation, ServiceRequest, ViewGrant,
 };
-use spr_tvc_wire::encoding::{encode_lower_hex, jcs_serialize, parse_strict_json};
-use spr_tvc_wire::types::EncryptedResponse;
+use spr_decryption_wire::encoding::{encode_lower_hex, jcs_serialize, parse_strict_json};
+use spr_decryption_wire::types::EncryptedResponse;
 use tower::ServiceExt as _;
 
 use crate::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS};
@@ -45,7 +45,7 @@ impl Drop for FixtureDir {
 
 fn attested_service(nsm: Arc<dyn NsmProvider>, max_staleness: Duration) -> Service {
     let id = encode_lower_hex(&*qos_p256::bytes_os_rng::<16>());
-    let dir = std::env::temp_dir().join(format!("spr-tvc-self-attest-{id}"));
+    let dir = std::env::temp_dir().join(format!("decryption-service-self-attest-{id}"));
     fs::create_dir(&dir).unwrap();
     let dir = FixtureDir(dir);
     let path = |name: &str| dir.0.join(name.trim_start_matches('/'));
