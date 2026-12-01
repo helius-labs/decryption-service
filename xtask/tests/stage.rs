@@ -199,6 +199,16 @@ fn parse_deployment_ready_fails_closed_on_non_ready_statuses() {
     assert!(is_retryable_tvc_error(
         &json!({"code": "api_error", "httpStatus": 500})
     ));
+    assert!(is_retryable_tvc_error(&json!({
+        "reason": "command_error",
+        "code": "command_error",
+        "message": "attestation document missing in provisioning details response"
+    })));
+    assert!(is_retryable_tvc_error(&json!({
+        "reason": "command_error",
+        "code": "command_error",
+        "message": "manifest envelope missing in provisioning details response"
+    })));
     assert!(!is_retryable_tvc_error(
         &json!({"code": "api_error", "httpStatus": 400})
     ));
@@ -206,6 +216,17 @@ fn parse_deployment_ready_fails_closed_on_non_ready_statuses() {
         &json!({"code": "unauthorized", "httpStatus": 401})
     ));
     assert!(!is_retryable_tvc_error(&json!({"code": "usage_error"})));
+    assert!(!is_retryable_tvc_error(&json!({
+        "reason": "command_error",
+        "code": "command_error",
+        "message": "attestation document did not match manifest expectations"
+    })));
+    assert!(!is_retryable_tvc_error(&json!({
+        "reason": "command_error",
+        "code": "command_error",
+        "message": "failed to parse attestation document"
+    })));
+    assert!(!is_retryable_tvc_error(&json!({"code": "command_error"})));
 }
 
 #[test]

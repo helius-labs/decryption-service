@@ -245,9 +245,12 @@ pub(crate) fn parse_manifest_approval_outcome(value: &Value) -> Result<(bool, Op
     }
 }
 
-/// Classifies a `tvc --message-format json` error object by its stable `code` field.
-/// Returns `true` only for transient conditions right after approval (not yet created/ready,
-/// network hiccups, or HTTP 5xx from the cluster).
+/// Classifies a `tvc --message-format json` error object for transient retryability right after
+/// manifest approval.
+///
+/// Retries `not_found`, `network_error`, HTTP 5xx `api_error`, and the `command_error` fallback
+/// `tvc deploy provision` emits while a newly approved enclave is still booting and has not yet
+/// published its attestation document or manifest envelope into provisioning details.
 pub(crate) fn is_retryable_tvc_error(value: &Value) -> bool {
     match value.get("code").and_then(Value::as_str) {
         Some("not_found" | "network_error") => true,
@@ -255,6 +258,16 @@ pub(crate) fn is_retryable_tvc_error(value: &Value) -> bool {
             .get("httpStatus")
             .and_then(Value::as_u64)
             .is_some_and(|status| status >= 500),
+        Some("command_error") => {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| {
+                    let lower = message.to_ascii_lowercase();
+                    lower.contains("attestation document missing in provisioning details")
+                        || lower.contains("manifest envelope missing in provisioning details")
+                })
+        }
         _ => false,
     }
 }
