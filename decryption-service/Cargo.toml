@@ -1,5 +1,5 @@
 [package]
-name = "spr-tvc-decryption-service"
+name = "spr-decryption-service"
 version = "0.1.0"
 description = "Attested decryption for Solana addresses without a registered private wallet"
 edition = "2021"
@@ -33,7 +33,7 @@ strum = { version = "=0.28.0", features = ["derive"] }
 tokio = { version = "=1.48.0", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 zeroize = "=1.9.0"
 spr-keypair.workspace = true
-spr-tvc-wire = { path = "../wire" }
+spr-decryption-wire = { path = "../wire" }
 
 [dev-dependencies]
 criterion = { version = "=0.5.1", default-features = false, features = ["cargo_bench_support"] }
@@ -48,10 +48,10 @@ harness = false
 required-features = ["bench"]
 
 [[bin]]
-name = "spr-tvc-decryption-service"
+name = "spr-decryption-service"
 path = "src/main.rs"
 
 [[bin]]
-name = "spr-tvc-decryption-service-local"
+name = "spr-decryption-service-local"
 path = "src/bin/local.rs"
 required-features = ["local-dev"]

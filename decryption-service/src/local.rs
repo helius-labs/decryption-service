@@ -3,9 +3,9 @@
 
 use qos_p256::P256Pair;
 use serde::Deserialize;
-use spr_tvc_wire::digest::sha256;
-use spr_tvc_wire::encoding::{decode_lower_hex_array, encode_lower_hex};
-use spr_tvc_wire::types::Network;
+use spr_decryption_wire::digest::sha256;
+use spr_decryption_wire::encoding::{decode_lower_hex_array, encode_lower_hex};
+use spr_decryption_wire::types::Network;
 
 use crate::{Release, Service};
 

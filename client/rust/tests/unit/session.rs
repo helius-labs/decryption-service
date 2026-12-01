@@ -3,9 +3,9 @@
 
 use p256::ecdsa::SigningKey;
 use qos_p256::encrypt::{P256EncryptPair, P256EncryptPublic};
-use spr_tvc_wire::constants::{API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID};
-use spr_tvc_wire::release::{sign_release_policy, ReleaseAuthorityKey};
-use spr_tvc_wire::types::{ManifestSetMember, ManifestSetPolicy, ReleaseAuthoritySignature};
+use spr_decryption_wire::constants::{API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID};
+use spr_decryption_wire::release::{sign_release_policy, ReleaseAuthorityKey};
+use spr_decryption_wire::types::{ManifestSetMember, ManifestSetPolicy, ReleaseAuthoritySignature};
 
 use super::*;
 
@@ -37,7 +37,7 @@ fn mainnet_fixture() -> (SignedReleasePolicy, PinnedReleaseAuthorities, MainnetT
         .as_bytes()
         .to_vec();
     let quorum = [p1.as_slice(), p2.as_slice()].concat();
-    let pcrs = spr_tvc_wire::IdentityPcrs {
+    let pcrs = spr_decryption_wire::IdentityPcrs {
         pcr0: [1; 48],
         pcr1: [2; 48],
         pcr2: [3; 48],
@@ -149,8 +149,8 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     );
 
     let mut above_safe_int = signed.clone();
-    above_safe_int.policy.valid_from_ms = spr_tvc_wire::constants::MAX_SAFE_INTEGER;
-    above_safe_int.policy.expires_at_ms = spr_tvc_wire::constants::MAX_SAFE_INTEGER + 1;
+    above_safe_int.policy.valid_from_ms = spr_decryption_wire::constants::MAX_SAFE_INTEGER;
+    above_safe_int.policy.expires_at_ms = spr_decryption_wire::constants::MAX_SAFE_INTEGER + 1;
     assert_eq!(
         bind_mainnet_release(&above_safe_int, &authorities, Some(&trust))
             .unwrap_err()
@@ -228,8 +228,8 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use spr_tvc_wire::constants::MAX_CLOCK_SKEW_MS;
-    use spr_tvc_wire::crypto::sign_p256_message;
+    use spr_decryption_wire::constants::MAX_CLOCK_SKEW_MS;
+    use spr_decryption_wire::crypto::sign_p256_message;
 
     thread_local! {
         static CACHE_CLOCK_MS: Cell<u64> = const { Cell::new(1_700_000_600_000) };

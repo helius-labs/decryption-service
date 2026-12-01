@@ -9,15 +9,15 @@ use ed25519_dalek::Signer;
 use p256::ecdsa::SigningKey;
 use qos_p256::encrypt::P256EncryptPair;
 use serde_json::{json, Value};
-use spr_tvc_wire::constants::{API_VERSION, TVC_APP_PROOF_SCHEME};
-use spr_tvc_wire::crypto::sign_p256_message;
-use spr_tvc_wire::decryption_service::{
+use spr_decryption_wire::constants::{API_VERSION, TVC_APP_PROOF_SCHEME};
+use spr_decryption_wire::crypto::sign_p256_message;
+use spr_decryption_wire::decryption_service::{
     parse_service_request, view_grant_digest, view_grant_message, MAX_VIEW_GRANT_MS,
     SERVICE_PROOF_TYPE,
 };
-use spr_tvc_wire::encoding::{canonicalize_json_value, encode_lower_hex, parse_strict_json};
-use spr_tvc_wire::error::ErrorCode;
-use spr_tvc_wire::types::{EncryptedRequest, ManifestSetPolicy, Network, ReleasePolicy};
+use spr_decryption_wire::encoding::{canonicalize_json_value, encode_lower_hex, parse_strict_json};
+use spr_decryption_wire::error::ErrorCode;
+use spr_decryption_wire::types::{EncryptedRequest, ManifestSetPolicy, Network, ReleasePolicy};
 
 use super::*;
 
@@ -50,7 +50,7 @@ fn policy() -> ReleasePolicy {
             members: Vec::new(),
         },
         minimum_manifest_nonce: 0,
-        allowed_qos_identity_pcrs: vec![spr_tvc_wire::IdentityPcrs {
+        allowed_qos_identity_pcrs: vec![spr_decryption_wire::IdentityPcrs {
             pcr0: [0; 48],
             pcr1: [0; 48],
             pcr2: [0; 48],
@@ -590,7 +590,7 @@ fn note_with_payload(tag: u8, len: usize) -> Note {
         ephemeral_viewing_public_key: [2u8; X25519_PUBLIC_KEY_LEN],
         salt: vec![3u8; 16],
         slot_index: u64::from(tag),
-        label: spr_tvc_wire::DecryptLabel::Transfer,
+        label: spr_decryption_wire::DecryptLabel::Transfer,
     }
 }
 

@@ -6,5 +6,5 @@ These programs run against the loopback enclave from `just decryption-e2e`. The 
 
 ```sh
 just decryption-e2e
-cargo run -p spr-tvc-rust-example --example open_note
+cargo run -p decryption-service-rust-example --example open_note
 ```

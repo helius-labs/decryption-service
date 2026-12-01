@@ -1,5 +1,5 @@
 {
-  "name": "spr-tvc-workspace",
+  "name": "decryption-service-workspace",
   "private": true,
   "type": "module",
   "version": "0.0.0",
@@ -16,8 +16,8 @@
     "test:ts": "pnpm --filter @heliuslabs/spr-decryption-service test",
     "typecheck:ts": "pnpm --filter @heliuslabs/spr-decryption-service typecheck",
     "ci:ts": "pnpm lint:ts && pnpm typecheck:ts && pnpm test:ts && pnpm build:ts && tsc -p xtask && pnpm typecheck:examples && pnpm test:examples",
-    "typecheck:examples": "pnpm --filter spr-tvc-typescript-client-example --filter spr-tvc-typescript-sdk-example typecheck",
-    "test:examples": "pnpm --filter spr-tvc-typescript-client-example test"
+    "typecheck:examples": "pnpm --filter decryption-service-typescript-client-example --filter decryption-service-typescript-sdk-example typecheck",
+    "test:examples": "pnpm --filter decryption-service-typescript-client-example test"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

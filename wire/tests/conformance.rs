@@ -6,24 +6,26 @@ use std::sync::OnceLock;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::SecretKey;
 use sha2::{Digest, Sha256};
-use spr_tvc_wire::constants::{
+use spr_decryption_wire::constants::{
     default_policy_url, API_VERSION, DEFAULT_DEVNET_POLICY_URL, DEFAULT_MAINNET_POLICY_URL,
     DEFAULT_POLICY_CDN_ORIGIN,
 };
-use spr_tvc_wire::crypto::{parse_uncompressed_sec1, sign_p256_prehash, verify_p256_prehash};
-use spr_tvc_wire::encoding::{
+use spr_decryption_wire::crypto::{
+    parse_uncompressed_sec1, sign_p256_prehash, verify_p256_prehash,
+};
+use spr_decryption_wire::encoding::{
     canonicalize_json_str, decode_decimal_u64, decode_lower_hex, parse_strict_json,
 };
-use spr_tvc_wire::error::ErrorCode;
+use spr_decryption_wire::error::ErrorCode;
 mod fixtures;
 mod page;
 
 use fixtures::{
     bind_discovery_to_policy, reject_double_hashed_signature, verify_fixtures, write_fixtures,
 };
-use spr_tvc_wire::release::{check_policy_monotonicity, verify_signed_release_policy};
-use spr_tvc_wire::types::{HealthResponse, Network, ServiceInfo};
-use spr_tvc_wire::{PinnedReleaseAuthorities, ReleasePolicy, SignedReleasePolicy};
+use spr_decryption_wire::release::{check_policy_monotonicity, verify_signed_release_policy};
+use spr_decryption_wire::types::{HealthResponse, Network, ServiceInfo};
+use spr_decryption_wire::{PinnedReleaseAuthorities, ReleasePolicy, SignedReleasePolicy};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures")
@@ -148,7 +150,7 @@ fn uppercase_hex_is_rejected() {
 
 #[test]
 fn sign_prehash_is_stable_for_test_scalar() {
-    let sk = Sha256::digest(b"spr-tvc-test-client-sk");
+    let sk = Sha256::digest(b"decryption-service-test-client-sk");
     let digest = Sha256::digest(b"digest");
     let a = sign_p256_prehash(&sk.into(), &digest.into()).unwrap();
     let b = sign_p256_prehash(&sk.into(), &digest.into()).unwrap();

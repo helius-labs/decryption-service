@@ -205,7 +205,7 @@ impl Credentials {
             (TVC_ORG, self.organization_id.as_str()),
             (TVC_PUBLIC, self.public_key.as_str()),
             (TVC_PRIVATE, self.private_key.as_str()),
-            ("SPR_TVC_API_BASE_URL", &self.api_base_url),
+            ("DECRYPTION_SERVICE_API_BASE_URL", &self.api_base_url),
         ]);
         command
     }

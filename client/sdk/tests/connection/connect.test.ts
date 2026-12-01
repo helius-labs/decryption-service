@@ -150,7 +150,7 @@ function connectFixture() {
     supported_operations: ["ServicePublicKeys", "ServiceDecrypt"],
     max_encrypted_request_bytes: String(MAX_ENCRYPTED_REQUEST_BYTES),
     max_encrypted_response_bytes: String(MAX_ENCRYPTED_REQUEST_BYTES),
-    proof_type: "spr.tvc.decryption_service.v1",
+    proof_type: "spr.decryption_service.v1",
   };
   const bootProof = {
     ephemeralPublicKeyHex: ephemeralPublicKey,

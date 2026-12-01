@@ -2,14 +2,14 @@
 //! discovery has to match the shared testkit fixture.
 
 use serde::Deserialize;
-use spr_tvc_wire::constants::{
+use spr_decryption_wire::constants::{
     API_VERSION, QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, SHA384_LEN,
 };
-use spr_tvc_wire::decryption_service::SERVICE_PROOF_TYPE;
-use spr_tvc_wire::digest::sha256;
-use spr_tvc_wire::encoding::{decode_lower_hex, parse_strict_json};
-use spr_tvc_wire::error::{ErrorCode, TvcError};
-use spr_tvc_wire::types::{
+use spr_decryption_wire::decryption_service::SERVICE_PROOF_TYPE;
+use spr_decryption_wire::digest::sha256;
+use spr_decryption_wire::encoding::{decode_lower_hex, parse_strict_json};
+use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::types::{
     ManifestSetMember, ManifestSetPolicy, Network, OperationKind, ReleasePolicy, ServiceInfo,
     SignedReleasePolicy,
 };

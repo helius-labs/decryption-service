@@ -1,10 +1,10 @@
 //! Enclave HTTP surface (/health, /v1/info, /v1/ping) and body ceiling tests (INV-07, INV-08).
 
 use axum::http::StatusCode;
-use spr_tvc_wire::constants::{QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN};
-use spr_tvc_wire::crypto::verify_p256_message;
-use spr_tvc_wire::encoding::{jcs_serialize, parse_strict_json};
-use spr_tvc_wire::types::{QosPingChallenge, QosPingRequest};
+use spr_decryption_wire::constants::{QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN};
+use spr_decryption_wire::crypto::verify_p256_message;
+use spr_decryption_wire::encoding::{jcs_serialize, parse_strict_json};
+use spr_decryption_wire::types::{QosPingChallenge, QosPingRequest};
 use tower::ServiceExt as _;
 
 use std::sync::Arc;
@@ -14,10 +14,10 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::Request;
 use axum::Router;
 use qos_p256::P256Pair;
-use spr_tvc_wire::constants::{
+use spr_decryption_wire::constants::{
     API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, TVC_APP_PROOF_SCHEME, TVC_QOS_PING_PROOF_TYPE,
 };
-use spr_tvc_wire::types::{QosPingResponse, ServiceInfo};
+use spr_decryption_wire::types::{QosPingResponse, ServiceInfo};
 
 use crate::service::{router, Service};
 use crate::tests::testing;

@@ -4,10 +4,10 @@ use crate::types::Network;
 
 pub const API_VERSION: u8 = 1;
 pub const TVC_APP_PROOF_SCHEME: &str = "SIGNATURE_SCHEME_EPHEMERAL_KEY_P256";
-pub const TVC_QOS_PING_PROOF_TYPE: &str = "spr.tvc.qos_ping.v1";
+pub const TVC_QOS_PING_PROOF_TYPE: &str = "spr.decryption_service.qos_ping.v1";
 pub const EXPECTED_TURNKEY_TRUST_ROOT_ID: &str = "aws-nitro-root-g1";
-pub const RESULT_DIGEST_DOMAIN: &[u8] = b"SPR_TVC_RESULT_V1";
-pub const RELEASE_POLICY_DOMAIN: &[u8] = b"SPR_TVC_RELEASE_POLICY_V1";
+pub const RESULT_DIGEST_DOMAIN: &[u8] = b"SPR_DECRYPTION_SERVICE_RESULT_V1";
+pub const RELEASE_POLICY_DOMAIN: &[u8] = b"SPR_DECRYPTION_SERVICE_RELEASE_POLICY_V1";
 
 /// Default public CloudFront CDN origin serving signed decryption-service release
 /// policies (backed by `s3://zolana-proving-keys/decryption-policy/` in `zolana-infra`).

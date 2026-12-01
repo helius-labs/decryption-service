@@ -1,5 +1,5 @@
 [package]
-name = "spr-tvc-wire"
+name = "spr-decryption-wire"
 version = "0.1.0"
 description = "Shared wire types for attested Solana Privacy Rings decryption"
 edition.workspace = true

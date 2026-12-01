@@ -73,7 +73,7 @@ fn the_request_digest_covers_everything_but_the_signature() {
     // The TypeScript client checks the same vector.
     assert_eq!(
         encode_lower_hex(&digest),
-        "fa1fd1749eed328af9f1192dd515323ad3af23a9768a7b3ebc92f05b16a92a5b"
+        "faf444007002b7bd31641484f9b07ebc4447d7f78e9e6c5a2f8e5f4f5a033225"
     );
     assert_eq!(
         digest,

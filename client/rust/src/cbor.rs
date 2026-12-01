@@ -4,7 +4,7 @@
 //! accepts only the definite-length subset NSM emits, plus the one indefinite
 //! root map a real attestation document uses. Shortest-form arguments only.
 
-use spr_tvc_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::error::{ErrorCode, TvcError};
 
 const MAJOR_SHIFT: u8 = 5;
 const ADDITIONAL_MASK: u8 = 0x1f;

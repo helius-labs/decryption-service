@@ -2,14 +2,16 @@
 //! the enclave binary does not enable.
 
 use qos_p256::P256Pair;
+use spr_decryption_wire::body_limit::max_inner_len;
+use spr_decryption_wire::constants::{API_VERSION, QOS_ENVELOPE_OVERHEAD, SEC1_UNCOMPRESSED_LEN};
+use spr_decryption_wire::decryption_service::{ServiceOperation, X25519_PUBLIC_KEY_LEN};
+use spr_decryption_wire::encoding::jcs_serialize;
+use spr_decryption_wire::types::{
+    DecryptItem, DecryptLabel, EncryptedRequest, Network, ServiceInfo,
+};
 use spr_keypair::constants::SALT_LEN;
 use spr_keypair::viewing_key::Salt;
 use spr_keypair::ViewingKey;
-use spr_tvc_wire::body_limit::max_inner_len;
-use spr_tvc_wire::constants::{API_VERSION, QOS_ENVELOPE_OVERHEAD, SEC1_UNCOMPRESSED_LEN};
-use spr_tvc_wire::decryption_service::{ServiceOperation, X25519_PUBLIC_KEY_LEN};
-use spr_tvc_wire::encoding::jcs_serialize;
-use spr_tvc_wire::types::{DecryptItem, DecryptLabel, EncryptedRequest, Network, ServiceInfo};
 
 use crate::cipher::open_ciphertexts;
 use crate::request::open_envelope_canonical;
@@ -35,7 +37,7 @@ impl TransferBatch {
             salt: salt.to_vec(),
             slot_index: 0,
             label: DecryptLabel::Transfer,
-            kdf: spr_tvc_wire::KdfMode::HkdfSha256Ctr,
+            kdf: spr_decryption_wire::KdfMode::HkdfSha256Ctr,
         };
         Self {
             viewing,
@@ -60,7 +62,7 @@ pub struct MaxEnvelope {
 impl MaxEnvelope {
     pub fn page() -> Self {
         let quorum = P256Pair::from_master_seed(&[7; 32].into()).expect("bench quorum");
-        let mut request = spr_tvc_wire::decryption_service::ServiceRequest {
+        let mut request = spr_decryption_wire::decryption_service::ServiceRequest {
             version: API_VERSION,
             request_id: [0; 32],
             quorum_key_id: String::new(),
@@ -76,7 +78,7 @@ impl MaxEnvelope {
                     salt: vec![0; SALT_LEN],
                     slot_index: 0,
                     label: DecryptLabel::Transfer,
-                    kdf: spr_tvc_wire::KdfMode::HkdfSha256Ctr,
+                    kdf: spr_decryption_wire::KdfMode::HkdfSha256Ctr,
                 }],
             },
         };

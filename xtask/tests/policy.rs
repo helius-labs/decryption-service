@@ -3,13 +3,13 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use p256::ecdsa::SigningKey;
 use serde_json::{json, Value};
-use spr_tvc_wire::constants::EXPECTED_TURNKEY_TRUST_ROOT_ID;
-use spr_tvc_wire::crypto::public_key_uncompressed;
-use spr_tvc_wire::release::{
+use spr_decryption_wire::constants::EXPECTED_TURNKEY_TRUST_ROOT_ID;
+use spr_decryption_wire::crypto::public_key_uncompressed;
+use spr_decryption_wire::release::{
     verify_signed_release_policy, IdentityPcrs, MainnetTrust, PinnedReleaseAuthorities,
     ReleaseAuthorityKey,
 };
-use spr_tvc_wire::types::{ManifestSetMember, ManifestSetPolicy, Network};
+use spr_decryption_wire::types::{ManifestSetMember, ManifestSetPolicy, Network};
 
 use crate::policy::{
     assemble_signed_policy, build_policy_proposal, check_policy_accepts_deployment, devnet_sign,
@@ -94,7 +94,7 @@ fn sample_approved(quorum_public_key: Vec<u8>, nonce: u32) -> Approved {
         qos_version: "0.12.1".into(),
         pivot_args: vec![],
         container_url: format!(
-            "ghcr.io/helius-labs/spr-tvc-decryption-service@sha256:{}",
+            "ghcr.io/helius-labs/decryption-service@sha256:{}",
             "aa".repeat(32)
         ),
         release_id: "0123456789ab".into(),

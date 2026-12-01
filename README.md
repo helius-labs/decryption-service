@@ -1,4 +1,4 @@
-# spr-tvc
+# decryption-service
 
 A sender can pay a Solana address before its owner has a shielded wallet. The decryption enclave holds a viewing key for that address. The owner signs each batch. The enclave returns the plaintexts sealed to a key the owner's wallet just created.
 

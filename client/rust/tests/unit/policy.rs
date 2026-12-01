@@ -5,15 +5,15 @@
 use std::cell::{Cell, RefCell};
 
 use p256::ecdsa::SigningKey;
-use spr_tvc_wire::constants::{
+use spr_decryption_wire::constants::{
     API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_RELEASE_POLICY_BYTES, SHA384_LEN,
 };
-use spr_tvc_wire::encoding::jcs_serialize;
-use spr_tvc_wire::error::ErrorCode;
-use spr_tvc_wire::release::{
+use spr_decryption_wire::encoding::jcs_serialize;
+use spr_decryption_wire::error::ErrorCode;
+use spr_decryption_wire::release::{
     sign_release_policy, IdentityPcrs, MainnetTrust, PinnedReleaseAuthorities, ReleaseAuthorityKey,
 };
-use spr_tvc_wire::types::{
+use spr_decryption_wire::types::{
     ManifestSetMember, ManifestSetPolicy, Network, OperationKind, ReleaseAuthoritySignature,
     ReleasePolicy, SignedReleasePolicy,
 };
@@ -601,7 +601,10 @@ fn cdn_429_rate_limit_falls_back_to_unexpired_policy_and_fails_closed_at_expiry(
 fn dynamic_policy_for_network_uses_valid_canonical_cdn_urls() {
     for network in [Network::Devnet, Network::Mainnet] {
         let cfg = DynamicPolicyConfig::for_network(network);
-        assert_eq!(cfg.policy_url, spr_tvc_wire::default_policy_url(network));
+        assert_eq!(
+            cfg.policy_url,
+            spr_decryption_wire::default_policy_url(network)
+        );
         require_https_policy_url(&cfg.policy_url).unwrap();
     }
 }

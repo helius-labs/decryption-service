@@ -1,6 +1,6 @@
 //! A spend that has not opened notes fetches the nullifier secret once.
 
-use spr_tvc_rust_example::{local_client, owner};
+use decryption_service_rust_example::{local_client, owner};
 
 fn main() {
     let client = local_client();

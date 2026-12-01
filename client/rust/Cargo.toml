@@ -1,5 +1,5 @@
 [package]
-name = "spr-tvc-client"
+name = "spr-decryption-client"
 version = "0.1.0"
 description = "Attested client for the SPR decryption service"
 edition.workspace = true
@@ -17,7 +17,7 @@ qos_p256.workspace = true
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.150"
 spr-keypair.workspace = true
-spr-tvc-wire = { path = "../../wire" }
+spr-decryption-wire = { path = "../../wire" }
 
 [dependencies]
 base64 = { version = "=0.22.1" }
@@ -34,7 +34,7 @@ rustls-webpki = { version = "=0.103.17", default-features = false, features = ["
 serde = { version = "=1.0.228", features = ["derive"] }
 sha2 = { version = "=0.10.9" }
 spr-keypair.workspace = true
-spr-tvc-wire = { path = "../../wire" }
+spr-decryption-wire = { path = "../../wire" }
 x509-cert = { version = "=0.2.5", default-features = false, features = ["pem", "std"] }
 zeroize = { version = "=1.9.0", features = ["zeroize_derive"] }
 

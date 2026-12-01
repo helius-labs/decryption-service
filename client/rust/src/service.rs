@@ -8,25 +8,25 @@
 use hkdf::Hkdf;
 use qos_p256::encrypt::P256EncryptPublic;
 use sha2::Sha256;
-use spr_keypair::pubkey::PublicKey;
-use spr_keypair::x25519::X25519Pubkey;
-use spr_keypair::ShieldedAddress;
-use spr_tvc_wire::body_limit::encrypted_request_http_len;
-use spr_tvc_wire::constants::{
+use spr_decryption_wire::body_limit::encrypted_request_http_len;
+use spr_decryption_wire::constants::{
     API_VERSION, QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN,
 };
-use spr_tvc_wire::decryption_service::{
+use spr_decryption_wire::decryption_service::{
     accept_view_grant_window, decrypt_message, service_request_digest, view_grant_digest,
     view_grant_message, DecryptedOutputs, ServiceOperation, ServiceRequest, ServiceResult,
     ViewGrant, ADDRESS_LEN, ED25519_SIGNATURE_LEN, NULLIFIER_SECRET_LEN, X25519_PUBLIC_KEY_LEN,
 };
-use spr_tvc_wire::digest::result_digest;
-use spr_tvc_wire::encoding::{is_rfc8785, jcs_serialize};
-use spr_tvc_wire::error::{ErrorCode, TvcError};
-use spr_tvc_wire::types::{
+use spr_decryption_wire::digest::result_digest;
+use spr_decryption_wire::encoding::{is_rfc8785, jcs_serialize};
+use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::types::{
     AppProof, DecryptItem, EncryptedRequest, EncryptedResponse, KdfMode, Network, OperationKind,
     OperationProofPayload, ReleasePolicy,
 };
+use spr_keypair::pubkey::PublicKey;
+use spr_keypair::x25519::X25519Pubkey;
+use spr_keypair::ShieldedAddress;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::attestation::BootProof;
@@ -46,7 +46,7 @@ pub struct Note {
     pub ephemeral_viewing_public_key: [u8; X25519_PUBLIC_KEY_LEN],
     pub salt: Vec<u8>,
     pub slot_index: u64,
-    pub label: spr_tvc_wire::DecryptLabel,
+    pub label: spr_decryption_wire::DecryptLabel,
 }
 
 pub struct DecryptionClient<T, B> {
@@ -118,7 +118,7 @@ impl<T: Transport, B: BootProofs> CheckReply for DecryptionClient<T, B> {
         if !is_rfc8785(text) {
             return Err(TvcError::new(ErrorCode::InvalidCanonicalJson).into());
         }
-        let response = spr_tvc_wire::encoding::parse_strict_json(text)?;
+        let response = spr_decryption_wire::encoding::parse_strict_json(text)?;
         Ok((response, None))
     }
 
@@ -440,8 +440,8 @@ pub(crate) fn bind_operation_proof(
         return Err(TvcError::new(ErrorCode::TurnkeyEvidenceInvalid).into());
     }
     let payload: OperationProofPayload =
-        spr_tvc_wire::encoding::parse_strict_json(&proof.proof_payload)?;
-    if payload.r#type != spr_tvc_wire::decryption_service::SERVICE_PROOF_TYPE
+        spr_decryption_wire::encoding::parse_strict_json(&proof.proof_payload)?;
+    if payload.r#type != spr_decryption_wire::decryption_service::SERVICE_PROOF_TYPE
         || payload.version != API_VERSION
         || payload.request_id != request.request_id
         || payload.request_digest != *request_digest
@@ -545,7 +545,7 @@ impl Exchange<'_> {
         if !is_rfc8785(plaintext) {
             return Err(TvcError::new(ErrorCode::InvalidCanonicalJson).into());
         }
-        let result: ServiceResult = spr_tvc_wire::encoding::parse_strict_json(plaintext)?;
+        let result: ServiceResult = spr_decryption_wire::encoding::parse_strict_json(plaintext)?;
         match (&request.operation, &result) {
             (ServiceOperation::PublicKeys { .. }, ServiceResult::PublicKeys { .. })
             | (ServiceOperation::Decrypt { .. }, ServiceResult::Decrypt(_)) => Ok(result),

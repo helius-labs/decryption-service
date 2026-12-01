@@ -2,7 +2,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use clap::Parser;
-use spr_tvc_decryption_service::{
+use spr_decryption_service::{
     serve, ConcurrencyLimits, Release, Service, DEFAULT_BIND_PORT, DEFAULT_MAX_IN_FLIGHT,
     DEFAULT_MAX_IN_FLIGHT_PER_PROJECT,
 };
@@ -14,7 +14,7 @@ use spr_tvc_decryption_service::{
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Debug, Parser)]
-#[command(name = "spr-tvc-decryption-service")]
+#[command(name = "spr-decryption-service")]
 struct Cli {
     #[arg(long, default_value = "127.0.0.1")]
     host: IpAddr,

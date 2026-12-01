@@ -9,10 +9,10 @@ use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use spr_tvc_wire::constants::SHA256_LEN;
-use spr_tvc_wire::encoding::{decimal_u64, hex as wire_hex};
-use spr_tvc_wire::release::IdentityPcrs;
-use spr_tvc_wire::types::Network;
+use spr_decryption_wire::constants::SHA256_LEN;
+use spr_decryption_wire::encoding::{decimal_u64, hex as wire_hex};
+use spr_decryption_wire::release::IdentityPcrs;
+use spr_decryption_wire::types::Network;
 
 const APP: &str = "decryption-service";
 const DEPLOY_DIR: &str = "decryption-service/deploy";

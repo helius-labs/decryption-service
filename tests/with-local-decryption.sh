@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cargo build --locked -p spr-tvc-decryption-service --features local-dev --bin spr-tvc-decryption-service-local
+cargo build --locked -p spr-decryption-service --features local-dev --bin spr-decryption-service-local
 endpoint_file="$(mktemp)"
-"${CARGO_TARGET_DIR:-target}/debug/spr-tvc-decryption-service-local" --port 0 >"$endpoint_file" &
+"${CARGO_TARGET_DIR:-target}/debug/spr-decryption-service-local" --port 0 >"$endpoint_file" &
 server_pid=$!
 trap '
     kill %1 2>/dev/null || true

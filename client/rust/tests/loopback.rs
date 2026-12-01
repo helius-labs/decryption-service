@@ -5,7 +5,7 @@ mod support;
 
 use support::{one_note, replay, Key, Tape};
 
-use spr_tvc_client::{DecryptionClient, ReqwestTransport};
+use spr_decryption_client::{DecryptionClient, ReqwestTransport};
 
 #[test]
 fn opens_one_note_for_its_owner() {

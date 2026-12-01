@@ -69,7 +69,7 @@ Core security invariants:
 - **Zero-cache SLSA provenance.** `.github/workflows/publish-enclave-image.yml`:
   - runs with zero Turnkey secrets and no GitHub Actions build cache,
   - builds one single-arch `linux/amd64` manifest without embedded OCI attestations (required by Turnkey's puller),
-  - pushes to public GHCR (`ghcr.io/helius-labs/spr-tvc-decryption-service:<12-char-sha>@sha256:<digest>`),
+  - pushes to public GHCR (`ghcr.io/helius-labs/decryption-service:<12-char-sha>@sha256:<digest>`),
   - publishes a GitHub SLSA v1 provenance attestation (`actions/attest`) bound to `refs/heads/main` and the full 40-hex commit SHA,
   - records the commit SHA, immutable image reference, and `/tvc_app` SHA-256 in the run summary.
 

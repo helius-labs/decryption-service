@@ -13,11 +13,13 @@ use p384::ecdsa::{Signature, VerifyingKey};
 use p384::pkcs8::DecodePublicKey;
 use rustls_pki_types::{CertificateDer, UnixTime};
 use sha2::{Digest, Sha256, Sha384};
-use spr_tvc_wire::constants::{MAX_CLOCK_SKEW_MS, QOS_P256_PUBLIC_LEN, SHA256_LEN, SHA384_LEN};
-use spr_tvc_wire::encoding::encode_lower_hex;
-use spr_tvc_wire::error::{ErrorCode, TvcError};
-pub use spr_tvc_wire::release::IdentityPcrs;
-use spr_tvc_wire::types::ReleasePolicy;
+use spr_decryption_wire::constants::{
+    MAX_CLOCK_SKEW_MS, QOS_P256_PUBLIC_LEN, SHA256_LEN, SHA384_LEN,
+};
+use spr_decryption_wire::encoding::encode_lower_hex;
+use spr_decryption_wire::error::{ErrorCode, TvcError};
+pub use spr_decryption_wire::release::IdentityPcrs;
+use spr_decryption_wire::types::ReleasePolicy;
 use webpki::{anchor_from_trusted_cert, EndEntityCert, KeyUsage};
 use x509_cert::der::oid::AssociatedOid;
 use x509_cert::der::{Decode, Encode};
@@ -129,7 +131,7 @@ pub(crate) fn approved_manifest_digest(
 }
 
 fn same_manifest_set(
-    pinned: &[spr_tvc_wire::types::ManifestSetMember],
+    pinned: &[spr_decryption_wire::types::ManifestSetMember],
     live: &[qos_core::protocol::services::boot::QuorumMember],
 ) -> bool {
     pinned.len() == live.len()

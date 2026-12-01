@@ -4,12 +4,12 @@ use axum::body::Body;
 use axum::http::Response;
 use axum::response::IntoResponse;
 use qos_p256::encrypt::P256EncryptPublic;
-use spr_tvc_wire::constants::API_VERSION;
-use spr_tvc_wire::decryption_service::{
+use spr_decryption_wire::constants::API_VERSION;
+use spr_decryption_wire::decryption_service::{
     parse_service_request_and_digest_from_canonical, DecryptedOutputs, ServiceOperation,
     ServiceRequest, ServiceResult,
 };
-use spr_tvc_wire::types::ServiceInfo;
+use spr_decryption_wire::types::ServiceInfo;
 
 use crate::attestation::compose_operated;
 use crate::cipher::open_ciphertexts;

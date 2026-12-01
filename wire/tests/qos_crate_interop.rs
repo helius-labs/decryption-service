@@ -3,7 +3,7 @@
 use qos_p256::encrypt::P256EncryptPair;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use spr_tvc_wire::encoding::decode_lower_hex;
+use spr_decryption_wire::encoding::decode_lower_hex;
 use zeroize::Zeroizing;
 
 fn bytes(value: &Value) -> Vec<u8> {
@@ -17,7 +17,7 @@ fn qos_crate_authenticates_the_shared_envelope() {
     let negative: Value =
         serde_json::from_str(include_str!("../fixtures/qos-negative.json")).unwrap();
     let envelope = bytes(&positive["envelope"]);
-    let secret = Zeroizing::new(Sha256::digest(b"spr-tvc-test-encryption-sk").to_vec());
+    let secret = Zeroizing::new(Sha256::digest(b"decryption-service-test-encryption-sk").to_vec());
     let receiver = P256EncryptPair::from_bytes(&secret).unwrap();
     let wrong_receiver =
         P256EncryptPair::from_bytes(&Zeroizing::new(bytes(&negative["wrong_receiver_secret"])))

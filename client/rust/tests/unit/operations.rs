@@ -8,13 +8,17 @@ use base64::Engine;
 use p256::ecdsa::SigningKey;
 use qos_p256::encrypt::P256EncryptPair;
 use serde::Serialize;
-use spr_tvc_wire::constants::{API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, TVC_APP_PROOF_SCHEME};
-use spr_tvc_wire::crypto::sign_p256_message;
-use spr_tvc_wire::decryption_service::parse_service_request;
-use spr_tvc_wire::encoding::{encode_lower_hex, jcs_serialize, parse_strict_json};
-use spr_tvc_wire::error::ErrorCode;
-use spr_tvc_wire::release::{sign_release_policy, PinnedReleaseAuthorities, ReleaseAuthorityKey};
-use spr_tvc_wire::types::{
+use spr_decryption_wire::constants::{
+    API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, TVC_APP_PROOF_SCHEME,
+};
+use spr_decryption_wire::crypto::sign_p256_message;
+use spr_decryption_wire::decryption_service::parse_service_request;
+use spr_decryption_wire::encoding::{encode_lower_hex, jcs_serialize, parse_strict_json};
+use spr_decryption_wire::error::ErrorCode;
+use spr_decryption_wire::release::{
+    sign_release_policy, PinnedReleaseAuthorities, ReleaseAuthorityKey,
+};
+use spr_decryption_wire::types::{
     AppProof, EncryptedRequest, EncryptedResponse, ManifestSetMember, ManifestSetPolicy, Network,
     OperationKind, ReleaseAuthoritySignature, ReleasePolicy, SignedReleasePolicy,
 };
@@ -177,8 +181,8 @@ fn gate() -> (Gate, Rc<RefCell<Vec<String>>>) {
     )
 }
 
-fn pcrs() -> spr_tvc_wire::IdentityPcrs {
-    spr_tvc_wire::IdentityPcrs {
+fn pcrs() -> spr_decryption_wire::IdentityPcrs {
+    spr_decryption_wire::IdentityPcrs {
         pcr0: [1; 48],
         pcr1: [1; 48],
         pcr2: [1; 48],
@@ -244,7 +248,7 @@ fn the_first_operation_checks_the_boot_proof() {
 #[test]
 fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldown() {
     use qos_core::protocol::services::boot::manifest::VersionedManifestEnvelope;
-    use spr_tvc_wire::constants::SHA384_LEN;
+    use spr_decryption_wire::constants::SHA384_LEN;
 
     let manifest_bytes = include_bytes!(
         "../../../../decryption-service/tests/fixtures/qos-0.12.1-manifest-envelope.json"
@@ -255,7 +259,7 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
     };
     let manifest = &envelope.manifest;
     let pcr = |bytes: &[u8]| -> [u8; SHA384_LEN] { bytes.try_into().unwrap() };
-    let new_pcrs = spr_tvc_wire::IdentityPcrs {
+    let new_pcrs = spr_decryption_wire::IdentityPcrs {
         pcr0: pcr(&manifest.enclave.pcr0),
         pcr1: pcr(&manifest.enclave.pcr1),
         pcr2: pcr(&manifest.enclave.pcr2),
@@ -343,7 +347,7 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
             })
             .collect(),
     };
-    let make_signed = |allowed: Vec<spr_tvc_wire::IdentityPcrs>,
+    let make_signed = |allowed: Vec<spr_decryption_wire::IdentityPcrs>,
                        quorum_public_key: Vec<u8>,
                        valid_from_ms: u64| {
         let policy = ReleasePolicy {
@@ -545,9 +549,9 @@ fn connect_dynamic_defaults_to_canonical_policy_cdn_url() {
     assert_eq!(
         urls.borrow().as_slice(),
         [
-            format!("GET {}", spr_tvc_wire::DEFAULT_DEVNET_POLICY_URL),
+            format!("GET {}", spr_decryption_wire::DEFAULT_DEVNET_POLICY_URL),
             "POST https://gate.example/v1/decryption/operations".to_owned(),
-            format!("GET {}", spr_tvc_wire::DEFAULT_DEVNET_POLICY_URL),
+            format!("GET {}", spr_decryption_wire::DEFAULT_DEVNET_POLICY_URL),
         ]
     );
 
@@ -555,6 +559,6 @@ fn connect_dynamic_defaults_to_canonical_policy_cdn_url() {
         .with_default_policy(Network::Mainnet);
     assert_eq!(
         configured.policy.as_ref().map(|p| p.policy_url.as_str()),
-        Some(spr_tvc_wire::DEFAULT_MAINNET_POLICY_URL)
+        Some(spr_decryption_wire::DEFAULT_MAINNET_POLICY_URL)
     );
 }

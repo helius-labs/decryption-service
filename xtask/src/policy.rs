@@ -12,20 +12,20 @@ use qos_core::protocol::services::boot::manifest::{canonical_json_hash, Manifest
 use qos_p256::P256Public;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use spr_tvc_wire::constants::{
+use spr_decryption_wire::constants::{
     default_policy_url, API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_ALLOWED_QOS_IDENTITY_PCRS,
     MAX_ENCRYPTED_POLICY_BYTES, MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES,
     MAX_SAFE_INTEGER, MIN_MAINNET_THRESHOLD,
 };
-use spr_tvc_wire::crypto::{public_key_uncompressed, verify_p256_prehash};
-use spr_tvc_wire::decryption_service::SERVICE_PROOF_TYPE;
-use spr_tvc_wire::encoding::hex as wire_hex;
-use spr_tvc_wire::release::{
+use spr_decryption_wire::crypto::{public_key_uncompressed, verify_p256_prehash};
+use spr_decryption_wire::decryption_service::SERVICE_PROOF_TYPE;
+use spr_decryption_wire::encoding::hex as wire_hex;
+use spr_decryption_wire::release::{
     check_policy_monotonicity, policy_signing_digest, sign_release_policy,
     verify_signed_release_policy, IdentityPcrs, MainnetTrust, PinnedReleaseAuthorities,
     ReleaseAuthorityKey,
 };
-use spr_tvc_wire::types::{
+use spr_decryption_wire::types::{
     ManifestSetMember, ManifestSetPolicy, Network, OperationKind, ReleaseAuthoritySignature,
     ReleasePolicy, ServiceInfo, SignedReleasePolicy,
 };

@@ -17,7 +17,7 @@ if (operation === "info" && value) {
   const { Turnkey } = await import("@turnkey/sdk-server");
   const organizationId = requiredEnv("TVC_ORG_ID");
   const turnkey = new Turnkey({
-    apiBaseUrl: requiredEnv("SPR_TVC_API_BASE_URL"),
+    apiBaseUrl: requiredEnv("DECRYPTION_SERVICE_API_BASE_URL"),
     apiPublicKey: requiredEnv("TVC_API_KEY_PUBLIC"),
     apiPrivateKey: requiredEnv("TVC_API_KEY_PRIVATE"),
     defaultOrganizationId: organizationId,
