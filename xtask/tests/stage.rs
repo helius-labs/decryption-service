@@ -8,8 +8,8 @@ use spr_decryption_wire::types::Network;
 use crate::policy::DeploymentSummary;
 use crate::stage::{
     check_candidate_nonce, confirm_operator_approval, format_review_diff, image_digest,
-    normalize_deployment_image, parse_deployment_ready, parse_repo_digest, provenance_command,
-    rollback_hint,
+    is_retryable_tvc_error, normalize_deployment_image, parse_deployment_ready,
+    parse_manifest_approval_outcome, parse_repo_digest, provenance_command, rollback_hint,
 };
 
 #[test]
@@ -139,12 +139,63 @@ fn parse_deployment_ready_fails_closed_on_non_ready_statuses() {
         json!({"reason": "deployment_runtime_status", "replicas": {"ready": 0, "desired": 3}}),
         json!({"reason": "deployment_runtime_status", "replicas": {"ready": 2, "desired": 3}}),
         json!({"reason": "deployment_runtime_status", "replicas": {"ready": 0, "desired": 0}}),
+        json!({"reason": "deployment_runtime_status", "replicas": null}),
     ] {
         let (ready, _) = parse_deployment_ready(&not_ready).unwrap();
         assert!(!ready, "expected not ready for {not_ready}");
     }
     assert!(parse_deployment_ready(&json!({})).is_err());
     assert!(parse_deployment_ready(&json!({"status": "  "})).is_err());
+
+    // Hosted manifest approval outcomes and retryable TVC error codes.
+    assert_eq!(
+        parse_manifest_approval_outcome(&json!({
+            "reason": "manifest_approval_posted",
+            "quorumReached": true
+        }))
+        .unwrap(),
+        (false, Some(true))
+    );
+    assert_eq!(
+        parse_manifest_approval_outcome(&json!({
+            "reason": "manifest_approval_posted",
+            "quorumReached": false
+        }))
+        .unwrap(),
+        (false, Some(false))
+    );
+    assert_eq!(
+        parse_manifest_approval_outcome(&json!({
+            "reason": "manifest_approval_posted",
+            "quorumReached": null
+        }))
+        .unwrap(),
+        (false, None)
+    );
+    assert_eq!(
+        parse_manifest_approval_outcome(&json!({
+            "reason": "manifest_approval_already_posted",
+            "operatorId": "op-1"
+        }))
+        .unwrap(),
+        (true, None)
+    );
+    assert!(parse_manifest_approval_outcome(&json!({"reason": "command_error"})).is_err());
+
+    assert!(is_retryable_tvc_error(
+        &json!({"code": "not_found", "httpStatus": 404})
+    ));
+    assert!(is_retryable_tvc_error(&json!({"code": "network_error"})));
+    assert!(is_retryable_tvc_error(
+        &json!({"code": "api_error", "httpStatus": 500})
+    ));
+    assert!(!is_retryable_tvc_error(
+        &json!({"code": "api_error", "httpStatus": 400})
+    ));
+    assert!(!is_retryable_tvc_error(
+        &json!({"code": "unauthorized", "httpStatus": 401})
+    ));
+    assert!(!is_retryable_tvc_error(&json!({"code": "usage_error"})));
 }
 
 #[test]

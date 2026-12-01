@@ -1,0 +1,28 @@
+{
+  "name": "decryption-service-devnet",
+  "quorumPublicKey": "044d6395e6b65e38348a3630118d5ee084caf76c7f0ba63425a95ee14a0d97da63f8d72eb6fb79338743599eb6959e4acc03c87509e7ee78e51755ae278371eb4a04abedf490335c47f47c4ddb5583ae3c8d6ccae6bec408bb7ccb7bdc37cd839b840d336e044e0bf50d9565d1de65e03eb2becf5ddafec615a2d6adc72a6d9dbc86",
+  "enableEgress": false,
+  "manifestSetId": null,
+  "manifestSetParams": {
+    "name": "decryption-service-devnet-manifest-2of3",
+    "threshold": 2,
+    "newOperators": [],
+    "existingOperatorIds": [
+      "f79ffc79-9727-4b16-9a36-f66586aabc9f",
+      "ecf2447f-ec53-438e-b9ea-c8ad0f1dca3e",
+      "e2ec5f9d-d4ee-444f-8b99-48ae3a0cdf99"
+    ]
+  },
+  "shareSetId": null,
+  "shareSetParams": {
+    "name": "decryption-service-devnet-share-2of3",
+    "threshold": 2,
+    "newOperators": [],
+    "existingOperatorIds": [
+      "f79ffc79-9727-4b16-9a36-f66586aabc9f",
+      "ecf2447f-ec53-438e-b9ea-c8ad0f1dca3e",
+      "e2ec5f9d-d4ee-444f-8b99-48ae3a0cdf99"
+    ]
+  },
+  "dangerousEnableDebugModeDeployments": false
+}

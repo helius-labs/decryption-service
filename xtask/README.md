@@ -9,8 +9,11 @@ dynamic policy ceremonies.
 
 1. Run `just setup build-ts` from the repo root (needed for live Boot Proof
    verification through `xtask/release-api.ts`).
-2. Authenticate `tvc` locally (`tvc login`) with your operator profile or hardware
-   key, or set `TVC_ORG_ID`, `TVC_API_KEY_PUBLIC`, and `TVC_API_KEY_PRIVATE`.
+2. Authenticate `tvc` locally (`tvc login`) with your Turnkey organization
+   profile, or set `TVC_ORG_ID`, `TVC_API_KEY_PUBLIC`, and
+   `TVC_API_KEY_PRIVATE`. Operator keys and Quorum shares are Turnkey-hosted
+   (`hostedOperators` and `quorumThreshold` in
+   [release.json](../decryption-service/deploy/release.json)).
 3. Have Docker (for measuring `/tvc_app` and `--reproduce`) and `gh` (for SLSA
    v1 provenance verification on mainnet) installed.
 
@@ -58,20 +61,24 @@ launch args, `/tvc_app` SHA-256, pinned Quorum key, threshold `>= 2`, nonce
 monotonicity against live deployment and active policy), and prints a diff
 against the live deployment.
 
-To drive approval interactively after reviewing the diff (mainnet always
+To approve the manifest interactively after reviewing the diff (mainnet always
 requires explicit interactive `approve <deploy_id>` confirmation):
 
 ```sh
-cargo xtask review --network mainnet --deploy-id "$id" --commit "$commit" --approve [--serial "$yubikey_serial" | --operator-id "$operator_uuid"]
+cargo xtask review --network mainnet --deploy-id "$id" --commit "$commit" \
+  --approve --operator-id "$operator_uuid"
 ```
 
-Forward Quorum shares per operator:
-- Hosted share: pass `--provision-hosted-operator "$operator_uuid"` or run
-  `tvc deploy provision --deploy-id "$id" --operator-id "$operator_uuid"`.
-- Local share: run `tvc deploy provisioning-details --deploy-id "$id"`,
-  `tvc keys re-encrypt-local-share`, and `tvc deploy post-share` from the
-  operator's machine. Keep operator seeds and encrypted share metadata outside
-  the checkout.
+Once manifest approval reaches the configured threshold (`quorumThreshold`),
+each operator provisions their Turnkey-hosted Quorum share into the enclave:
+
+```sh
+cargo xtask review --network mainnet --deploy-id "$id" --commit "$commit" \
+  --provision --operator-id "$operator_uuid"
+```
+
+`--operator-id` accepts either the Turnkey operator UUID or the configured
+operator `name` from [release.json](../decryption-service/deploy/release.json).
 
 ### 3. Promote and verify live
 
@@ -105,12 +112,17 @@ post-cutover verification gate.
 
 ## Devnet Flow
 
-Devnet uses one lightweight command (`stage -> approve[/provision] -> wait READY -> promote -> live verification`) with no PRs and no committed release files:
+Devnet uses one lightweight command (`stage -> approve -> provision -> wait READY -> promote -> live verification`) with no PRs and no committed release files:
 
 ```sh
-cargo xtask devnet --commit "$commit" [--operator-id "$operator_uuid"] \
+cargo xtask devnet --commit "$commit" [--operator-id "$op1" --operator-id "$op2"] \
   [--endpoint "https://devnet.helius-rpc.com" --api-key-env SPR_E2E_API_KEY]
 ```
+
+When `--operator-id` is omitted, `devnet` automatically uses the first
+`quorumThreshold` Turnkey-hosted operators from
+[release.json](../decryption-service/deploy/release.json), approves the
+manifest, and provisions their hosted Quorum shares before waiting for `READY`.
 
 When `--endpoint` (or `SPR_E2E_ENDPOINT`) and its API key env var are set
 alongside a devnet policy pin, `devnet` also runs the synthetic `PublicKeys` +

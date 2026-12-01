@@ -194,9 +194,60 @@ pub(crate) fn parse_deployment_ready(value: &Value) -> Result<(bool, String)> {
             format!("{ready}/{desired} replicas ready"),
         ));
     }
+    if has_null_replicas(value) {
+        return Ok((false, "replicas not yet reported".to_owned()));
+    }
     anyhow::bail!(
         "tvc deploy get-status response did not include a recognized status or replicas field"
     )
+}
+
+fn has_null_replicas(value: &Value) -> bool {
+    if matches!(value.get("replicas"), Some(Value::Null)) {
+        return true;
+    }
+    for container in ["deployment", "runtimeStatus", "result"] {
+        if let Some(nested) = value.get(container) {
+            if has_null_replicas(nested) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parses the NDJSON terminal line from `tvc deploy approve --message-format json`.
+/// Returns `(already_posted, quorum_reached)`.
+pub(crate) fn parse_manifest_approval_outcome(value: &Value) -> Result<(bool, Option<bool>)> {
+    match value.get("reason").and_then(Value::as_str) {
+        Some("manifest_approval_posted") => {
+            Ok((false, value.get("quorumReached").and_then(Value::as_bool)))
+        }
+        Some("manifest_approval_already_posted") => Ok((true, None)),
+        other => anyhow::bail!(
+            "unexpected tvc deploy approve outcome: {}",
+            other.unwrap_or("<missing reason>")
+        ),
+    }
+}
+
+/// Classifies a `tvc --message-format json` error object by its stable `code` field.
+/// Returns `true` only for transient conditions right after approval (not yet created/ready,
+/// network hiccups, or HTTP 5xx from the cluster).
+pub(crate) fn is_retryable_tvc_error(value: &Value) -> bool {
+    match value.get("code").and_then(Value::as_str) {
+        Some("not_found" | "network_error") => true,
+        Some("api_error") => value
+            .get("httpStatus")
+            .and_then(Value::as_u64)
+            .is_some_and(|status| status >= 500),
+        _ => false,
+    }
+}
+
+fn last_json_line(bytes: &[u8]) -> Option<Value> {
+    let line = bytes.trim_ascii_end().rsplit(|&b| b == b'\n').next()?;
+    serde_json::from_slice(line).ok()
 }
 
 fn find_replica_counts(value: &Value) -> Option<(u64, u64)> {
@@ -478,6 +529,102 @@ fn set_live_deployment(deploy_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn approve_hosted_deployment(
+    deploy_id: &str,
+    operator_id: &str,
+    non_interactive: bool,
+) -> Result<()> {
+    if non_interactive {
+        let outcome: Value = tvc_json(
+            &mut tvc_non_interactive(&[
+                "deploy",
+                "approve",
+                "--deploy-id",
+                deploy_id,
+                "--operator-id",
+                operator_id,
+                "--dangerous-skip-interactive",
+            ]),
+            capture,
+        )?;
+        let (already_posted, quorum_reached) = parse_manifest_approval_outcome(&outcome)?;
+        if already_posted {
+            println!("deployment {deploy_id} already approved by hosted operator {operator_id}");
+        } else {
+            let quorum_note = match quorum_reached {
+                Some(true) => " (quorum reached)",
+                Some(false) => " (more approvals needed)",
+                None => "",
+            };
+            println!(
+                "approved deployment {deploy_id} with hosted operator {operator_id}{quorum_note}"
+            );
+        }
+        return Ok(());
+    }
+    run_interactive(&mut tvc(&[
+        "deploy",
+        "approve",
+        "--deploy-id",
+        deploy_id,
+        "--operator-id",
+        operator_id,
+    ]))
+}
+
+fn provision_hosted_share(deploy_id: &str, operator_id: &str) -> Result<()> {
+    println!("provisioning hosted quorum share for {deploy_id} with operator {operator_id}...");
+    run_interactive(&mut tvc_non_interactive(&[
+        "deploy",
+        "provision",
+        "--deploy-id",
+        deploy_id,
+        "--operator-id",
+        operator_id,
+    ]))
+}
+
+fn provision_hosted_share_with_retry(
+    deploy_id: &str,
+    operator_id: &str,
+    deadline: Instant,
+) -> Result<()> {
+    println!("provisioning hosted quorum share for {deploy_id} with operator {operator_id}...");
+    loop {
+        let output = tvc_non_interactive(&[
+            "deploy",
+            "provision",
+            "--deploy-id",
+            deploy_id,
+            "--operator-id",
+            operator_id,
+            "--message-format",
+            "json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .context("run tvc deploy provision")?;
+        if output.status.success() {
+            println!("provisioned hosted quorum share for {deploy_id} with operator {operator_id}");
+            return Ok(());
+        }
+        let parsed = last_json_line(&output.stdout).or_else(|| last_json_line(&output.stderr));
+        let retryable = parsed.as_ref().is_some_and(is_retryable_tvc_error);
+        let details = if output.stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        } else {
+            String::from_utf8_lossy(&output.stderr).trim().to_owned()
+        };
+        if !retryable || Instant::now() >= deadline {
+            anyhow::bail!("tvc deploy provision failed for operator {operator_id}: {details}");
+        }
+        println!(
+            "waiting for enclave provisioning bundle before retrying operator {operator_id} ({details})..."
+        );
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
 impl ReleaseContext<'_> {
     pub(crate) fn deployment_descriptor(
         &self,
@@ -716,40 +863,48 @@ impl ReleaseContext<'_> {
             }
         }
 
-        if args.approve || args.provision_hosted_operator.is_some() {
+        if args.approve || args.provision {
+            let selector = args
+                .operator_id
+                .as_deref()
+                .context("--operator-id is required when --approve or --provision is set")?;
+            let op_id = self.app.resolve_operator_id(selector)?;
             let stdin = io::stdin();
             confirm_operator_approval(&args.deploy_id, args.yes, stdin.lock())?;
             if args.approve {
-                let mut cmd = tvc(&["deploy", "approve", "--deploy-id", &args.deploy_id]);
-                if let Some(op_id) = &args.operator_id {
-                    cmd.args(["--operator-id", op_id]);
-                }
-                if let Some(serial) = &args.serial {
-                    cmd.args(["--serial", serial]);
-                }
-                run_interactive(&mut cmd)?;
+                approve_hosted_deployment(&args.deploy_id, &op_id, args.yes)?;
             }
-            if let Some(op_id) = &args.provision_hosted_operator {
-                run_interactive(&mut tvc_non_interactive(&[
-                    "deploy",
-                    "provision",
-                    "--deploy-id",
-                    &args.deploy_id,
-                    "--operator-id",
-                    op_id,
-                ]))?;
+            if args.provision {
+                provision_hosted_share(&args.deploy_id, &op_id)?;
             }
         } else {
-            println!("Local/hardware approval & share forwarding commands:");
-            println!("  tvc deploy approve --deploy-id {}", args.deploy_id);
             println!(
-                "  # Hosted share: tvc deploy provision --deploy-id {} --operator-id <operator-uuid>",
-                args.deploy_id
+                "Turnkey-hosted approval & share provisioning commands (threshold {}/{}):",
+                self.app.quorum_threshold,
+                self.app.hosted_operators.len()
             );
-            println!(
-                "  # Local share:  tvc deploy provisioning-details --deploy-id {} -> tvc keys re-encrypt-local-share -> tvc deploy post-share",
-                args.deploy_id
-            );
+            println!("  # 1. Each approving operator approves the manifest:");
+            for op in &self.app.hosted_operators {
+                println!(
+                    "  cargo xtask review --network {} --deploy-id {} --commit {} --approve --operator-id {}  # {}",
+                    self.network(),
+                    args.deploy_id,
+                    args.commit,
+                    op.operator_id,
+                    op.name
+                );
+            }
+            println!("  # 2. Once manifest approval reaches threshold, each operator provisions their hosted share:");
+            for op in &self.app.hosted_operators {
+                println!(
+                    "  cargo xtask review --network {} --deploy-id {} --commit {} --provision --operator-id {}  # {}",
+                    self.network(),
+                    args.deploy_id,
+                    args.commit,
+                    op.operator_id,
+                    op.name
+                );
+            }
         }
         println!(
             "Once `tvc deploy get-status --deploy-id {}` reports READY, run: cargo xtask promote --network {} --deploy-id {}",
@@ -875,6 +1030,7 @@ impl ReleaseContext<'_> {
             self.network() == Network::Devnet,
             "devnet command only targets devnet"
         );
+        let operator_ids = self.app.resolve_operator_ids(&args.operator_ids)?;
         let (deploy_id, _) = self.stage_candidate(
             &args.commit,
             args.image.as_deref(),
@@ -882,36 +1038,29 @@ impl ReleaseContext<'_> {
             args.deploy_id.as_deref(),
         )?;
 
-        let mut approve_cmd = tvc(&["deploy", "approve", "--deploy-id", &deploy_id]);
-        if let Some(op_id) = &args.operator_id {
-            approve_cmd.args(["--operator-id", op_id]);
-        }
-        run_interactive(&mut approve_cmd)?;
-
-        if let Some(op_id) = &args.operator_id {
-            run_interactive(&mut tvc_non_interactive(&[
-                "deploy",
-                "provision",
-                "--deploy-id",
-                &deploy_id,
-                "--operator-id",
-                op_id,
-            ]))?;
-        }
-
         let deadline = Instant::now() + Duration::from_secs(args.ready_timeout_secs);
+        for op_id in &operator_ids {
+            approve_hosted_deployment(&deploy_id, op_id, true)?;
+        }
+        for op_id in &operator_ids {
+            provision_hosted_share_with_retry(&deploy_id, op_id, deadline)?;
+        }
+
         loop {
-            let (ready, raw_status) = deployment_status(&deploy_id)?;
-            if ready {
-                println!("deployment {deploy_id} is READY");
-                break;
-            }
+            let status_note = match deployment_status(&deploy_id) {
+                Ok((true, _)) => {
+                    println!("deployment {deploy_id} is READY");
+                    break;
+                }
+                Ok((false, raw_status)) => raw_status,
+                Err(err) => format!("transient status check error: {err}"),
+            };
             if Instant::now() >= deadline {
                 anyhow::bail!(
-                    "timed out waiting for devnet deployment {deploy_id} to become READY (last status: {raw_status})"
+                    "timed out waiting for devnet deployment {deploy_id} to become READY (last status: {status_note})"
                 );
             }
-            println!("waiting for {deploy_id} (status: {raw_status})...");
+            println!("waiting for {deploy_id} ({status_note})...");
             thread::sleep(POLL_INTERVAL);
         }
 

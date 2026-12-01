@@ -11,11 +11,26 @@
   "policyValidityDays": 365,
   "networks": {
     "devnet": {
-      "appId": "67d544db-f727-4c8b-83fe-74a929ac763b",
-      "endpoint": "https://app-67d544db-f727-4c8b-83fe-74a929ac763b.app.turnkey.cloud",
-      "securityDomainId": "6d110d0f6ff414817ed4785cf5c2938a780ddbe2929d48abff6596628d2a5122",
-      "quorumKeyId": "local-a3bff1d85778f146",
-      "quorumKeyEpoch": "1"
+      "appId": "c138b8e2-fc69-4f58-901e-bbed3ac17463",
+      "endpoint": "https://app-c138b8e2-fc69-4f58-901e-bbed3ac17463.app.turnkey.cloud",
+      "securityDomainId": "25764d8705d75005fb294eb3a5c85c20f73fb9af5eebda1b17e21f2e284c41cf",
+      "quorumKeyId": "a39cac1e-3c9b-4bd2-970c-edb207e5d211",
+      "quorumKeyEpoch": "1",
+      "quorumThreshold": 2,
+      "hostedOperators": [
+        {
+          "name": "decryption-service-devnet-operator-1",
+          "operatorId": "f79ffc79-9727-4b16-9a36-f66586aabc9f"
+        },
+        {
+          "name": "decryption-service-devnet-operator-2",
+          "operatorId": "ecf2447f-ec53-438e-b9ea-c8ad0f1dca3e"
+        },
+        {
+          "name": "decryption-service-devnet-operator-3",
+          "operatorId": "e2ec5f9d-d4ee-444f-8b99-48ae3a0cdf99"
+        }
+      ]
     }
   }
 }
