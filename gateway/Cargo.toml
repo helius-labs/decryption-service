@@ -26,12 +26,10 @@ bytes = "=1.12.1"
 cadence = "=0.29.1"
 cadence-macros = "=0.29.1"
 figment = { version = "=0.10.19", features = ["yaml", "env"] }
-hex = "=0.4.3"
-redis = { version = "=1.7.0", default-features = false, features = ["tokio-comp", "connection-manager", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 rustls = { version = "=0.23.45", default-features = false, features = ["aws_lc_rs"] }
-reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = { version = "=1.0.150", features = ["raw_value"] }
+serde_json = "=1.0.150"
 sha2 = "=0.10.9"
 strum = { version = "=0.28.0", features = ["derive"] }
 subtle = "=2.6.1"

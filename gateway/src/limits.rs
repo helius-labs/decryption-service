@@ -9,9 +9,7 @@ use crate::project::ProjectId;
 
 const LIMITER_PRUNE_THRESHOLD: usize = 10_000;
 
-/// Caps how many of something each project holds at once, such as its
-/// requests in flight, where a Bootstrap can hold one for the full request
-/// timeout.
+/// Caps how many in-flight requests each project may hold concurrently.
 pub struct InFlightLimiter {
     max_per_project: u32,
     /// Counted each time a project is refused.

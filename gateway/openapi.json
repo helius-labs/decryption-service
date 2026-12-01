@@ -26,7 +26,7 @@
           "Decryption service"
         ],
         "summary": "Run a decryption-service operation",
-        "description": "Forwards the client's encrypted request as it is and returns the Boot\nProof of the replica that answered. A resent request gets the first\nrequest's answer, marked `Idempotent-Replayed`.",
+        "description": "Forwards the client's encrypted request as it is and returns the Boot\nProof of the replica that answered.",
         "operationId": "decryption_operations",
         "requestBody": {
           "content": {
@@ -41,14 +41,6 @@
         "responses": {
           "200": {
             "description": "The enclave's answer and its evidence",
-            "headers": {
-              "Idempotent-Replayed": {
-                "schema": {
-                  "type": "string"
-                },
-                "description": "`true` when the answer repeats an earlier request's"
-              }
-            },
             "content": {
               "application/json": {
                 "schema": {
@@ -140,7 +132,6 @@
               "ApiKeyInvalid",
               "WaasNotEnabled",
               "NotFound",
-              "OperationInProgress",
               "RequestTooLarge",
               "TooManyInFlight",
               "EnclaveUnavailable",
@@ -151,7 +142,6 @@
               "TurnkeyUnavailable",
               "TurnkeyUnauthorized",
               "TurnkeyRateLimited",
-              "ReplayGuardUnavailable",
               "ApiKeyLookupUnavailable"
             ]
           },

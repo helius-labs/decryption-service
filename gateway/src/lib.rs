@@ -7,6 +7,5 @@ pub mod limits;
 pub mod metrics;
 pub mod openapi;
 pub mod project;
-pub mod replay;
 pub mod turnkey;
 pub mod upstream;

@@ -52,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
     {
         tracing::debug!("rustls crypto provider already installed");
     }
-    let state = Arc::new(AppState::new(&config).await?);
+    let state = Arc::new(AppState::new(&config)?);
     let router = app::router(state, config.enclave.max_body_bytes);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     info!(network = %config.network, stage = ?config.stage, listen = %config.listen, "tvc-gateway starting");
