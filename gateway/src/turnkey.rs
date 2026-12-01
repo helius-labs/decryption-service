@@ -6,36 +6,22 @@ use axum::http::StatusCode;
 use bytes::Bytes;
 use cadence_macros::statsd_count;
 use spr_tvc_wire::constants::{QOS_P256_PUBLIC_LEN, SEC1_COMPRESSED_LEN, SHA256_LEN};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use turnkey_client::generated::services::coordinator::public::v1::GetBootProofRequest;
 use turnkey_client::{TurnkeyClient, TurnkeyClientError, TurnkeyP256ApiKey};
 
 use crate::config::{TurnkeyApiKey, TurnkeyConfig};
 use crate::error::ApiError;
-use crate::limits::InFlightLimiter;
-use crate::project::ProjectId;
 
 const TURNKEY_TIMEOUT: Duration = Duration::from_secs(15);
-/// Both Turnkey keys are shared by every project, so their call rate is too.
+/// Turnkey's Boot Proof API key is shared by every project, so its call rate is bounded.
 const MAX_CONCURRENT_TURNKEY_CALLS: usize = 32;
-/// One project's share of those calls, so no project can take them all.
-const MAX_CONCURRENT_TURNKEY_CALLS_PER_PROJECT: u32 = 8;
 const BOOT_PROOF_CACHE_CAPACITY: usize = 256;
 /// A replica's ephemeral key, which signs its answers and names its Boot
 /// Proof: 130 bytes, lowercase hex.
 const EPHEMERAL_KEY_HEX_LEN: usize = QOS_P256_PUBLIC_LEN * 2;
 const TURNKEY_PRIVATE_KEY_HEX_LEN: usize = SHA256_LEN * 2;
 const TURNKEY_PUBLIC_KEY_HEX_LEN: usize = SEC1_COMPRESSED_LEN * 2;
-
-/// Which limits a Turnkey call counts against.
-#[derive(Debug, Clone, Copy)]
-pub enum CallShare<'a> {
-    /// The project's share and the shared bound: a call before any work.
-    Project(&'a ProjectId),
-    /// The shared bound only: a lookup that completes work the enclave
-    /// already did, which the project's share must not waste.
-    Shared,
-}
 
 /// One Boot Proof lookup in flight: what it answered, once it has.
 type BootProofFlight = watch::Receiver<Option<Result<Bytes, ApiError>>>;
@@ -48,12 +34,7 @@ pub struct Turnkey {
     /// callers for the same key share its answer.
     boot_proof_flights: Mutex<HashMap<String, BootProofFlight>>,
     calls: Semaphore,
-    project_calls: InFlightLimiter,
 }
-
-/// One Turnkey call's slots: the project's own, unless the call is exempt
-/// from its share, and a shared one.
-type CallPermit<'a> = (Option<OwnedSemaphorePermit>, SemaphorePermit<'a>);
 
 impl Turnkey {
     pub fn new(config: &TurnkeyConfig) -> anyhow::Result<Self> {
@@ -67,19 +48,14 @@ impl Turnkey {
             boot_proof_cache: Mutex::new(HashMap::new()),
             boot_proof_flights: Mutex::new(HashMap::new()),
             calls: Semaphore::new(MAX_CONCURRENT_TURNKEY_CALLS),
-            project_calls: project_calls(),
         })
     }
 
     /// The Boot Proof JSON for the replica whose ephemeral key is
-    /// `ephemeral_key`, counted against `share`. A replica's proof never
-    /// changes, so it is cached, and concurrent lookups of one key, such as a
-    /// burst after a deploy, make one Turnkey call and share its answer.
-    pub async fn boot_proof(
-        &self,
-        ephemeral_key: &str,
-        share: CallShare<'_>,
-    ) -> Result<Bytes, ApiError> {
+    /// `ephemeral_key`. A replica's proof never changes, so it is cached, and
+    /// concurrent lookups of one key, such as a burst after a deploy, make one
+    /// Turnkey call and share its answer.
+    pub async fn boot_proof(&self, ephemeral_key: &str) -> Result<Bytes, ApiError> {
         if !is_lower_hex(ephemeral_key, EPHEMERAL_KEY_HEX_LEN) {
             return Err(ApiError::InvalidEnclaveAnswer);
         }
@@ -100,7 +76,7 @@ impl Turnkey {
                 continue;
             }
             // A refused slot is this caller's own answer, never shared.
-            let _call = self.call_permit(share)?;
+            let _call = self.call_permit()?;
             let (answer, flight) = watch::channel(None);
             {
                 let mut flights = self
@@ -153,18 +129,12 @@ impl Turnkey {
         Ok(Bytes::from(body))
     }
 
-    /// Slots for one call: one of the project's own unless `share` exempts
-    /// it, then one of the shared ones. Neither waits.
-    fn call_permit(&self, share: CallShare<'_>) -> Result<CallPermit<'_>, ApiError> {
-        let own = match share {
-            CallShare::Project(project) => Some(self.project_calls.try_acquire(project)?),
-            CallShare::Shared => None,
-        };
-        let shared = self.calls.try_acquire().map_err(|_| {
+    /// Acquires one shared Turnkey call slot without waiting.
+    fn call_permit(&self) -> Result<SemaphorePermit<'_>, ApiError> {
+        self.calls.try_acquire().map_err(|_| {
             statsd_count!("turnkey.concurrency_rejected", 1);
             ApiError::TooManyInFlight
-        })?;
-        Ok((own, shared))
+        })
     }
 
     fn cached_boot_proof(&self, ephemeral_key: &str) -> Option<Bytes> {
@@ -205,13 +175,6 @@ impl Drop for FlightLanding<'_> {
             flights.remove(self.ephemeral_key);
         }
     }
-}
-
-fn project_calls() -> InFlightLimiter {
-    InFlightLimiter::new(
-        MAX_CONCURRENT_TURNKEY_CALLS_PER_PROJECT,
-        "turnkey.project_concurrency_rejected",
-    )
 }
 
 /// `name` identifies the key in errors. The key is checked for shape first:

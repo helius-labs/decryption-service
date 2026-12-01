@@ -75,45 +75,15 @@ fn a_key_pair_that_does_not_match_is_refused() {
 }
 
 #[test]
-fn one_project_cannot_take_every_turnkey_call() {
+fn boot_proof_lookups_respect_the_shared_concurrency_cap() {
     crate::metrics::init_for_tests();
     let turnkey = Turnkey::for_tests("http://127.0.0.1:9");
-    let busy = ProjectId::for_tests("busy");
-    let held: Vec<_> = (0..MAX_CONCURRENT_TURNKEY_CALLS_PER_PROJECT)
-        .map(|_| {
-            turnkey
-                .call_permit(CallShare::Project(&busy))
-                .expect("within the project's share")
-        })
+    let held: Vec<_> = (0..MAX_CONCURRENT_TURNKEY_CALLS)
+        .map(|_| turnkey.call_permit().expect("a shared slot"))
         .collect();
-    assert_eq!(
-        turnkey.call_permit(CallShare::Project(&busy)).err(),
-        Some(ApiError::TooManyInFlight)
-    );
-    // The other projects share the rest, and only the rest.
-    let rest = MAX_CONCURRENT_TURNKEY_CALLS - held.len();
-    let others: Vec<_> = (0..rest)
-        .map(|index| {
-            let project = ProjectId::for_tests(&format!("other-{index}"));
-            turnkey
-                .call_permit(CallShare::Project(&project))
-                .expect("a shared slot")
-        })
-        .collect();
-    let late = ProjectId::for_tests("late");
-    assert_eq!(
-        turnkey.call_permit(CallShare::Project(&late)).err(),
-        Some(ApiError::TooManyInFlight)
-    );
-    // An exempt call still counts against the shared bound.
-    assert_eq!(
-        turnkey.call_permit(CallShare::Shared).err(),
-        Some(ApiError::TooManyInFlight)
-    );
-    drop(others);
-    assert!(turnkey.call_permit(CallShare::Project(&late)).is_ok());
+    assert_eq!(turnkey.call_permit().err(), Some(ApiError::TooManyInFlight));
     drop(held);
-    assert!(turnkey.call_permit(CallShare::Project(&busy)).is_ok());
+    assert!(turnkey.call_permit().is_ok());
 }
 
 /// A Turnkey that answers each Boot Proof lookup after `delay`, with the
@@ -176,7 +146,7 @@ async fn burst(turnkey: &Arc<Turnkey>, count: usize) -> Vec<Result<Bytes, ApiErr
     let mut lookups = tokio::task::JoinSet::new();
     for _ in 0..count {
         let turnkey = Arc::clone(turnkey);
-        lookups.spawn(async move { turnkey.boot_proof(&key(), CallShare::Shared).await });
+        lookups.spawn(async move { turnkey.boot_proof(&key()).await });
     }
     lookups.join_all().await
 }
@@ -190,10 +160,7 @@ async fn a_burst_of_lookups_for_one_replica_makes_one_turnkey_call() {
     let first = answers[0].clone().expect("the lookup answered");
     assert!(answers.iter().all(|answer| answer.as_ref() == Ok(&first)));
     // Then the cache answers.
-    assert_eq!(
-        turnkey.boot_proof(&key(), CallShare::Shared).await,
-        Ok(first)
-    );
+    assert_eq!(turnkey.boot_proof(&key()).await, Ok(first));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -213,7 +180,7 @@ async fn a_failed_lookup_answers_its_burst_once_and_the_next_caller_looks_again(
             .all(|answer| answer == &Err(ApiError::TurnkeyUnavailable)),
         "{answers:?}"
     );
-    assert!(turnkey.boot_proof(&key(), CallShare::Shared).await.is_ok());
+    assert!(turnkey.boot_proof(&key()).await.is_ok());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
@@ -223,7 +190,7 @@ async fn a_caller_waiting_on_an_abandoned_lookup_looks_up_itself() {
     let (turnkey, calls) = mock_turnkey(Duration::from_millis(300), Vec::new()).await;
     let first = {
         let turnkey = Arc::clone(&turnkey);
-        tokio::spawn(async move { turnkey.boot_proof(&key(), CallShare::Shared).await })
+        tokio::spawn(async move { turnkey.boot_proof(&key()).await })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         while calls.load(Ordering::SeqCst) == 0 {
@@ -234,35 +201,12 @@ async fn a_caller_waiting_on_an_abandoned_lookup_looks_up_itself() {
     .expect("the first lookup reached Turnkey");
     let second = {
         let turnkey = Arc::clone(&turnkey);
-        tokio::spawn(async move { turnkey.boot_proof(&key(), CallShare::Shared).await })
+        tokio::spawn(async move { turnkey.boot_proof(&key()).await })
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
     first.abort();
     assert!(second.await.expect("the lookup ran").is_ok());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn the_lookup_after_the_enclave_answered_takes_no_slot_of_the_projects_share() {
-    crate::metrics::init_for_tests();
-    let turnkey = Turnkey::for_tests("http://127.0.0.1:9");
-    let busy = ProjectId::for_tests("busy");
-    let _held: Vec<_> = (0..MAX_CONCURRENT_TURNKEY_CALLS_PER_PROJECT)
-        .map(|_| {
-            turnkey
-                .call_permit(CallShare::Project(&busy))
-                .expect("within the project's share")
-        })
-        .collect();
-    assert_eq!(
-        turnkey.boot_proof(&key(), CallShare::Project(&busy)).await,
-        Err(ApiError::TooManyInFlight)
-    );
-    // It reaches Turnkey, which is not there.
-    assert_eq!(
-        turnkey.boot_proof(&key(), CallShare::Shared).await,
-        Err(ApiError::TurnkeyUnavailable)
-    );
 }
 
 #[test]
@@ -291,7 +235,6 @@ impl Turnkey {
             boot_proof_cache: Mutex::new(HashMap::new()),
             boot_proof_flights: Mutex::new(HashMap::new()),
             calls: Semaphore::new(MAX_CONCURRENT_TURNKEY_CALLS),
-            project_calls: project_calls(),
         }
     }
 }

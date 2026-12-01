@@ -36,8 +36,6 @@ pub enum ApiError {
 
     #[error("no such endpoint")]
     NotFound,
-    #[error("an operation with this ciphertext is still running")]
-    OperationInProgress,
     #[error("the body is too large")]
     RequestTooLarge,
     #[error("too many requests in flight")]
@@ -59,8 +57,6 @@ pub enum ApiError {
     TurnkeyUnauthorized,
     #[error("Turnkey rate-limited this gateway")]
     TurnkeyRateLimited,
-    #[error("the replay guard did not answer")]
-    ReplayGuardUnavailable,
     #[error("the API key could not be checked")]
     ApiKeyLookupUnavailable,
 }
@@ -96,7 +92,6 @@ impl ApiError {
             | Self::ApiKeyInvalid => StatusCode::UNAUTHORIZED,
             Self::WaasNotEnabled => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::OperationInProgress => StatusCode::CONFLICT,
             Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::TooManyInFlight | Self::EnclaveRateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::EnclaveUnavailable
@@ -106,7 +101,6 @@ impl ApiError {
             | Self::TurnkeyUnavailable
             | Self::TurnkeyUnauthorized
             | Self::TurnkeyRateLimited
-            | Self::ReplayGuardUnavailable
             | Self::ApiKeyLookupUnavailable => StatusCode::FAILED_DEPENDENCY,
         }
     }
@@ -114,9 +108,7 @@ impl ApiError {
     /// A failure worth retrying soon with the same request.
     const fn retry_after(self) -> Option<HeaderValue> {
         match self {
-            Self::TooManyInFlight | Self::EnclaveRateLimited | Self::OperationInProgress => {
-                Some(RETRY_AFTER_SECS)
-            }
+            Self::TooManyInFlight | Self::EnclaveRateLimited => Some(RETRY_AFTER_SECS),
             _ => None,
         }
     }

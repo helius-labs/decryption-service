@@ -1,4 +1,6 @@
-//! Gateway routing, origin auth, body caps, concurrency, and disconnect replay tests (INV-23, INV-24, INV-25).
+//! Gateway routing, origin auth, body caps, concurrency, and upstream resilience tests (INV-23, INV-24, INV-25).
+
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request as HttpRequest, StatusCode};
@@ -7,7 +9,6 @@ use tower::ServiceExt;
 use super::*;
 use crate::config::EnclaveConfig;
 use crate::project::{PROJECT_ID_HEADER, ProjectId};
-use crate::replay::LocalLedger;
 
 const ORIGIN_AUTH: &str = "Bearer origin-auth-test";
 const PROJECT: &str = "project-a";
@@ -20,9 +21,6 @@ fn state() -> Arc<AppState> {
         request_timeout_ms: 2_000,
         max_body_bytes: 4_096,
         max_in_flight_per_project: 4,
-        replay_window_secs: 360,
-        replay_max_entries: 1_000,
-        replay_redis_url: None,
     };
     let enclave = Enclave::new(enclave).expect("test state did not build");
     Arc::new(AppState {
@@ -31,7 +29,6 @@ fn state() -> Arc<AppState> {
         enclave,
         turnkey: Turnkey::for_tests(UNREACHABLE),
         limiter: InFlightLimiter::new(4, "test.in_flight_rejected"),
-        replay: ReplayLedger::Local(LocalLedger::new(Duration::from_secs(360), 1_000)),
     })
 }
 
@@ -153,9 +150,38 @@ async fn a_direct_request_needs_an_api_key_dev_api_resolves() {
 #[tokio::test]
 async fn a_malformed_operation_is_refused() {
     let state = state();
+    let bad_bodies = [
+        "{}".to_owned(),
+        operation("ABCD"),
+        operation("abc"),
+        r#"{"version":1,"quorum_key_id":"q","quorum_key_epoch":"01","ciphertext":"abcd"}"#
+            .to_owned(),
+        r#"{"version":1,"quorum_key_id":"q","quorum_key_epoch":"1","ciphertext":"abcd","extra":1}"#
+            .to_owned(),
+    ];
+    for body in bad_bodies {
+        assert_eq!(
+            call(&state, request("POST", "/v1/decryption/operations", &body)).await,
+            (StatusCode::BAD_REQUEST, "InvalidJson".to_owned()),
+            "body: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn compose_operated_splices_valid_json_verbatim() {
+    let response = compose_operated(br#"{"version":1,"ok":true}"#, br#"{"proof":"abc"}"#);
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        call(&state, request("POST", "/v1/decryption/operations", "{}")).await,
-        (StatusCode::BAD_REQUEST, "InvalidJson".to_owned())
+        response.headers().get(header::CONTENT_TYPE),
+        Some(&JSON_CONTENT_TYPE)
+    );
+    let body = axum::body::to_bytes(response.into_body(), 4_096)
+        .await
+        .expect("body reads");
+    assert_eq!(
+        body.as_ref(),
+        br#"{"response":{"version":1,"ok":true},"bootProof":{"proof":"abc"}}"#
     );
 }
 
@@ -221,7 +247,7 @@ async fn oversized_enclave_bodies_and_other_routes_are_refused() {
 }
 
 #[tokio::test]
-async fn client_disconnect_completes_upstream_and_records_replay_outcome() {
+async fn client_disconnect_holds_in_flight_permit_until_upstream_completes() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
@@ -254,9 +280,6 @@ async fn client_disconnect_completes_upstream_and_records_replay_outcome() {
         request_timeout_ms: 5_000,
         max_body_bytes: 4_096,
         max_in_flight_per_project: 1,
-        replay_window_secs: 360,
-        replay_max_entries: 1_000,
-        replay_redis_url: None,
     })
     .unwrap();
     let state = Arc::new(AppState {
@@ -265,7 +288,6 @@ async fn client_disconnect_completes_upstream_and_records_replay_outcome() {
         enclave,
         turnkey: Turnkey::for_tests(UNREACHABLE),
         limiter: InFlightLimiter::new(1, "test.in_flight_rejected"),
-        replay: ReplayLedger::Local(LocalLedger::new(Duration::from_secs(360), 1_000)),
     });
 
     let body = operation("deadbeef");
@@ -288,8 +310,7 @@ async fn client_disconnect_completes_upstream_and_records_replay_outcome() {
             .is_err()
     );
 
-    // Let the enclave finish; the detached task records the outcome and drops
-    // the permit.
+    // Let the enclave finish; the detached task drops the permit.
     release.notify_one();
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -302,22 +323,10 @@ async fn client_disconnect_completes_upstream_and_records_replay_outcome() {
     })
     .await
     .expect("detached task must release permit once upstream completes");
-
-    // Retrying now gets the recorded 400 outcome instead of sticking on
-    // OperationInProgress.
-    let response = router(Arc::clone(&state), 4_096)
-        .oneshot(request("POST", "/v1/decryption/operations", &body))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        response.headers().get(IDEMPOTENT_REPLAYED),
-        Some(&HeaderValue::from_static("true"))
-    );
 }
 
 #[tokio::test]
-async fn upstream_429_returns_problem_and_releases_replay_claim() {
+async fn upstream_429_returns_problem_and_allows_retry() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -360,9 +369,6 @@ async fn upstream_429_returns_problem_and_releases_replay_claim() {
         request_timeout_ms: 5_000,
         max_body_bytes: 4_096,
         max_in_flight_per_project: 4,
-        replay_window_secs: 360,
-        replay_max_entries: 1_000,
-        replay_redis_url: None,
     })
     .unwrap();
     let state = Arc::new(AppState {
@@ -371,13 +377,12 @@ async fn upstream_429_returns_problem_and_releases_replay_claim() {
         enclave,
         turnkey: Turnkey::for_tests(UNREACHABLE),
         limiter: InFlightLimiter::new(4, "test.in_flight_rejected"),
-        replay: ReplayLedger::Local(LocalLedger::new(Duration::from_secs(360), 1_000)),
     });
 
     let body = operation("cafebabe");
 
-    // Attempt 1 hits ingress rate limit -> RFC 9457 429 with Retry-After, no
-    // raw upstream text leaked, and replay claim is released.
+    // Attempt 1 hits ingress rate limit -> RFC 9457 429 with Retry-After and no
+    // raw upstream text leaked.
     let first = router(Arc::clone(&state), 4_096)
         .oneshot(request("POST", "/v1/decryption/operations", &body))
         .await
@@ -391,7 +396,6 @@ async fn upstream_429_returns_problem_and_releases_replay_claim() {
         first.headers().get(header::RETRY_AFTER),
         Some(&HeaderValue::from_static("1"))
     );
-    assert!(first.headers().get(IDEMPOTENT_REPLAYED).is_none());
     let first_body = axum::body::to_bytes(first.into_body(), 4_096)
         .await
         .unwrap();
@@ -401,25 +405,11 @@ async fn upstream_429_returns_problem_and_releases_replay_claim() {
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    // Attempt 2 with the exact same ciphertext must reach the enclave rather
-    // than replaying the earlier 429 from the ledger.
+    // Attempt 2 with the same ciphertext forwards cleanly to the enclave.
     let second = router(Arc::clone(&state), 4_096)
         .oneshot(request("POST", "/v1/decryption/operations", &body))
         .await
         .unwrap();
     assert_eq!(second.status(), StatusCode::BAD_REQUEST);
-    assert!(second.headers().get(IDEMPOTENT_REPLAYED).is_none());
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
-
-    // Attempt 3 replays the recorded enclave response without hitting upstream.
-    let third = router(Arc::clone(&state), 4_096)
-        .oneshot(request("POST", "/v1/decryption/operations", &body))
-        .await
-        .unwrap();
-    assert_eq!(third.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        third.headers().get(IDEMPOTENT_REPLAYED),
-        Some(&HeaderValue::from_static("true"))
-    );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
