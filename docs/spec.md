@@ -46,7 +46,7 @@ A request that reaches the gateway without the edge proxy's `Authorization` head
 | Term | Definition |
 | --- | --- |
 | Edge proxy | The public Helius edge. Admits an API key and forwards `/v1/decryption/*` to the gateway. |
-| Gateway | The private process that calls the enclave and Turnkey, and stores a replay of the first answer. |
+| Gateway | The private process that calls the enclave and Turnkey. |
 | Enclave | The decryption process inside a Turnkey Nitro replica. Holds the Quorum seed and the viewing secrets. |
 | Quorum key | The release's P-256 key pair. Clients encrypt requests to its encryption half. The enclave proves it can use that key. |
 | Trust root | The immutable mainnet anchors compiled into the SDK: network, security domain, Quorum public key, AWS Nitro root CA, release authority keys and threshold, revocation epoch floor, and maximum policy lifetime, paired with a bundled fallback policy. |
@@ -70,7 +70,7 @@ Both calls are the `operation` inside one `POST /v1/decryption/operations`. The 
 
 `PublicKeys` is sealed to the Quorum key, because that is the only request the service accepts on `/v1/operations`. `Decrypt` also requires the owner's Ed25519 signature, or a grantee's signature plus the owner's grant.
 
-The gateway forwards the operations ciphertext unchanged. It keys a replay ledger by project and request envelope under the prefix `/v1/decryption`. The configured window is 360 seconds. A repeat returns the first answer and sets `Idempotent-Replayed: true`. The current admission limits are a 10 MiB body and 16 in-flight calls per project (`gateway/configs/config.yaml`).
+The gateway forwards the operations ciphertext unchanged. The current admission limits are a 10 MiB body and 16 in-flight calls per project (`gateway/configs/config.yaml`).
 
 The enclave's own ceiling is 10 MiB for the encrypted request and the encrypted result, the same cap as the indexer. It rejects a larger body before opening any ciphertext. The SDK splits a decrypt on the verified policy's ceiling, before signing. There is no item cap. The enclave has no separate in-flight limit, so concurrent connections can multiply that ceiling by the connection count.
 
@@ -218,7 +218,7 @@ sequenceDiagram
     Service-->>Grantee: plaintexts, nullifier secret
 ```
 
-The request still travels the [Operations](#operations) path. The edge proxy and the gateway forward the ciphertext. The gateway can replay the first answer for 360 seconds. Neither one reads the grant.
+The request still travels the [Operations](#operations) path. The edge proxy and the gateway forward the ciphertext unchanged. Neither one reads the grant.
 
 ### Who signs what
 
@@ -286,7 +286,7 @@ Any failure rejects the whole request. The enclave returns no plaintext.
 | Expiry is the only revocation | The owner stops handing out new grants. A request whose window still contains the enclave clock succeeds. There is no revoke call. |
 | The grant names no notes | The grantee opens any note of that owner, and can ask for the nullifier secret alone. |
 | The reply carries the nullifier secret | The grantee keeps that secret after the window ends. Known notes of that owner can be linked. A Solana spend still needs the owner's signature on the transaction. |
-| The gateway replays one ciphertext for 360 seconds | That repeat returns the first answer and does not ask the enclave again. After the ledger drops it, the enclave checks the clock. A replay opens only for the response key inside the signed request. |
+| A resent ciphertext reaches the enclave again | The enclave checks the clock on every call. A replay opens only for the response key inside the signed request. |
 | The grantee signature covers the grant bytes | Replacing the grant, or the owner's signature on it, breaks the grantee signature. |
 | `PublicKeys` takes no grant | Anyone who can seal a request to the Quorum key can read the viewing public key and the nullifier public key. |
 
@@ -330,7 +330,7 @@ let mut keys = client.keys_for(&grantee, &grant)?;
 | Data | Visible to | Why |
 | --- | --- | --- |
 | Owner tag, ciphertext, ephemeral public key, salt, commitment | The chain and the indexer | The transfer publishes them so the wallet can find and check the note |
-| API key, project id, body sizes, timing | Edge proxy and gateway | Admission, project limits, and the replay ledger |
+| API key, project id, body sizes, timing | Edge proxy and gateway | Admission and project limits |
 | Quorum key id, epoch, App Proof | Edge proxy, gateway, and anyone who sees the request or reply | They are outside the QOS envelope |
 | Note plaintext, viewing secret | The enclave, then the wallet that holds the response key | The viewing secret is derived inside the enclave and is not in the reply |
 | Nullifier secret | The enclave, the authorized caller, and the prover at sweep | `Decrypt` returns it so the owner can spend. A grantee receives the same secret |
@@ -343,7 +343,7 @@ The indexer sees the wallet's queries. Deposits, withdrawals, and timing reveal 
 
 The note on chain is X25519 between the sender and the enclave. SPR runs HKDF-SHA256 over that shared secret, both public keys, the cipher domain, the salt, and the slot, and uses the output as an AES-256-CTR key and nonce. Confidentiality needs the X25519 private keys and a fresh key and nonce for every plaintext. CTR does not authenticate a ciphertext. The wallet checks the decoded note against the published commitment before accepting it. Encrypted memos sit outside that commitment and are not trusted. `Transfer` uses the domain `TSPP/tx`. `RingDeposit` uses `TSPP/ring_deposit` and slot zero.
 
-The request is a QOS envelope. Its AES-256-GCM key comes from ephemeral P-256 ECDH, and GCM covers the ciphertext and both public keys. Anyone can encrypt to the Quorum public key, which is why `Decrypt` still requires the owner's signature, or a grantee's signature plus the owner's grant. A v1 signature does not expire. Replaying the request at the enclave only produces another ciphertext for the original response key. The gateway's ledger returns the first of those answers.
+The request is a QOS envelope. Its AES-256-GCM key comes from ephemeral P-256 ECDH, and GCM covers the ciphertext and both public keys. Anyone can encrypt to the Quorum public key, which is why `Decrypt` still requires the owner's signature, or a grantee's signature plus the owner's grant. A v1 signature does not expire. Replaying the request at the enclave only produces another ciphertext for the original response key.
 
 The reply is a QOS envelope to the one-time response key. A relay cannot swap that key without breaking the owner's signature. The App Proof authenticates the reply. The response private key opens it.
 

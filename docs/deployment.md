@@ -239,9 +239,9 @@ When Turnkey releases a new QOS version that changes `PCR0–3`:
 ## Gateway deployment
 
 - Built and deployed independently via standard Helius infrastructure CI/CD (build -> devnet -> mainnet progressive rollout and rollback).
-- Holds static `enclave.base_url` per network, a **read-only** Turnkey API key scoped solely to `getBootProof`, the edge-proxy origin credential, Dev API configuration, and Redis replay-ledger URL. Needs no release-policy configuration or Gatekeeper route additions.
+- Holds static `enclave.base_url` per network, a **read-only** Turnkey API key scoped solely to `getBootProof`, the edge-proxy origin credential, and Dev API configuration. Needs no Redis, release-policy configuration, or Gatekeeper route additions.
 - Coordinates with enclave upgrades only when the wire protocol version (`API_VERSION`) changes.
-- Observability must alert on: policy expiry countdown (`< 14d` warning, `< 7d` critical), Boot Proof lookup/verification failure spikes, gateway 4xx/5xx and latency regressions, and Redis replay-ledger unavailability.
+- Observability must alert on: policy expiry countdown (`< 14d` warning, `< 7d` critical), Boot Proof lookup/verification failure spikes, and gateway 4xx/5xx and latency regressions.
 
 ## Disaster recovery and rotation
 

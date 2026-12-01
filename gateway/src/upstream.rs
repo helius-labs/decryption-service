@@ -6,28 +6,12 @@ use bytes::{Bytes, BytesMut};
 use cadence_macros::{statsd_count, statsd_time};
 use reqwest::redirect::Policy;
 
-use spr_tvc_wire::EncryptedRequest;
-
 use crate::config::EnclaveConfig;
 use crate::error::ApiError;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const JSON: HeaderValue = HeaderValue::from_static("application/json");
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
-    Operations,
-}
-
-impl Target {
-    #[inline]
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Operations => "enclave_operations",
-        }
-    }
-}
-
+const OPERATIONS_TARGET: &str = "enclave_operations";
 const ENCLAVE_UNAVAILABLE: ApiError = ApiError::EnclaveUnavailable;
 
 /// An enclave answer passed to the client: its status, content type and body.
@@ -71,40 +55,35 @@ impl Enclave {
         Ok(Self { http, config })
     }
 
-    pub async fn operations(&self, request: &EncryptedRequest) -> Result<Forwarded, ApiError> {
+    pub async fn operations(&self, body: Bytes) -> Result<Forwarded, ApiError> {
         let url = format!("{}/v1/operations", self.config.base_url);
-        self.send(Target::Operations, self.http.post(url).json(request))
-            .await
-    }
-
-    async fn send(
-        &self,
-        target: Target,
-        request: reqwest::RequestBuilder,
-    ) -> Result<Forwarded, ApiError> {
         let started = Instant::now();
-        let result = request
+        let result = self
+            .http
+            .post(url)
+            .header(header::CONTENT_TYPE, JSON)
             .header(header::ACCEPT, JSON)
             .timeout(Duration::from_millis(self.config.request_timeout_ms))
+            .body(body)
             .send()
             .await;
         let response = result.map_err(|error| {
-            tracing::warn!(target = target.name(), %error, "enclave request failed");
-            statsd_count!("upstream.failed", 1, "target" => target.name());
+            tracing::warn!(target = OPERATIONS_TARGET, %error, "enclave request failed");
+            statsd_count!("upstream.failed", 1, "target" => OPERATIONS_TARGET);
             ENCLAVE_UNAVAILABLE
         })?;
         let status = response.status();
-        statsd_time!("upstream.latency", started.elapsed(), "target" => target.name(), "status" => status.as_str());
+        statsd_time!("upstream.latency", started.elapsed(), "target" => OPERATIONS_TARGET, "status" => status.as_str());
         if status == StatusCode::TOO_MANY_REQUESTS {
             tracing::warn!(
-                target = target.name(),
+                target = OPERATIONS_TARGET,
                 "enclave ingress rate-limited the request"
             );
-            statsd_count!("upstream.rate_limited", 1, "target" => target.name());
+            statsd_count!("upstream.rate_limited", 1, "target" => OPERATIONS_TARGET);
             return Err(ApiError::EnclaveRateLimited);
         }
         if status.is_server_error() {
-            tracing::warn!(target = target.name(), %status, "enclave answered with a server error");
+            tracing::warn!(target = OPERATIONS_TARGET, %status, "enclave answered with a server error");
             return Err(ENCLAVE_UNAVAILABLE);
         }
         let content_type = response
@@ -112,7 +91,7 @@ impl Enclave {
             .get(header::CONTENT_TYPE)
             .cloned()
             .unwrap_or(JSON);
-        let body = read_capped(target, response, self.config.max_body_bytes).await?;
+        let body = read_capped(response, self.config.max_body_bytes).await?;
         Ok(Forwarded {
             status,
             content_type,
@@ -122,12 +101,11 @@ impl Enclave {
 }
 
 async fn read_capped(
-    target: Target,
     mut response: reqwest::Response,
     max_body_bytes: usize,
 ) -> Result<Bytes, ApiError> {
     let too_large = || {
-        statsd_count!("upstream.response_too_large", 1, "target" => target.name());
+        statsd_count!("upstream.response_too_large", 1, "target" => OPERATIONS_TARGET);
         ApiError::UpstreamResponseTooLarge
     };
     if response
@@ -139,7 +117,7 @@ async fn read_capped(
     let mut body = BytesMut::new();
     loop {
         let chunk = response.chunk().await.map_err(|error| {
-            tracing::warn!(target = target.name(), %error, "enclave body read failed");
+            tracing::warn!(target = OPERATIONS_TARGET, %error, "enclave body read failed");
             ENCLAVE_UNAVAILABLE
         })?;
         let Some(chunk) = chunk else {

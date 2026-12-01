@@ -62,12 +62,6 @@ pub struct EnclaveConfig {
     pub request_timeout_ms: u64,
     pub max_body_bytes: usize,
     pub max_in_flight_per_project: u32,
-    pub replay_window_secs: u64,
-    pub replay_max_entries: usize,
-    /// Redis every gateway task shares its replay guard through, such as
-    /// `rediss://host:6379/2`. Absent, each process keeps its own.
-    #[serde(default)]
-    pub replay_redis_url: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -142,10 +136,6 @@ impl Config {
         anyhow::ensure!(
             self.enclave.max_in_flight_per_project > 0,
             "enclave.max_in_flight_per_project must be positive"
-        );
-        anyhow::ensure!(
-            self.enclave.replay_window_secs > 0 && self.enclave.replay_max_entries > 0,
-            "enclave replay window and capacity must be positive"
         );
         Ok(())
     }
