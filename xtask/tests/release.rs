@@ -5,7 +5,8 @@ use std::fs;
 use clap::Parser;
 
 use crate::tools::Credentials;
-use crate::Cli;
+use crate::{network_config, Cli, HostedOperator, ReleaseConfig};
+use spr_decryption_wire::types::Network;
 
 #[test]
 fn cli_validates_inputs_for_all_operator_and_policy_commands() {
@@ -68,6 +69,8 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
             "--commit",
             &sha,
             "--approve",
+            "--operator-id",
+            "op-1",
             "--yes",
         ],
         vec![
@@ -90,8 +93,18 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
             "dep-1",
             "--commit",
             &sha,
-            "--operator-id",
-            "op-1",
+            "--approve",
+        ],
+        vec![
+            "xtask",
+            "review",
+            "--network",
+            "mainnet",
+            "--deploy-id",
+            "dep-1",
+            "--commit",
+            &sha,
+            "--provision",
         ],
         vec![
             "xtask",
@@ -104,9 +117,19 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
             &sha,
             "--approve",
             "--operator-id",
+            "   ",
+        ],
+        vec![
+            "xtask",
+            "review",
+            "--network",
+            "mainnet",
+            "--deploy-id",
+            "dep-1",
+            "--commit",
+            &sha,
+            "--operator-id",
             "op-1",
-            "--serial",
-            "abcd",
         ],
         vec![
             "xtask",
@@ -136,6 +159,17 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
             "   ",
         ],
         vec!["xtask", "devnet", "--commit", &short_sha],
+        vec!["xtask", "devnet", "--commit", &sha, "--operator-id", " "],
+        vec![
+            "xtask",
+            "devnet",
+            "--commit",
+            &sha,
+            "--operator-id",
+            "op-1",
+            "--operator-id",
+            "op-1",
+        ],
         vec![
             "xtask",
             "devnet",
@@ -214,8 +248,21 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
             &sha,
             "--reproduce",
             "--approve",
-            "--serial",
-            "1234",
+            "--operator-id",
+            "op-1",
+        ],
+        vec![
+            "xtask",
+            "review",
+            "--network",
+            "mainnet",
+            "--deploy-id",
+            "dep-1",
+            "--commit",
+            &sha,
+            "--provision",
+            "--operator-id",
+            "op-1",
         ],
         vec![
             "xtask",
@@ -227,6 +274,9 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
             "--commit",
             &sha,
             "--approve",
+            "--provision",
+            "--operator-id",
+            "op-1",
             "--yes",
         ],
         vec![
@@ -254,7 +304,17 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
             "--deploy-id",
             "dep-0",
         ],
-        vec!["xtask", "devnet", "--commit", &sha, "--operator-id", "op-1"],
+        vec!["xtask", "devnet", "--commit", &sha],
+        vec![
+            "xtask",
+            "devnet",
+            "--commit",
+            &sha,
+            "--operator-id",
+            "op-1",
+            "--operator-id",
+            "op-2",
+        ],
         vec![
             "xtask",
             "policy",
@@ -335,4 +395,82 @@ fn tvc_uses_the_active_profile_and_ignores_nested_operator_ids() {
         Credentials::profile(dir.path()).unwrap().organization_id,
         "active-org"
     );
+}
+
+#[test]
+fn hosted_operator_config_validates_thresholds_and_resolves_selectors() {
+    let config: ReleaseConfig =
+        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
+    let devnet = network_config(&config, Network::Devnet).unwrap();
+    assert_eq!(devnet.quorum_threshold, 2);
+    assert_eq!(devnet.hosted_operators.len(), 3);
+
+    // Default selection returns the first `quorum_threshold` hosted operator IDs.
+    let defaults = devnet.resolve_operator_ids(&[]).unwrap();
+    assert_eq!(
+        defaults,
+        vec![
+            devnet.hosted_operators[0].operator_id.clone(),
+            devnet.hosted_operators[1].operator_id.clone(),
+        ]
+    );
+
+    // Explicit selectors resolve by either operator UUID or operator name.
+    assert_eq!(
+        devnet
+            .resolve_operator_id(&devnet.hosted_operators[2].name)
+            .unwrap(),
+        devnet.hosted_operators[2].operator_id
+    );
+    assert_eq!(
+        devnet
+            .resolve_operator_ids(&[
+                devnet.hosted_operators[0].name.clone(),
+                devnet.hosted_operators[2].operator_id.clone(),
+            ])
+            .unwrap(),
+        vec![
+            devnet.hosted_operators[0].operator_id.clone(),
+            devnet.hosted_operators[2].operator_id.clone(),
+        ]
+    );
+
+    // Unknown selectors and name+UUID duplicates fail closed.
+    assert!(devnet.resolve_operator_id("unknown-operator").is_err());
+    assert!(devnet
+        .resolve_operator_ids(&[
+            devnet.hosted_operators[0].name.clone(),
+            devnet.hosted_operators[0].operator_id.clone(),
+        ])
+        .is_err());
+
+    // Invalid hosted-operator configs fail closed in `network_config`.
+    let mut bad_threshold: ReleaseConfig =
+        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
+    bad_threshold.networks.devnet.quorum_threshold = 4;
+    assert!(network_config(&bad_threshold, Network::Devnet).is_err());
+
+    let mut dup_id: ReleaseConfig =
+        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
+    dup_id
+        .networks
+        .devnet
+        .hosted_operators
+        .push(HostedOperator {
+            name: "decryption-service-devnet-operator-4".into(),
+            operator_id: dup_id.networks.devnet.hosted_operators[0]
+                .operator_id
+                .clone(),
+        });
+    assert!(network_config(&dup_id, Network::Devnet).is_err());
+
+    let mut mainnet_low_threshold: ReleaseConfig =
+        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
+    let mut mainnet_cfg: crate::NetworkConfig =
+        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json"))
+            .map(|c: ReleaseConfig| c.networks.devnet)
+            .unwrap();
+    mainnet_cfg.quorum_threshold = 1;
+    mainnet_low_threshold.networks.mainnet = Some(mainnet_cfg);
+    assert!(network_config(&mainnet_low_threshold, Network::Mainnet).is_err());
 }

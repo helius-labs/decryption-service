@@ -2,6 +2,7 @@ mod policy;
 mod stage;
 mod tools;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,7 @@ use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use spr_decryption_wire::constants::SHA256_LEN;
+use spr_decryption_wire::constants::{MIN_MAINNET_THRESHOLD, SHA256_LEN};
 use spr_decryption_wire::encoding::{decimal_u64, hex as wire_hex};
 use spr_decryption_wire::release::IdentityPcrs;
 use spr_decryption_wire::types::Network;
@@ -86,18 +87,15 @@ pub(crate) struct ReviewArgs {
     /// Optional signed policy JSON to check manifest-nonce and PCR compatibility against.
     #[arg(long)]
     pub(crate) policy: Option<PathBuf>,
-    /// Run `tvc deploy approve` after printing the verified diff and confirming.
+    /// Run `tvc deploy approve` for `--operator-id` after printing the verified diff and confirming.
     #[arg(long)]
     pub(crate) approve: bool,
-    /// Optional hosted operator UUID passed to `tvc deploy approve --operator-id`.
+    /// Run `tvc deploy provision` for `--operator-id` after printing the verified diff and confirming.
+    #[arg(long)]
+    pub(crate) provision: bool,
+    /// Turnkey-hosted operator UUID (or configured operator name) for `--approve` / `--provision`.
     #[arg(long)]
     pub(crate) operator_id: Option<String>,
-    /// Optional YubiKey serial (hex) passed to `tvc deploy approve --serial`.
-    #[arg(long)]
-    pub(crate) serial: Option<String>,
-    /// After approval, provision the hosted quorum share for this operator UUID.
-    #[arg(long)]
-    pub(crate) provision_hosted_operator: Option<String>,
     /// Skip the interactive confirmation prompt before invoking `tvc deploy approve` (devnet only).
     #[arg(long)]
     pub(crate) yes: bool,
@@ -147,9 +145,9 @@ pub(crate) struct DevnetArgs {
     /// Resume an existing devnet candidate deployment ID instead of creating a new one.
     #[arg(long)]
     pub(crate) deploy_id: Option<String>,
-    /// Hosted operator UUID for `tvc deploy approve` and `tvc deploy provision`.
-    #[arg(long)]
-    pub(crate) operator_id: Option<String>,
+    /// Turnkey-hosted operator UUIDs (or names) for approve + provision (repeatable; defaults to quorum threshold from release.json).
+    #[arg(long = "operator-id")]
+    pub(crate) operator_ids: Vec<String>,
     /// Optional devnet policy pin JSON for policy compatibility and synthetic round-trip check.
     #[arg(long)]
     pub(crate) policy: Option<PathBuf>,
@@ -289,25 +287,26 @@ impl Command {
             Self::Review(args) => {
                 validate_deploy_id(&args.deploy_id)?;
                 validate_commit(&args.commit)?;
+                let mutating = args.approve || args.provision;
                 ensure!(
-                    !(args.operator_id.is_some() && args.serial.is_some()),
-                    "pass at most one of --operator-id or --serial"
+                    !mutating
+                        || args
+                            .operator_id
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty()),
+                    "--operator-id is required when --approve or --provision is set"
                 );
                 ensure!(
-                    args.operator_id.is_none() || args.approve,
-                    "--operator-id requires --approve"
-                );
-                ensure!(
-                    args.serial.is_none() || args.approve,
-                    "--serial requires --approve"
+                    args.operator_id.is_none() || mutating,
+                    "--operator-id requires --approve or --provision"
                 );
                 ensure!(
                     !(args.yes && args.network == Network::Mainnet),
                     "--yes is disabled on mainnet; confirm interactively before approving"
                 );
                 ensure!(
-                    !args.yes || args.approve || args.provision_hosted_operator.is_some(),
-                    "--yes requires --approve or --provision-hosted-operator"
+                    !args.yes || mutating,
+                    "--yes requires --approve or --provision"
                 );
             }
             Self::Promote(args) => {
@@ -324,6 +323,14 @@ impl Command {
                 validate_commit(&args.commit)?;
                 if let Some(id) = &args.deploy_id {
                     validate_deploy_id(id)?;
+                }
+                let mut seen = HashSet::new();
+                for op in &args.operator_ids {
+                    ensure!(!op.trim().is_empty(), "--operator-id must not be empty");
+                    ensure!(
+                        seen.insert(op.as_str()),
+                        "duplicate --operator-id value '{op}'"
+                    );
                 }
                 ensure!(
                     args.ready_timeout_secs > 0,
@@ -424,6 +431,13 @@ pub(crate) struct Networks {
     pub(crate) mainnet: Option<NetworkConfig>,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HostedOperator {
+    pub(crate) name: String,
+    pub(crate) operator_id: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct NetworkConfig {
@@ -435,6 +449,61 @@ pub(crate) struct NetworkConfig {
     pub(crate) quorum_key_id: String,
     #[serde(with = "decimal_u64")]
     pub(crate) quorum_key_epoch: u64,
+    pub(crate) quorum_threshold: u32,
+    pub(crate) hosted_operators: Vec<HostedOperator>,
+}
+
+impl NetworkConfig {
+    pub(crate) fn resolve_operator_id(&self, selector: &str) -> Result<String> {
+        let trimmed = selector.trim();
+        ensure!(!trimmed.is_empty(), "--operator-id must not be empty");
+        if let Some(op) = self
+            .hosted_operators
+            .iter()
+            .find(|op| op.operator_id == trimmed || op.name == trimmed)
+        {
+            return Ok(op.operator_id.clone());
+        }
+        let configured: Vec<String> = self
+            .hosted_operators
+            .iter()
+            .map(|op| format!("{} ({})", op.name, op.operator_id))
+            .collect();
+        anyhow::bail!(
+            "unknown hosted operator '{trimmed}'; configured operators: {}",
+            configured.join(", ")
+        )
+    }
+
+    pub(crate) fn resolve_operator_ids(&self, selectors: &[String]) -> Result<Vec<String>> {
+        if selectors.is_empty() {
+            let count =
+                usize::try_from(self.quorum_threshold).context("quorumThreshold out of range")?;
+            ensure!(
+                count > 0 && count <= self.hosted_operators.len(),
+                "invalid quorumThreshold {} for {} hosted operators",
+                self.quorum_threshold,
+                self.hosted_operators.len()
+            );
+            return Ok(self
+                .hosted_operators
+                .iter()
+                .take(count)
+                .map(|op| op.operator_id.clone())
+                .collect());
+        }
+        let mut resolved = Vec::with_capacity(selectors.len());
+        let mut seen = HashSet::new();
+        for selector in selectors {
+            let id = self.resolve_operator_id(selector)?;
+            ensure!(
+                seen.insert(id.clone()),
+                "duplicate hosted operator '{id}' in --operator-id list"
+            );
+            resolved.push(id);
+        }
+        Ok(resolved)
+    }
 }
 
 #[derive(Deserialize)]
@@ -487,6 +556,33 @@ pub(crate) fn network_config(config: &ReleaseConfig, network: Network) -> Result
             && app.quorum_key_epoch > 0,
         "incomplete {network} app config"
     );
+    let min_threshold = match network {
+        Network::Mainnet => u32::from(MIN_MAINNET_THRESHOLD),
+        Network::Devnet => 1,
+    };
+    ensure!(
+        app.quorum_threshold >= min_threshold
+            && (app.quorum_threshold as usize) <= app.hosted_operators.len(),
+        "{network} quorumThreshold ({}) must be in {}..={}",
+        app.quorum_threshold,
+        min_threshold,
+        app.hosted_operators.len()
+    );
+    let mut names = HashSet::new();
+    let mut ids = HashSet::new();
+    for op in &app.hosted_operators {
+        ensure!(
+            !op.name.is_empty()
+                && op.name.trim() == op.name
+                && !op.operator_id.is_empty()
+                && op.operator_id.trim() == op.operator_id,
+            "{network} hostedOperators entries must have non-empty trimmed name and operatorId"
+        );
+        ensure!(
+            names.insert(op.name.as_str()) && ids.insert(op.operator_id.as_str()),
+            "{network} hostedOperators entries must have unique name and operatorId"
+        );
+    }
     Ok(app)
 }
 
@@ -494,7 +590,7 @@ pub(crate) fn app_config(network: Network) -> Result<AppConfig> {
     read_json(
         &Path::new(DEPLOY_DIR)
             .join(network.as_str())
-            .join(format!("spr-{APP}-{network}.app.json")),
+            .join(format!("{APP}-{network}.app.json")),
     )
 }
 

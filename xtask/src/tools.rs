@@ -61,7 +61,7 @@ pub(crate) fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Runs a long-lived or interactive subprocess (e.g., `tvc deploy approve` with hardware prompts
+/// Runs a long-lived or interactive subprocess (e.g., interactive `tvc deploy approve`
 /// or local reproducible `docker build`) with inherited stdio and no 60s kill timeout.
 pub(crate) fn run_interactive(command: &mut Command) -> Result<()> {
     let status = command

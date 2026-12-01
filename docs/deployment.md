@@ -35,7 +35,7 @@ Only a change to the **immutable trust root** (Quorum public key, security domai
 flowchart TB
   CI["GitHub Actions (untrusted builder)<br/>Builds OCI image + SLSA provenance<br/>Zero Turnkey secrets"]
   GHCR["GHCR (public)<br/>Immutable @sha256 image"]
-  Ops["Operators (local CLI + hardware keys)<br/>Verify provenance / reproducible hash + ManifestV2<br/>Approve manifest, forward shares, promote"]
+  Ops["Operators (local CLI + Turnkey-hosted operators)<br/>Verify provenance / reproducible hash + ManifestV2<br/>Approve manifest, provision hosted shares, promote"]
   Auth["Release Authorities (offline / hardware keys)<br/>Sign ReleasePolicy (threshold >= 2)"]
   CDN["Static Public CDN (S3+CloudFront / R2)<br/>Serves signed ReleasePolicy JSON<br/>Zero Gatekeeper changes"]
   TVC["Turnkey TVC (one app per network)<br/>Hosts Nitro enclave replicas<br/>Self-serves Boot Proof via /dev/nsm"]
@@ -55,9 +55,10 @@ flowchart TB
 Core security invariants:
 
 1. **CI is untrusted for enclave code and keys.** GitHub Actions holds no Turnkey write credentials, no operator approval keys, no Quorum shares, and no Release Authority signing keys. A compromised CI runner or cache cannot push unreviewed code into production or weaken client verification.
-2. **Operators verify what they sign.** Operators never blindly approve a `deploy_id` pasted from CI. Each operator runs a local verification CLI that fetches `ManifestV2` from Turnkey, checks SLSA provenance (and optionally reproduces `/tvc_app` locally), verifies every manifest invariant, and diffs against the live deployment before signing with their hardware key.
-3. **CDN and edge proxy are untrusted for policy and enclave identity.** A static CDN serves the public signed `ReleasePolicy` JSON, and the Helius edge proxy authenticates API keys and relays encrypted operations + enclave self-served Boot Proofs, while wallets verify every signature, PCR, manifest approval, and policy bound offline against their pinned trust root.
-4. **One Turnkey app per network.** The edge proxy's upstream enclave origin is static per network (`devnet` and `mainnet`), eliminating coordinated URL cutovers during routine enclave upgrades.
+2. **Operators verify what they approve.** Operators never blindly approve a `deploy_id` pasted from CI. Each operator runs a local verification CLI that fetches `ManifestV2` from Turnkey, checks SLSA provenance (and optionally reproduces `/tvc_app` locally), verifies every manifest invariant, and diffs against the live deployment before approving through their Turnkey-hosted operator identity.
+3. **Turnkey-hosted threshold custody.** Operator identities (`tvc operator create --kind hosted`) and the Shamir-split Quorum key (`tvc keys create-quorum-key --threshold T`) live inside Turnkey's HSM/enclave infrastructure rather than on operator laptops or YubiKeys. Mainnet requires `manifestSet.threshold >= 2` and `shareSet.threshold >= 2` with distinct Turnkey wallets gated by Turnkey organization consensus policies.
+4. **CDN and edge proxy are untrusted for policy and enclave identity.** A static CDN serves the public signed `ReleasePolicy` JSON, and the Helius edge proxy authenticates API keys and relays encrypted operations + enclave self-served Boot Proofs, while wallets verify every signature, PCR, manifest approval, and policy bound offline against their pinned trust root.
+5. **One Turnkey app per network.** The edge proxy's upstream enclave origin is static per network (`devnet` and `mainnet`), eliminating coordinated URL cutovers during routine enclave upgrades.
 
 ## R1. Single reproducible enclave artifact
 
@@ -89,7 +90,16 @@ Devnet optimizes for fast developer feedback while exercising the real non-debug
 
 Because a single Turnkey app routes traffic only to its active deployment, pre-mainnet runtime confidence comes from verifying the exact same image digest live on devnet first, and operator verification is the production gate.
 
-All four commands live in the local operator CLI (`cargo xtask` / `spr-deploy`) and authenticate directly to Turnkey via the operator's local `tvc` profile or hardware key:
+All four commands live in the local operator CLI (`cargo xtask`) and authenticate directly to Turnkey via the operator's local `tvc` profile (`tvc login` or `TVC_*` env vars) to drive Turnkey-hosted operators:
+
+### 0. One-time Turnkey-hosted app bootstrap (per network)
+
+Each network (`devnet` and `mainnet`) is provisioned once with `N` Turnkey-hosted operators (2-of-3 recommended), each backed by its own Turnkey wallet, and a Turnkey-hosted threshold Quorum key:
+
+1. Create `N` hosted operators: `tvc operator create --kind hosted --name decryption-service-<network>-operator-<i> --wallet-name decryption-service-<network>-operator-<i>`. On mainnet, attach separate Turnkey organization consensus policies to each operator wallet.
+2. Create the hosted threshold Quorum key encrypted to those operator IDs: `tvc keys create-quorum-key --threshold 2 --operator-ids <op1>,<op2>,<op3>`.
+3. Wire those `existingOperatorIds` into both `manifestSetParams` and `shareSetParams` (threshold `2`, `enableEgress: false`, `dangerousEnableDebugModeDeployments: false`) in `decryption-service/deploy/<network>/decryption-service-<network>.app.json`, and run `tvc app create --config-file ...`.
+4. Record `appId`, `endpoint` (from `tvc app list`), `securityDomainId`, `quorumKeyId`, `quorumThreshold`, and `hostedOperators` in `decryption-service/deploy/release.json`.
 
 ### 1. Stage candidate deployment
 
@@ -103,15 +113,15 @@ cargo xtask stage --network mainnet --commit <40-hex-sha> [--reproduce]
 - Calls `tvc deploy create` on the **existing** mainnet Turnkey app. Live traffic on the current deployment is untouched.
 - Emits the candidate `deploy_id`.
 
-### 2. Operator review, approval, and share provisioning
+### 2. Operator review, approval, and hosted share provisioning
 
-Each operator runs one command locally with their own credentials / YubiKey:
+Each operator runs `review` locally using their Turnkey credentials:
 
 ```sh
 cargo xtask review --network mainnet --deploy-id <id> --commit <40-hex-sha> [--reproduce]
 ```
 
-Before requesting any signature, `review` locally performs every check:
+Before requesting any approval, `review` locally performs every check:
 
 1. Fetches the Turnkey deployment and decodes `ManifestV2` directly from Turnkey.
 2. Verifies SLSA provenance for `--commit` (and optionally local reproducible build hash).
@@ -124,7 +134,9 @@ Before requesting any signature, `review` locally performs every check:
    - `manifest.manifest_set.threshold >= 2` and `manifest.share_set.threshold >= 2`,
    - `manifest.namespace.nonce >= current_live_nonce` (and `>= active_policy.minimum_manifest_nonce`).
 4. Prints a concise diff against the currently live deployment (commit SHA, `/tvc_app` SHA-256, manifest nonce, QOS version, launch args).
-5. On explicit operator confirmation, runs `tvc deploy approve` and drives Quorum share forwarding (`tvc deploy provision` for hosted shares, or `tvc deploy provisioning-details` -> `tvc keys re-encrypt-local-share` -> `tvc deploy post-share` for local shares).
+5. On explicit operator confirmation:
+   - Each approving operator runs `cargo xtask review --network mainnet --deploy-id <id> --commit <40-hex-sha> --approve --operator-id <operator-uuid>` (`tvc deploy approve --operator-id`).
+   - Once manifest approval reaches threshold, each operator runs `cargo xtask review --network mainnet --deploy-id <id> --commit <40-hex-sha> --provision --operator-id <operator-uuid>` (`tvc deploy provision --operator-id`) to provision their Turnkey-hosted Quorum share into the enclave.
 
 ### 3. Promote and verify live
 
@@ -236,7 +248,7 @@ When Turnkey releases a new QOS version that changes `PCR0–3`:
 
 ## Disaster recovery and rotation
 
-- **Quorum key restore:** Rehearse restoring the existing Quorum key from operator shares onto a fresh deployment (and onto a fresh Turnkey app if the app itself must be replaced), verifying that a note encrypted prior to the outage can still be claimed and swept.
+- **Quorum key restore:** Turnkey holds the hosted operator wallets and Shamir-split Quorum key shares inside Turnkey's HSM/enclave infrastructure (eliminating physical share-loss risk). Rehearse provisioning the existing hosted Quorum key onto a fresh deployment and verify that a note encrypted prior to the reprovisioning can still be claimed and swept.
 - **Operator (`manifestSet`) rotation:** Perform as a two-step transition to avoid downtime: (1) add the new operator key in a signed policy while maintaining threshold, approve a new manifest with the updated set, and promote; (2) publish a follow-up policy removing the retired operator key.
 - **Emergency binary revocation:** Shut down or replace the affected Turnkey deployment immediately via `promote`, then publish a signed policy raising `minimumManifestNonce` above the revoked manifest's nonce so no client will accept a Boot Proof from that manifest even if replayed.
 - **Emergency authority / epoch revocation:** Bump `minimumRevocationEpoch` in `MainnetTrust` and publish an SDK update when rotating the Release Authority set or invalidating all prior policies.
