@@ -21,7 +21,7 @@ describe("direct operations", () => {
   );
 });
 
-describe("gateway operations", () => {
+describe("hosted operations", () => {
   it.each([
     [400, "OperationRejected"],
     [429, "OperationRateLimited"],

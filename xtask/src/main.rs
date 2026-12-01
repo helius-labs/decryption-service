@@ -150,15 +150,15 @@ pub(crate) struct DevnetArgs {
     /// Hosted operator UUID for `tvc deploy approve` and `tvc deploy provision`.
     #[arg(long)]
     pub(crate) operator_id: Option<String>,
-    /// Optional devnet policy pin JSON for gateway compatibility and synthetic round-trip check.
+    /// Optional devnet policy pin JSON for policy compatibility and synthetic round-trip check.
     #[arg(long)]
     pub(crate) policy: Option<PathBuf>,
-    /// Optional devnet gateway HTTPS origin for synthetic PublicKeys + Decrypt verification.
+    /// Optional devnet HTTPS origin for synthetic PublicKeys + Decrypt verification.
     #[arg(long)]
-    pub(crate) gateway_endpoint: Option<String>,
-    /// Environment variable holding the devnet gateway API key (defaults to `SPR_E2E_API_KEY`).
+    pub(crate) endpoint: Option<String>,
+    /// Environment variable holding the devnet API key (defaults to `SPR_E2E_API_KEY`).
     #[arg(long, default_value = "SPR_E2E_API_KEY")]
-    pub(crate) gateway_api_key_env: String,
+    pub(crate) api_key_env: String,
     /// Maximum seconds to wait for `tvc deploy get-status` to report READY.
     #[arg(long, default_value_t = 300)]
     pub(crate) ready_timeout_secs: u64,

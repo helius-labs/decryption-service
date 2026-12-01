@@ -2,8 +2,8 @@
 
 Operator runbook for the `cargo xtask` deployment CLI. See
 [docs/deployment.md](../docs/deployment.md) for the full trust model and
-lifecycle separation across enclave image builds, enclave code upgrades,
-dynamic policy ceremonies, and gateway deployments.
+lifecycle separation across enclave image builds, enclave code upgrades, and
+dynamic policy ceremonies.
 
 ## Prerequisites
 
@@ -25,8 +25,8 @@ and authority machines.
 ## Mainnet Enclave Upgrade
 
 Routine enclave code upgrades on the existing mainnet Turnkey app require
-**zero** Release Authority signatures, **zero** gateway changes, and **zero**
-SDK releases.
+**zero** Release Authority signatures, **zero** edge-proxy changes, and
+**zero** SDK releases.
 
 ### 1. Stage a candidate deployment
 
@@ -109,13 +109,12 @@ Devnet uses one lightweight command (`stage -> approve[/provision] -> wait READY
 
 ```sh
 cargo xtask devnet --commit "$commit" [--operator-id "$operator_uuid"] \
-  [--gateway-endpoint "https://devnet-gateway.example" --gateway-api-key-env SPR_E2E_API_KEY]
+  [--endpoint "https://devnet.helius-rpc.com" --api-key-env SPR_E2E_API_KEY]
 ```
 
-When `--gateway-endpoint` (or `SPR_E2E_ENDPOINT`) and its API key env var are
-set alongside a devnet policy pin, `devnet` also runs the synthetic
-`PublicKeys` + `Decrypt` round-trip (`hosted_operations`) against the devnet
-gateway.
+When `--endpoint` (or `SPR_E2E_ENDPOINT`) and its API key env var are set
+alongside a devnet policy pin, `devnet` also runs the synthetic `PublicKeys` +
+`Decrypt` round-trip (`hosted_operations`) against the hosted devnet endpoint.
 
 ---
 

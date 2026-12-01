@@ -13,13 +13,13 @@
 - [What protects the data](#what-protects-the-data)
 - [Key custody and trust](#key-custody-and-trust)
 
-[Wire encodings](../wire/README.md) · [Deployment](deployment.md) · [Test invariants](../tests/README.md) · [Release runbook](../xtask/README.md) · [Gateway contract](../gateway/openapi.json)
+[Wire encodings](../wire/README.md) · [Deployment](deployment.md) · [Test invariants](../tests/README.md) · [Release runbook](../xtask/README.md)
 
 ## Abstract
 
 A sender can encrypt an SPR note to a Solana address before that address has a shielded wallet. The owner already has an Ed25519 key. The enclave holds a stable viewing key for the address and returns plaintext only after that owner, or a grantee they named, signs the request.
 
-The wallet pins an immutable trust root (the Quorum key, security domain, AWS Nitro root CA, release authority keys, and maximum policy lifetime) plus a bundled fallback policy, and fetches the current signed release policy from a static public CDN (S3 + CloudFront or R2). The signed policy names the allowed PCR0–3 sets, the manifest set that may approve an image, the minimum manifest nonce, and the validity window. The gateway forwards the ciphertext and returns the Boot Proof of the replica that signed the reply. The wallet checks that the policy's manifest set approved the manifest in that proof, then checks the Nitro document against an allowed PCR0–3 set and checks the App Proof, before it opens the result. It repeats those checks on every reply. A later call may reach a replica running a newer image approved by the same set, with no policy or SDK update. Policy renewals, nonce-floor revocations, and QOS PCR upgrades roll out through newly signed policies without requiring a gateway, Gatekeeper, or client release. A client release is required only when the Quorum key or immutable trust root changes.
+The wallet pins an immutable trust root (the Quorum key, security domain, AWS Nitro root CA, release authority keys, and maximum policy lifetime) plus a bundled fallback policy, and fetches the current signed release policy from a static public CDN (S3 + CloudFront or R2). The signed policy names the allowed PCR0–3 sets, the manifest set that may approve an image, the minimum manifest nonce, and the validity window. The edge proxy authenticates the Helius API key and forwards the ciphertext to the enclave, which attaches its own Nitro Boot Proof (attested via `/dev/nsm` at startup) to the reply. The wallet checks that the policy's manifest set approved the manifest in that proof, then checks the Nitro document against an allowed PCR0–3 set and checks the App Proof, before it opens the result. It repeats those checks on every reply. A later call may reach a replica running a newer image approved by the same set, with no policy or SDK update. Policy renewals, nonce-floor revocations, and QOS PCR upgrades roll out through newly signed policies without requiring a Gatekeeper or client release. A client release is required only when the Quorum key or immutable trust root changes.
 
 This document specifies that path, the two operations inside the encrypted envelope, the checks a client and the enclave perform, and the custody and visibility assumptions.
 
@@ -28,26 +28,23 @@ This document specifies that path, the two operations inside the encrypted envel
 ```mermaid
 flowchart LR
   Wallet[Wallet]
-  Gateway[Gateway<br/>private]
+  Edge[Helius edge proxy]
   Service["TVC decryption service<br/>firewalled"]
 
-  Wallet --> Gateway
-  Gateway --> Service
+  Wallet --> Edge
+  Edge --> Service
 ```
 
-The public hosts are `https://devnet.helius-rpc.com` and `https://mainnet.helius-rpc.com`. A wallet sends `x-api-key`, or the `api-key` query parameter. The edge proxy resolves the Helius project and calls the gateway with `Authorization` set to the shared origin credential and `x-helius-project-id` set to that project. The committed gateway config binds `127.0.0.1:8940`.
+The public hosts are `https://devnet.helius-rpc.com` and `https://mainnet.helius-rpc.com`. A wallet sends `x-api-key`, or the `api-key` query parameter. The edge proxy authenticates the API key, applies metering and rate limits, and forwards `POST /v1/decryption/operations` to the enclave with `x-helius-project-id` set to the caller's project.
 
-The gateway calls `POST /v1/operations` and asks Turnkey for the Boot Proof of the replica that signed the reply. `GET /v1/info` and `POST /v1/ping` stay on the enclave for operator release verification. A loopback test dials the enclave directly and skips the edge proxy, the gateway, and the Boot Proof.
-
-A request that reaches the gateway without the edge proxy's `Authorization` header can still present an API key. The gateway resolves the project itself. Production wallets use the public edge hosts.
+The enclave handles `POST /v1/decryption/operations` directly and splices its own pre-serialized Boot Proof (attested once against `/dev/nsm` at boot) beside the `EncryptedResponse`. `POST /v1/operations`, `GET /v1/boot-proof`, `GET /v1/info`, and `POST /v1/ping` stay on the enclave for loopback tests and operator release verification. A loopback test dials the enclave directly on `POST /v1/operations` and skips the edge proxy and the Boot Proof.
 
 ## Glossary
 
 | Term | Definition |
 | --- | --- |
-| Edge proxy | The public Helius edge. Admits an API key and forwards `/v1/decryption/*` to the gateway. |
-| Gateway | The private process that calls the enclave and Turnkey. |
-| Enclave | The decryption process inside a Turnkey Nitro replica. Holds the Quorum seed and the viewing secrets. |
+| Edge proxy | The public Helius edge (`helius-router` and Gatekeeper). Admits an API key, meters and rate-limits callers, and forwards `/v1/decryption/operations` to the enclave with `x-helius-project-id`. |
+| Enclave | The decryption process inside a Turnkey Nitro replica. Holds the Quorum seed and viewing secrets, attests its own Boot Proof via `/dev/nsm` at startup, anchors its clock to NSM, and enforces in-flight limits. |
 | Quorum key | The release's P-256 key pair. Clients encrypt requests to its encryption half. The enclave proves it can use that key. |
 | Trust root | The immutable mainnet anchors compiled into the SDK: network, security domain, Quorum public key, AWS Nitro root CA, release authority keys and threshold, revocation epoch floor, and maximum policy lifetime, paired with a bundled fallback policy. |
 | Release policy | A short-lived document signed by a threshold of release authorities: the Quorum key, namespace, manifest set, minimum manifest nonce, 1–2 allowed PCR0–3 sets, validity window, and revocation epoch. Served from a static public CDN and verified offline against the trust root. |
@@ -70,22 +67,20 @@ Both calls are the `operation` inside one `POST /v1/decryption/operations`. The 
 
 `PublicKeys` is sealed to the Quorum key, because that is the only request the service accepts on `/v1/operations`. `Decrypt` also requires the owner's Ed25519 signature, or a grantee's signature plus the owner's grant.
 
-The gateway forwards the operations ciphertext unchanged. The current admission limits are a 10 MiB body and 16 in-flight calls per project (`gateway/configs/config.yaml`).
-
-The enclave's own ceiling is 10 MiB for the encrypted request and the encrypted result, the same cap as the indexer. It rejects a larger body before opening any ciphertext. The SDK splits a decrypt on the verified policy's ceiling, before signing. There is no item cap. The enclave has no separate in-flight limit, so concurrent connections can multiply that ceiling by the connection count.
+The enclave's own ceiling is 10 MiB for the encrypted request and the encrypted result, the same cap as the indexer. It rejects a larger body before opening any ciphertext. The SDK splits a decrypt on the verified policy's ceiling, before signing. There is no item cap. The enclave enforces bounded global (default 256) and per-`x-helius-project-id` (default 16) in-flight admission limits before reading request bodies, returning `429 Too Many Requests` with `Retry-After: 1` when saturated and holding each permit until the blocking operation finishes.
 
 ### Operations
 
 ```mermaid
 sequenceDiagram
     participant Wallet
-    participant Gateway
+    participant Edge as Helius edge proxy
     participant Service as TVC decryption service
 
-    Wallet->>Gateway: POST /v1/decryption/operations
-    Gateway->>Service: ciphertext unchanged
-    Service-->>Gateway: response, App Proof inside
-    Gateway-->>Wallet: response, Boot Proof added
+    Wallet->>Edge: POST /v1/decryption/operations
+    Edge->>Service: ciphertext unchanged + x-helius-project-id
+    Service-->>Edge: response (App Proof inside) + Boot Proof
+    Edge-->>Wallet: response + Boot Proof
 ```
 
 ```json
@@ -151,26 +146,26 @@ A wallet does not read `/v1/info` or `/v1/ping`. Operators do, during post-promo
 ```mermaid
 sequenceDiagram
     participant Sender
-    participant Gateway
+    participant Edge as Helius edge proxy
     participant Service as TVC decryption service
     participant Chain
     participant Wallet
 
-    Sender->>Gateway: PublicKeys(address)
-    Gateway->>Service: sealed request
-    Service-->>Gateway: response, App Proof inside
-    Gateway-->>Sender: response, Boot Proof added
+    Sender->>Edge: PublicKeys(address)
+    Edge->>Service: sealed request
+    Service-->>Edge: response (App Proof inside) + Boot Proof
+    Edge-->>Sender: response + Boot Proof
     Note over Sender: open the reply, encrypt the note to the viewing public key
     Sender->>Chain: transfer, owner tag = address
     Wallet->>Chain: read notes for that tag
     Note over Wallet: sign the batch, seal it to the Quorum key
-    Wallet->>Gateway: Decrypt
-    Gateway->>Service: ciphertext unchanged
-    Service-->>Gateway: response, App Proof inside
-    Gateway-->>Wallet: response, Boot Proof added
+    Wallet->>Edge: Decrypt
+    Edge->>Service: ciphertext unchanged
+    Service-->>Edge: response (App Proof inside) + Boot Proof
+    Edge-->>Wallet: response + Boot Proof
 ```
 
-The gateway forwards that response and adds the Boot Proof of the replica that signed the App Proof. The App Proof stays inside the response. `PublicKeys` opens to the viewing public key and the nullifier public key. The viewing secret stays in the enclave.
+The enclave returns that response together with its own Nitro Boot Proof. The App Proof stays inside the response. `PublicKeys` opens to the viewing public key and the nullifier public key. The viewing secret stays in the enclave.
 
 ### Send
 
@@ -218,7 +213,7 @@ sequenceDiagram
     Service-->>Grantee: plaintexts, nullifier secret
 ```
 
-The request still travels the [Operations](#operations) path. The edge proxy and the gateway forward the ciphertext unchanged. Neither one reads the grant.
+The request still travels the [Operations](#operations) path. The edge proxy forwards the ciphertext unchanged and does not read the grant.
 
 ### Who signs what
 
@@ -269,7 +264,7 @@ The grant rides inside `Decrypt`. `signer` is the grantee.
 
 Integer fields are decimal strings. Both `signature` fields are 64-byte hex. An empty `items` list returns the owner's nullifier secret and no plaintext.
 
-The enclave admits the grant when all of these hold. The enclave clock is the one that counts:
+The enclave admits the grant when all of these hold. The enclave's NSM-anchored monotonic clock (refreshed periodically from `/dev/nsm`, failing closed with `503` if stale) is the one that counts:
 
 1. The clock can be read, and `now` is inside `[not_before_ms, expiry_ms)`. The span is from 1 ms through 30 minutes.
 2. `owner` and `grantee` are distinct on-curve Ed25519 addresses. A small-order key is rejected.
@@ -286,7 +281,7 @@ Any failure rejects the whole request. The enclave returns no plaintext.
 | Expiry is the only revocation | The owner stops handing out new grants. A request whose window still contains the enclave clock succeeds. There is no revoke call. |
 | The grant names no notes | The grantee opens any note of that owner, and can ask for the nullifier secret alone. |
 | The reply carries the nullifier secret | The grantee keeps that secret after the window ends. Known notes of that owner can be linked. A Solana spend still needs the owner's signature on the transaction. |
-| A resent ciphertext reaches the enclave again | The enclave checks the clock on every call. A replay opens only for the response key inside the signed request. |
+| Replaying a ciphertext hits the enclave directly | Every decrypt checks the enclave's NSM-anchored clock on a grant, and any replay opens only for the response key inside the signed request. |
 | The grantee signature covers the grant bytes | Replacing the grant, or the owner's signature on it, breaks the grantee signature. |
 | `PublicKeys` takes no grant | Anyone who can seal a request to the Quorum key can read the viewing public key and the nullifier public key. |
 
@@ -330,8 +325,8 @@ let mut keys = client.keys_for(&grantee, &grant)?;
 | Data | Visible to | Why |
 | --- | --- | --- |
 | Owner tag, ciphertext, ephemeral public key, salt, commitment | The chain and the indexer | The transfer publishes them so the wallet can find and check the note |
-| API key, project id, body sizes, timing | Edge proxy and gateway | Admission and project limits |
-| Quorum key id, epoch, App Proof | Edge proxy, gateway, and anyone who sees the request or reply | They are outside the QOS envelope |
+| API key, project id, body sizes, timing | Edge proxy (and project id, body sizes, timing to enclave) | Admission and per-project concurrency limits |
+| Quorum key id, epoch, App Proof | Edge proxy and anyone who sees the request or reply | They are outside the QOS envelope |
 | Note plaintext, viewing secret | The enclave, then the wallet that holds the response key | The viewing secret is derived inside the enclave and is not in the reply |
 | Nullifier secret | The enclave, the authorized caller, and the prover at sweep | `Decrypt` returns it so the owner can spend. A grantee receives the same secret |
 | View grant | The owner, the grantee, and the enclave | It rides inside the sealed request. The enclave keeps no copy |

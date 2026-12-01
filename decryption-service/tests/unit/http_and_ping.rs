@@ -203,6 +203,14 @@ async fn every_other_request_gets_a_generic_json_error() {
             request("GET", "/v1/operations", "", Vec::new()),
             not_allowed,
         ),
+        (
+            request("GET", "/v1/decryption/operations", "", Vec::new()),
+            not_allowed,
+        ),
+        (
+            request("POST", "/v1/boot-proof", json, Vec::new()),
+            not_allowed,
+        ),
         (request("PUT", "/v1/ping", json, Vec::new()), not_allowed),
         (request("POST", "/health", json, Vec::new()), not_allowed),
         (request("DELETE", "/v1/info", "", Vec::new()), not_allowed),
@@ -210,6 +218,15 @@ async fn every_other_request_gets_a_generic_json_error() {
         (request("POST", "/", json, Vec::new()), not_found),
         (
             request("POST", "/v1/operations", "text/plain", Vec::new()),
+            invalid,
+        ),
+        (
+            request(
+                "POST",
+                "/v1/decryption/operations",
+                "text/plain",
+                Vec::new(),
+            ),
             invalid,
         ),
         (request("POST", "/v1/ping", "", Vec::new()), invalid),

@@ -1,9 +1,10 @@
-//! QOS startup, discovery, and HTTP routing.
+//! QOS startup, discovery, self-attested Boot Proof, and HTTP routing.
 
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::extract::State;
@@ -16,6 +17,7 @@ use qos_core::protocol::services::boot::manifest::{
 };
 use qos_core::protocol::services::boot::PivotConfigV2;
 use qos_core::{EPHEMERAL_KEY_FILE, MANIFEST_FILE, QUORUM_FILE};
+use qos_nsm::{Nsm, NsmProvider};
 use qos_p256::P256Pair;
 use spr_tvc_wire::constants::{
     API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, TVC_APP_PROOF_SCHEME, TVC_QOS_PING_PROOF_TYPE,
@@ -25,14 +27,18 @@ use spr_tvc_wire::types::{
     parse_qos_ping_challenge, parse_qos_ping_request, AppProof, HealthResponse, HealthStatus,
     QosPingResponse, ServiceInfo,
 };
-
-use crate::http::{self, PublicError};
-use crate::keys::{self, MASTER_SEED_LEN};
-use crate::request::sign_ephemeral_low_s;
-use crate::{operations, Release};
 use zeroize::Zeroizing;
 
-/// A running release: what it advertises and the QOS keys it answers with.
+use crate::attestation::build_boot_proof;
+use crate::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS, NSM_REFRESH_INTERVAL};
+use crate::http::{self, PublicError};
+use crate::keys::{self, MASTER_SEED_LEN};
+use crate::limits::{extract_project_id, ConcurrencyLimits, InFlightLimiter};
+use crate::request::sign_ephemeral_low_s;
+use crate::{operations, Release};
+
+/// A running release: what it advertises, the QOS keys it answers with, its
+/// self-attested Nitro Boot Proof, NSM-anchored clock, and admission limits.
 pub struct Service {
     pub(crate) info: ServiceInfo,
     pub(crate) health_json: Option<axum::body::Bytes>,
@@ -40,9 +46,13 @@ pub struct Service {
     pub(crate) ephemeral: P256Pair,
     pub(crate) quorum: P256Pair,
     pub(crate) master_seed: Zeroizing<[u8; MASTER_SEED_LEN]>,
+    pub(crate) boot_proof: Option<axum::body::Bytes>,
+    pub(crate) clock: EnclaveClock,
+    pub(crate) limits: InFlightLimiter,
 }
 
 impl Service {
+    #[cfg(any(feature = "local-dev", test))]
     pub(crate) fn new(info: ServiceInfo, ephemeral: P256Pair, quorum: P256Pair) -> Self {
         let master_seed = keys::master_seed(&quorum);
         let health_json = jcs_serialize(&HealthResponse {
@@ -58,10 +68,33 @@ impl Service {
             ephemeral,
             quorum,
             master_seed,
+            boot_proof: None,
+            clock: EnclaveClock::system(),
+            limits: InFlightLimiter::new(ConcurrencyLimits::default()),
         }
     }
 
-    /// Loads the QOS keys from the canonical paths and binds discovery to the approved manifest.
+    /// Configures global and per-project in-flight admission limits.
+    pub fn with_concurrency_limits(mut self, limits: ConcurrencyLimits) -> io::Result<Self> {
+        if limits.max_in_flight == 0 || limits.max_in_flight_per_project == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "concurrency limits must be greater than zero",
+            ));
+        }
+        self.limits = InFlightLimiter::new(limits);
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: EnclaveClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Loads the QOS keys from the canonical paths, binds discovery to the
+    /// approved manifest, requests this replica's Nitro Boot Proof from
+    /// `/dev/nsm`, and anchors the enclave clock to NSM.
     ///
     /// `argv` is `std::env::args().skip(1)`. It must equal the manifest's pivot arguments.
     pub fn load(release: Release) -> io::Result<Self> {
@@ -72,6 +105,8 @@ impl Service {
             Path::new(QUORUM_FILE),
             Path::new(MANIFEST_FILE),
             &argv,
+            Arc::new(Nsm),
+            NSM_MAX_STALENESS,
         )
     }
 
@@ -81,12 +116,15 @@ impl Service {
         quorum_path: &Path,
         manifest_path: &Path,
         argv: &[String],
+        nsm: Arc<dyn NsmProvider>,
+        clock_max_staleness: Duration,
     ) -> io::Result<Self> {
         let ephemeral = P256Pair::from_hex_file(ephemeral_path)
             .map_err(|_| io::Error::other("failed to load QOS ephemeral key"))?;
         let quorum = P256Pair::from_hex_file(quorum_path)
             .map_err(|_| io::Error::other("failed to load QOS quorum key"))?;
-        let versioned = VersionedManifestEnvelope::try_from_slice_compat(&fs::read(manifest_path)?)
+        let manifest_bytes = fs::read(manifest_path)?;
+        let versioned = VersionedManifestEnvelope::try_from_slice_compat(&manifest_bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         versioned
             .check_approvals()
@@ -103,9 +141,43 @@ impl Service {
             ));
         }
         require_hosted_pivot(&manifest.pivot, argv)?;
-        let info =
-            release.service_info(canonical_json_hash(&manifest), manifest.pivot.hash, &quorum);
-        Ok(Self::new(info, ephemeral, quorum))
+        let manifest_digest = canonical_json_hash(&manifest);
+        let ephemeral_public_key = ephemeral.public_key().to_bytes();
+
+        let before = Instant::now();
+        let boot_proof = build_boot_proof(
+            nsm.as_ref(),
+            &manifest_digest,
+            &ephemeral_public_key,
+            &manifest_bytes,
+        )?;
+        let captured_at = before + before.elapsed() / 2;
+        let clock = Arc::new(NsmClock::new(
+            nsm,
+            boot_proof.attestation_timestamp_ms,
+            captured_at,
+            clock_max_staleness,
+        )?);
+
+        let info = release.service_info(manifest_digest, manifest.pivot.hash, &quorum);
+        let health_json = jcs_serialize(&HealthResponse {
+            status: HealthStatus::Healthy,
+        })
+        .ok()
+        .map(axum::body::Bytes::from);
+        let info_json = jcs_serialize(&info).ok().map(axum::body::Bytes::from);
+        let master_seed = keys::master_seed(&quorum);
+        Ok(Self {
+            info,
+            health_json,
+            info_json,
+            ephemeral,
+            quorum,
+            master_seed,
+            boot_proof: Some(boot_proof.json),
+            clock: EnclaveClock::nsm(clock),
+            limits: InFlightLimiter::new(ConcurrencyLimits::default()),
+        })
     }
 }
 
@@ -139,6 +211,13 @@ async fn serve_get_json(
     }
 }
 
+#[derive(Clone, Copy)]
+enum PostRoute {
+    Ping,
+    Operations,
+    DecryptionOperations,
+}
+
 async fn dispatch(State(service): State<Arc<Service>>, request: Request<Body>) -> Response<Body> {
     let (parts, body) = request.into_parts();
     match (parts.method.as_str(), parts.uri.path()) {
@@ -153,11 +232,30 @@ async fn dispatch(State(service): State<Arc<Service>>, request: Request<Body>) -
             )
             .await
         }
-        ("POST", "/v1/ping" | "/v1/operations") if !has_json_content_type(&parts.headers) => {
+        ("GET", "/v1/boot-proof") => {
+            serve_get_json(body, service.boot_proof.as_ref(), PublicError::Unavailable).await
+        }
+        ("POST", "/v1/ping" | "/v1/operations" | "/v1/decryption/operations")
+            if !has_json_content_type(&parts.headers) =>
+        {
             PublicError::InvalidRequest.into_response()
         }
-        ("POST", path @ ("/v1/ping" | "/v1/operations")) => {
-            let is_ping = path == "/v1/ping";
+        ("POST", path @ ("/v1/ping" | "/v1/operations" | "/v1/decryption/operations")) => {
+            let route = match path {
+                "/v1/ping" => PostRoute::Ping,
+                "/v1/operations" => PostRoute::Operations,
+                "/v1/decryption/operations" => PostRoute::DecryptionOperations,
+                _ => unreachable!(),
+            };
+            if matches!(route, PostRoute::DecryptionOperations) && service.boot_proof.is_none() {
+                return PublicError::Unavailable.into_response();
+            }
+            let Ok(project_id) = extract_project_id(&parts.headers) else {
+                return PublicError::InvalidRequest.into_response();
+            };
+            let Some(permit) = service.limits.try_acquire(project_id) else {
+                return PublicError::RateLimited.into_response();
+            };
             let Ok(max_ops) = usize::try_from(
                 service
                     .info
@@ -166,7 +264,7 @@ async fn dispatch(State(service): State<Arc<Service>>, request: Request<Body>) -
             ) else {
                 return PublicError::Unavailable.into_response();
             };
-            let body_limit = if is_ping {
+            let body_limit = if matches!(route, PostRoute::Ping) {
                 max_ops.min(MAX_PING_BODY_BYTES)
             } else {
                 max_ops
@@ -174,19 +272,30 @@ async fn dispatch(State(service): State<Arc<Service>>, request: Request<Body>) -
             let Ok(body) = to_bytes(body, body_limit).await else {
                 return PublicError::RequestTooLarge.into_response();
             };
+            // Move the in-flight permit into the blocking task so client
+            // disconnects cannot release the slot while crypto is still running.
             tokio::task::spawn_blocking(move || {
-                if is_ping {
-                    handle_ping(&service, &body)
-                } else {
-                    operations::handle(&service, &body)
+                let _permit = permit;
+                match route {
+                    PostRoute::Ping => handle_ping(&service, &body),
+                    PostRoute::Operations => operations::handle(&service, &body),
+                    PostRoute::DecryptionOperations => {
+                        operations::handle_with_boot_proof(&service, &body)
+                    }
                 }
             })
             .await
             .unwrap_or_else(|_| PublicError::Unavailable.into_response())
         }
-        (_, "/v1/ping" | "/v1/operations" | "/health" | "/v1/info") => {
-            PublicError::MethodNotAllowed.into_response()
-        }
+        (
+            _,
+            "/v1/ping"
+            | "/v1/operations"
+            | "/v1/decryption/operations"
+            | "/v1/boot-proof"
+            | "/health"
+            | "/v1/info",
+        ) => PublicError::MethodNotAllowed.into_response(),
         _ => PublicError::NotFound.into_response(),
     }
 }
@@ -244,9 +353,24 @@ fn handle_ping(service: &Service, body: &[u8]) -> Response<Body> {
     }
 }
 
-/// Serves the enclave until SIGINT or SIGTERM.
+/// Serves the enclave until SIGINT or SIGTERM, refreshing the NSM clock anchor
+/// in the background when running with a live NSM provider.
 pub async fn serve(listener: tokio::net::TcpListener, service: Service) -> io::Result<()> {
-    axum::serve(listener, router(Arc::new(service)))
+    let service = Arc::new(service);
+    let refresh_task = service.clock.nsm_clock().map(|clock| {
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + NSM_REFRESH_INTERVAL;
+            let mut ticker = tokio::time::interval_at(start, NSM_REFRESH_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let clock = Arc::clone(&clock);
+                let _ = tokio::task::spawn_blocking(move || clock.refresh_once()).await;
+            }
+        })
+    });
+
+    let result = axum::serve(listener, router(service))
         .with_graceful_shutdown(async {
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -256,5 +380,10 @@ pub async fn serve(listener: tokio::net::TcpListener, service: Service) -> io::R
                 _ = terminate.recv() => {},
             }
         })
-        .await
+        .await;
+
+    if let Some(handle) = refresh_task {
+        handle.abort();
+    }
+    result
 }

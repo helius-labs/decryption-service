@@ -1,6 +1,4 @@
-//! The encrypted operation endpoint.
-
-use std::time::{SystemTime, UNIX_EPOCH};
+//! The encrypted operation endpoints (`/v1/operations` and `/v1/decryption/operations`).
 
 use axum::body::Body;
 use axum::http::Response;
@@ -13,13 +11,25 @@ use spr_tvc_wire::decryption_service::{
 };
 use spr_tvc_wire::types::ServiceInfo;
 
+use crate::attestation::compose_operated;
 use crate::cipher::open_ciphertexts;
+use crate::http::{self, PublicError};
 use crate::request::{open_envelope_canonical, respond, Failure};
-use crate::{http, keys, owner, Service};
+use crate::{keys, owner, Service};
 
 pub(crate) fn handle(service: &Service, body: &[u8]) -> Response<Body> {
     match execute(service, body) {
-        Ok(response) => http::ok(response),
+        Ok(response) => http::ok_no_store(response),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+pub(crate) fn handle_with_boot_proof(service: &Service, body: &[u8]) -> Response<Body> {
+    let Some(boot_proof) = service.boot_proof.as_deref() else {
+        return PublicError::Unavailable.into_response();
+    };
+    match execute(service, body) {
+        Ok(response) => http::ok_no_store(compose_operated(&response, boot_proof)),
         Err(failure) => failure.into_response(),
     }
 }
@@ -51,12 +61,16 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Failure>
             items,
             grant,
         } => {
+            let now_ms = match grant {
+                Some(_) => service.clock.now_ms()?,
+                None => 0,
+            };
             let address = owner::DecryptAuthorization {
                 signer,
                 signature,
                 request_digest: &request_digest,
                 grant: grant.as_ref().map(Box::as_ref),
-                now_ms: unix_now_ms()?,
+                now_ms,
             }
             .address(&service.info)?;
             let keys = keys::derive(&service.master_seed, &address);
@@ -74,13 +88,6 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Failure>
         &response_key,
         &result,
     )
-}
-
-fn unix_now_ms() -> Result<u64, Failure> {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Failure::Invalid)?;
-    u64::try_from(elapsed.as_millis()).map_err(|_| Failure::Invalid)
 }
 
 fn targets_release(request: &ServiceRequest, info: &ServiceInfo) -> bool {

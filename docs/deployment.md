@@ -11,23 +11,21 @@
 - [R3. Mainnet enclave upgrade](#r3-mainnet-enclave-upgrade)
 - [R4. Dynamic signed release policy](#r4-dynamic-signed-release-policy)
 - [Zero-downtime QOS runtime upgrade](#zero-downtime-qos-runtime-upgrade)
-- [Gateway deployment](#gateway-deployment)
 - [Disaster recovery and rotation](#disaster-recovery-and-rotation)
 - [Pre-implementation checks](#pre-implementation-checks)
 - [Rollout plan](#rollout-plan)
 
-[Protocol spec](spec.md) · [Wire encodings](../wire/README.md) · [Test invariants](../tests/README.md) · [Gateway](../gateway/README.md)
+[Protocol spec](spec.md) · [Wire encodings](../wire/README.md) · [Test invariants](../tests/README.md)
 
 ## Lifecycle separation
 
-Deployment separates four independent cadences so routine code releases never require policy ceremonies or wallet SDK updates:
+Deployment separates three independent cadences so routine code releases never require policy ceremonies or wallet SDK updates:
 
 | Track | Frequency | What changes | Operator Quorum ceremony? | Release Authority signatures? | Client SDK release? |
 | --- | --- | --- | --- | --- | --- |
 | **A. Enclave image build** | Every merge to `main` | OCI image + SLSA provenance | No | No | No |
 | **B. Enclave code upgrade** | Frequent | `/tvc_app` binary on existing Turnkey app | **Yes** (approve manifest + forward Quorum shares) | No | No |
 | **C. Policy ceremony** | Periodic / incident | Expiry renewal, `minimumManifestNonce`, `allowedQosIdentityPcrs`, `manifestSet`, `revocationEpoch` | No (read-only live check) | **Yes** (threshold `>= 2`) | No (bundled fallback updated asynchronously) |
-| **D. Gateway deploy** | Frequent | `gateway` binary, infra config, Redis | No | No | No |
 
 Only a change to the **immutable trust root** (Quorum public key, security domain, AWS Nitro root CA, or Release Authority key set) requires a client SDK release.
 
@@ -39,9 +37,9 @@ flowchart TB
   GHCR["GHCR (public)<br/>Immutable @sha256 image"]
   Ops["Operators (local CLI + hardware keys)<br/>Verify provenance / reproducible hash + ManifestV2<br/>Approve manifest, forward shares, promote"]
   Auth["Release Authorities (offline / hardware keys)<br/>Sign ReleasePolicy (threshold >= 2)"]
-  CDN["Static Public CDN (S3+CloudFront / R2)<br/>Serves signed ReleasePolicy JSON<br/>Zero Gatekeeper/gateway changes"]
-  TVC["Turnkey TVC (one app per network)<br/>Hosts Nitro enclave replicas"]
-  GW["Gateway (untrusted for enclave identity)<br/>Forwards /operations + attaches Boot Proof"]
+  CDN["Static Public CDN (S3+CloudFront / R2)<br/>Serves signed ReleasePolicy JSON<br/>Zero Gatekeeper changes"]
+  TVC["Turnkey TVC (one app per network)<br/>Hosts Nitro enclave replicas<br/>Self-serves Boot Proof via /dev/nsm"]
+  Edge["Helius Edge Proxy (Gatekeeper)<br/>Authenticates API keys, meters, forwards /v1/decryption/operations"]
   SDK["Wallet SDK (Rust / TS)<br/>Pins immutable MainnetTrust + bundled fallback<br/>Verifies policy, Boot Proof, App Proof"]
 
   CI --> GHCR
@@ -50,16 +48,16 @@ flowchart TB
   Ops -->|stage / approve / provision / promote| TVC
   Auth -->|signed ReleasePolicy JSON| CDN
   CDN --> SDK
-  TVC --> GW
-  GW --> SDK
+  TVC --> Edge
+  Edge --> SDK
 ```
 
 Core security invariants:
 
 1. **CI is untrusted for enclave code and keys.** GitHub Actions holds no Turnkey write credentials, no operator approval keys, no Quorum shares, and no Release Authority signing keys. A compromised CI runner or cache cannot push unreviewed code into production or weaken client verification.
 2. **Operators verify what they sign.** Operators never blindly approve a `deploy_id` pasted from CI. Each operator runs a local verification CLI that fetches `ManifestV2` from Turnkey, checks SLSA provenance (and optionally reproduces `/tvc_app` locally), verifies every manifest invariant, and diffs against the live deployment before signing with their hardware key.
-3. **CDN, gateway, and edge proxy are untrusted for policy and enclave identity.** A static CDN serves the public signed `ReleasePolicy` JSON, and the gateway relays encrypted operations + Boot Proofs, but wallets verify every signature, PCR, manifest approval, and policy bound offline against their pinned trust root.
-4. **One Turnkey app per network.** The gateway's `enclave.base_url` is static per network (`devnet` and `mainnet`), eliminating coordinated gateway URL cutovers during routine enclave upgrades.
+3. **CDN and edge proxy are untrusted for policy and enclave identity.** A static CDN serves the public signed `ReleasePolicy` JSON, and the Helius edge proxy authenticates API keys and relays encrypted operations + enclave self-served Boot Proofs, while wallets verify every signature, PCR, manifest approval, and policy bound offline against their pinned trust root.
+4. **One Turnkey app per network.** The edge proxy's upstream enclave origin is static per network (`devnet` and `mainnet`), eliminating coordinated URL cutovers during routine enclave upgrades.
 
 ## R1. Single reproducible enclave artifact
 
@@ -81,10 +79,10 @@ Devnet optimizes for fast developer feedback while exercising the real non-debug
 
 - Uses a single devnet Turnkey app (`appId` pinned in declarative config) in non-debug QOS mode.
 - Any push to `main` (or manual dispatch from a feature branch) publishes an immutable image.
-- Devnet promotion is a single lightweight command (`stage -> approve/provision -> promote`) followed immediately by an automated live verification suite against the devnet gateway:
+- Devnet promotion is a single lightweight command (`stage -> approve/provision -> promote`) followed immediately by an automated live verification suite against the hosted devnet endpoint:
   1. Boot Proof verification against the devnet policy and Nitro root CA,
   2. `/v1/info` and `/v1/ping` check matching the promoted manifest digest,
-  3. end-to-end synthetic `PublicKeys` and `Decrypt` round-trip through the devnet gateway.
+  3. end-to-end synthetic `PublicKeys` and `Decrypt` round-trip through the hosted devnet endpoint.
 - Routine devnet code upgrades open **no** pull requests and commit **no** release files to git.
 
 ## R3. Mainnet enclave upgrade
@@ -139,7 +137,7 @@ cargo xtask promote --network mainnet --deploy-id <id>
 1. Queries and prints the current `live_deployment_id` (saved as the rollback target).
 2. Verifies `<id>`'s manifest digest and `READY` status, and confirms the active signed policy accepts `<id>`'s QOS PCRs, manifest set, and nonce.
 3. Calls `tvc app set-live-deploy --deploy-id <id>`.
-4. Immediately runs the live post-cutover verification gate against the mainnet gateway:
+4. Immediately runs the live post-cutover verification gate against the live mainnet enclave:
    - Boot Proof verification against pinned `MainnetTrust` and active `SignedReleasePolicy`,
    - confirmation that the serving replica's `manifest_digest` equals `<id>`'s approved manifest digest,
    - `/v1/ping` and synthetic operation verification.
@@ -154,7 +152,7 @@ cargo xtask rollback --network mainnet --deploy-id <previous_id>
 - Re-points `tvc app set-live-deploy` to `<previous_id>` and re-runs the live verification gate.
 - Works without re-running a policy ceremony as long as `previous_id`'s manifest nonce is `>= minimumManifestNonce` and its QOS PCRs remain in `allowedQosIdentityPcrs`.
 
-Routine mainnet enclave code upgrades require **zero** Release Authority signatures, **zero** gateway changes, and **zero** SDK releases.
+Routine mainnet enclave code upgrades require **zero** Release Authority signatures, **zero** edge-proxy changes, and **zero** SDK releases.
 
 ## R4. Dynamic signed release policy
 
@@ -190,7 +188,7 @@ Signed by a threshold (`>= 2`) of distinct keys from `releaseAuthorities` over `
 - Published as a static public HTTPS JSON object per network on the proving-keys CloudFront distribution (`s3://zolana-proving-keys/decryption-policy/` in `helius-labs/zolana-infra`):
   - Devnet: `https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/devnet.json`
   - Mainnet: `https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/mainnet.json`
-- Requires **zero** changes to Gatekeeper, Cloudflare `helius-router`, metering/billing, or `gateway`.
+- Requires **zero** changes to Gatekeeper, Cloudflare `helius-router`, or metering/billing.
 - Served with `Content-Type: application/json`, `ETag`, CORS `*` + `Cross-Origin-Resource-Policy: cross-origin`, and short edge/client cache (`Cache-Control: public, max-age=300`, honoring origin `Cache-Control: no-cache` for urgent revocations), with no Helius API key required (and SDKs never send `x-api-key` to the policy CDN origin).
 - Clients default to the canonical HTTPS policy URL for the network (`default_policy_url(network)` in Rust, `defaultPolicyUrl(network)` in TypeScript; overridable for tests/mirrors or disabled with `policyUrl: null`) and verify every byte offline against `MainnetTrust`.
 
@@ -218,7 +216,7 @@ Signed by a threshold (`>= 2`) of distinct keys from `releaseAuthorities` over `
 | Adversarial CDN or MITM replays an old signed policy to bypass a `minimumManifestNonce` revocation (freeze/downgrade attack) | Bounded by `maximumPolicyLifetimeMs` (14–30 days), local monotonicity against bundled/seen policy, and shutting down the revoked Turnkey deployment so no enclave serves the old manifest. |
 | Single compromised Release Authority key | Cannot mint a valid policy alone (`threshold >= 2` distinct keys required). |
 | Compromised CI builder or Turnkey deploy API key | Cannot approve a `ManifestV2`, forward Quorum shares, or sign a `ReleasePolicy`. |
-| Policy expires due to missed renewal | Monitoring alerts at `expiresAtMs - 14d` and `expiresAtMs - 7d`; renewal takes one Release Authority ceremony and a static JSON upload to the CDN with zero gateway or SDK release. |
+| Policy expires due to missed renewal | Monitoring alerts at `expiresAtMs - 14d` and `expiresAtMs - 7d`; renewal takes one Release Authority ceremony and a static JSON upload to the CDN with zero edge-proxy or SDK release. |
 
 ### Policy ceremony CLI
 
@@ -235,13 +233,6 @@ When Turnkey releases a new QOS version that changes `PCR0–3`:
 1. **Publish transition policy:** Release Authorities sign a policy with `allowedQosIdentityPcrs: [old_pcrs, new_pcrs]` and upload it to the policy CDN. Wait at least one cache TTL (clients also reactively refresh on PCR mismatch).
 2. **Stage, review, and promote enclave:** Operators stage a new deployment on the mainnet app targeting the new `qos_version`, verify `ManifestV2` + shares, and run `promote` (`tvc app set-live-deploy`). Both old and new replicas pass Boot Proof verification during cutover.
 3. **Retire old PCRs:** Once the new QOS deployment is stable, Release Authorities sign and upload the steady-state policy with `allowedQosIdentityPcrs: [new_pcrs]`.
-
-## Gateway deployment
-
-- Built and deployed independently via standard Helius infrastructure CI/CD (build -> devnet -> mainnet progressive rollout and rollback).
-- Holds static `enclave.base_url` per network, a **read-only** Turnkey API key scoped solely to `getBootProof`, the edge-proxy origin credential, and Dev API configuration. Needs no Redis, release-policy configuration, or Gatekeeper route additions.
-- Coordinates with enclave upgrades only when the wire protocol version (`API_VERSION`) changes.
-- Observability must alert on: policy expiry countdown (`< 14d` warning, `< 7d` critical), Boot Proof lookup/verification failure spikes, and gateway 4xx/5xx and latency regressions.
 
 ## Disaster recovery and rotation
 
@@ -262,5 +253,5 @@ Before implementing PR 3 and PR 4, verify two empirical behaviors on devnet / lo
 
 1. **PR 1 — Requirements & Spec (this PR):** Add `docs/deployment.md` and align `docs/spec.md` and `README.md`.
 2. **PR 2 — Single Reproducible Enclave Image:** Move `--network` into measured QOS launch args in `decryption-service`, make `decryption-service/Dockerfile` reproducible, and simplify `.github/workflows/publish-enclave-image.yml` to publish one network-agnostic image per commit.
-3. **PR 3 — Dynamic Signed Policy (Wire + Rust/TS SDKs):** Add `allowedQosIdentityPcrs` (`1..=2`) to `ReleasePolicy`, remove `qosIdentityPcrs` from `MainnetTrust`, and implement verified static-CDN policy fetch + monotonicity + reactive refresh + bundled fallback in both SDKs with conformance and `INV-*` tests (zero Gatekeeper or gateway changes).
+3. **PR 3 — Dynamic Signed Policy (Wire + Rust/TS SDKs):** Add `allowedQosIdentityPcrs` (`1..=2`) to `ReleasePolicy`, remove `qosIdentityPcrs` from `MainnetTrust`, and implement verified static-CDN policy fetch + monotonicity + reactive refresh + bundled fallback in both SDKs with conformance and `INV-*` tests (zero Gatekeeper changes).
 4. **PR 4 — Operator Deploy CLI & Devnet Flow:** Replace the current `xtask` subcommands with `stage`, `review`, `promote`, `rollback`, and `policy propose|sign|assemble`, wire the lightweight devnet flow, and update `xtask/README.md` and `tests/README.md`.
