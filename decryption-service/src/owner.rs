@@ -61,7 +61,8 @@ impl DecryptAuthorization<'_> {
             return Ok(signer);
         };
         let grantee = address_key(&grant.grantee)?.to_bytes();
-        let owner = address_key(&grant.owner)?.to_bytes();
+        let owner_key = address_key(&grant.owner)?;
+        let owner = owner_key.to_bytes();
         if grantee != signer
             || owner == grantee
             || grant.network != info.network
@@ -73,7 +74,6 @@ impl DecryptAuthorization<'_> {
         accept_view_grant_window(grant.not_before_ms, grant.expiry_ms, self.now_ms)
             .map_err(|_| Failure::Invalid)?;
         let digest = view_grant_digest(grant).map_err(|_| Failure::Invalid)?;
-        let owner_key = VerifyingKey::from_bytes(&owner).map_err(|_| Failure::Invalid)?;
         owner_key
             .verify_strict(
                 &view_grant_message(&owner, &digest),

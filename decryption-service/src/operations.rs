@@ -8,13 +8,13 @@ use axum::response::IntoResponse;
 use qos_p256::encrypt::P256EncryptPublic;
 use spr_tvc_wire::constants::API_VERSION;
 use spr_tvc_wire::decryption_service::{
-    parse_service_request, service_request_digest, DecryptedOutputs, ServiceOperation,
+    parse_service_request_and_digest_from_canonical, DecryptedOutputs, ServiceOperation,
     ServiceRequest, ServiceResult,
 };
 use spr_tvc_wire::types::ServiceInfo;
 
 use crate::cipher::open_ciphertexts;
-use crate::request::{open_envelope, respond, Failure};
+use crate::request::{open_envelope_canonical, respond, Failure};
 use crate::{http, keys, owner, Service};
 
 pub(crate) fn handle(service: &Service, body: &[u8]) -> Response<Body> {
@@ -25,15 +25,17 @@ pub(crate) fn handle(service: &Service, body: &[u8]) -> Response<Body> {
 }
 
 pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Failure> {
-    let plaintext = open_envelope(&service.info, &service.quorum, body)?;
-    let request = parse_service_request(&plaintext).map_err(|_| Failure::Invalid)?;
+    let (canonical_value, plaintext_len) =
+        open_envelope_canonical(&service.info, &service.quorum, body)?;
+    let (request, request_digest) =
+        parse_service_request_and_digest_from_canonical(canonical_value, plaintext_len)
+            .map_err(|_| Failure::Invalid)?;
     if !targets_release(&request, &service.info) {
         return Err(Failure::Invalid);
     }
     let response_key = P256EncryptPublic::from_bytes(&request.client_response_public_key)
         .map_err(|_| Failure::Invalid)?;
 
-    let request_digest = service_request_digest(&request).map_err(|_| Failure::Invalid)?;
     let result = match &request.operation {
         ServiceOperation::PublicKeys { address } => {
             let address = owner::address_key(address)?.to_bytes();

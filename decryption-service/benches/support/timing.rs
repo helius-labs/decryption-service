@@ -12,7 +12,7 @@ use spr_tvc_wire::encoding::jcs_serialize;
 use spr_tvc_wire::types::{DecryptItem, DecryptLabel, EncryptedRequest, Network, ServiceInfo};
 
 use crate::cipher::open_ciphertexts;
-use crate::request::open_envelope;
+use crate::request::open_envelope_canonical;
 use crate::Release;
 
 /// One transfer ciphertext, repeated `count` times, under the key that opens it.
@@ -116,8 +116,8 @@ impl MaxEnvelope {
     }
 
     pub fn open(&self) -> usize {
-        open_envelope(&self.info, &self.quorum, &self.body)
+        open_envelope_canonical(&self.info, &self.quorum, &self.body)
             .expect("bench decrypt")
-            .len()
+            .1
     }
 }

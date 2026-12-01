@@ -19,6 +19,7 @@ axum = { version = "=0.8.8", default-features = false, features = ["http1", "tok
 clap = { version = "=4.5.53", features = ["derive"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
 hkdf = "=0.12.4"
+mimalloc = { version = "=0.1.52", default-features = false }
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 qos_core = { version = "=0.16.3", default-features = false }
 qos_p256.workspace = true

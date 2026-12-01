@@ -1,11 +1,11 @@
 //! Strict JSON, RFC 8785 JCS, lowercase hex, and canonical decimal `u64`.
 
-use std::collections::BTreeMap;
+use std::io::Write;
 
 use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::Serialize;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{ErrorCode, TvcError};
 
@@ -14,11 +14,13 @@ pub fn encode_lower_hex(bytes: &[u8]) -> String {
 }
 
 pub fn decode_lower_hex(input: &str) -> Result<Vec<u8>, TvcError> {
-    let decoded = ::hex::decode(input).map_err(|_| TvcError::new(ErrorCode::InvalidHex))?;
-    if ::hex::encode(&decoded) != input {
+    if !input
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(TvcError::new(ErrorCode::InvalidHex));
     }
-    Ok(decoded)
+    ::hex::decode(input).map_err(|_| TvcError::new(ErrorCode::InvalidHex))
 }
 
 pub fn decode_lower_hex_array<const N: usize>(input: &str) -> Result<[u8; N], TvcError> {
@@ -149,99 +151,76 @@ pub mod decimal_u64 {
     }
 }
 
-#[derive(Clone, Debug)]
-enum StrictValue {
-    Null,
-    Bool(bool),
-    Number(serde_json::Number),
-    String(String),
-    Array(Vec<StrictValue>),
-    Object(BTreeMap<String, StrictValue>),
-}
+struct StrictJsonValue(Value);
 
-impl<'de> Deserialize<'de> for StrictValue {
+impl<'de> Deserialize<'de> for StrictJsonValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct StrictVisitor;
 
         impl<'de> Visitor<'de> for StrictVisitor {
-            type Value = StrictValue;
+            type Value = Value;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
                 formatter.write_str("JSON value")
             }
 
             fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(StrictValue::Bool(v))
+                Ok(Value::Bool(v))
             }
 
             fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(StrictValue::Number(v.into()))
+                Ok(Value::Number(v.into()))
             }
 
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(StrictValue::Number(v.into()))
+                Ok(Value::Number(v.into()))
             }
 
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
                 serde_json::Number::from_f64(v)
-                    .map(StrictValue::Number)
+                    .map(Value::Number)
                     .ok_or_else(|| de::Error::custom("non-finite number"))
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(StrictValue::String(v.to_owned()))
+                Ok(Value::String(v.to_owned()))
             }
 
             fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(StrictValue::String(v))
+                Ok(Value::String(v))
             }
 
             fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(StrictValue::Null)
+                Ok(Value::Null)
             }
 
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(StrictValue::Null)
+                Ok(Value::Null)
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some(value) = seq.next_element()? {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(StrictJsonValue(value)) = seq.next_element()? {
                     out.push(value);
                 }
-                Ok(StrictValue::Array(out))
+                Ok(Value::Array(out))
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = BTreeMap::new();
-                while let Some((key, value)) = map.next_entry::<String, StrictValue>()? {
+                let mut out = Map::new();
+                while let Some((key, StrictJsonValue(value))) =
+                    map.next_entry::<String, StrictJsonValue>()?
+                {
                     if out.contains_key(&key) {
                         return Err(de::Error::custom(ErrorCode::DuplicateJsonField.as_str()));
                     }
                     out.insert(key, value);
                 }
-                Ok(StrictValue::Object(out))
+                Ok(Value::Object(out))
             }
         }
 
-        deserializer.deserialize_any(StrictVisitor)
-    }
-}
-
-impl From<StrictValue> for Value {
-    fn from(value: StrictValue) -> Self {
-        match value {
-            StrictValue::Null => Value::Null,
-            StrictValue::Bool(v) => Value::Bool(v),
-            StrictValue::Number(v) => Value::Number(v),
-            StrictValue::String(v) => Value::String(v),
-            StrictValue::Array(v) => Value::Array(v.into_iter().map(Value::from).collect()),
-            StrictValue::Object(v) => Value::Object(
-                v.into_iter()
-                    .map(|(k, val)| (k, Value::from(val)))
-                    .collect(),
-            ),
-        }
+        deserializer.deserialize_any(StrictVisitor).map(Self)
     }
 }
 
@@ -260,19 +239,24 @@ fn classify_json_error(error: &serde_json::Error) -> ErrorCode {
     }
 }
 
-fn parse_strict_value(input: &str) -> Result<Value, TvcError> {
+pub(crate) fn parse_strict_value(input: &str) -> Result<Value, TvcError> {
     let mut de = serde_json::Deserializer::from_str(input);
-    let strict = StrictValue::deserialize(&mut de)
+    let StrictJsonValue(value) = StrictJsonValue::deserialize(&mut de)
         .map_err(|error| TvcError::new(classify_json_error(&error)))?;
     de.end()
         .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
-    Ok(Value::from(strict))
+    Ok(value)
+}
+
+/// Deserialize a typed value from an already-validated JSON DOM tree, preserving
+/// strict error classification.
+pub fn from_strict_value<T: DeserializeOwned>(value: Value) -> Result<T, TvcError> {
+    serde_json::from_value(value).map_err(|error| TvcError::new(classify_json_error(&error)))
 }
 
 /// Parse JSON, rejecting duplicate keys, unknown fields (via serde), and trailing data.
 pub fn parse_strict_json<T: DeserializeOwned>(input: &str) -> Result<T, TvcError> {
-    serde_json::from_value(parse_strict_value(input)?)
-        .map_err(|error| TvcError::new(classify_json_error(&error)))
+    from_strict_value(parse_strict_value(input)?)
 }
 
 pub fn to_canonical_value<T: Serialize>(value: &T) -> Result<Value, TvcError> {
@@ -292,7 +276,7 @@ fn append_jcs(out: &mut Vec<u8>, value: &Value) -> Result<(), TvcError> {
             if n.is_f64() {
                 return Err(TvcError::new(ErrorCode::InvalidCanonicalJson));
             }
-            out.extend_from_slice(n.to_string().as_bytes());
+            write!(out, "{n}").map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
         }
         Value::String(s) => write_json_string(out, s)?,
         Value::Array(items) => {
@@ -306,16 +290,30 @@ fn append_jcs(out: &mut Vec<u8>, value: &Value) -> Result<(), TvcError> {
             out.push(b']');
         }
         Value::Object(map) => {
-            let mut pairs: Vec<_> = map.iter().collect();
-            pairs.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
             out.push(b'{');
-            for (i, (key, value)) in pairs.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
+            // `serde_json::Map` (without `preserve_order`) is a `BTreeMap` in UTF-8 order.
+            // For pure-ASCII keys, UTF-8 byte order equals RFC 8785 UTF-16 code-unit order,
+            // so we avoid allocating and sorting a temporary `Vec` on every object.
+            if map.keys().all(|k| k.is_ascii()) {
+                for (i, (key, value)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    write_json_string(out, key)?;
+                    out.push(b':');
+                    append_jcs(out, value)?;
                 }
-                write_json_string(out, key)?;
-                out.push(b':');
-                append_jcs(out, value)?;
+            } else {
+                let mut pairs: Vec<_> = map.iter().collect();
+                pairs.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                for (i, (key, value)) in pairs.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    write_json_string(out, key)?;
+                    out.push(b':');
+                    append_jcs(out, value)?;
+                }
             }
             out.push(b'}');
         }
@@ -323,24 +321,40 @@ fn append_jcs(out: &mut Vec<u8>, value: &Value) -> Result<(), TvcError> {
     Ok(())
 }
 
-/// RFC 8785 JSON Canonicalization Scheme over a JSON value.
-pub fn canonicalize_json_value(value: &Value) -> Result<String, TvcError> {
-    let mut out = Vec::new();
+/// RFC 8785 JSON Canonicalization Scheme over a JSON value, pre-sizing the output buffer.
+pub fn canonicalize_json_value_with_capacity(
+    value: &Value,
+    capacity: usize,
+) -> Result<String, TvcError> {
+    let mut out = Vec::with_capacity(capacity);
     append_jcs(&mut out, value)?;
     String::from_utf8(out).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))
 }
 
+/// RFC 8785 JSON Canonicalization Scheme over a JSON value.
+pub fn canonicalize_json_value(value: &Value) -> Result<String, TvcError> {
+    canonicalize_json_value_with_capacity(value, 0)
+}
+
 pub fn canonicalize_json_str(input: &str) -> Result<String, TvcError> {
-    canonicalize_json_value(&parse_strict_value(input)?)
+    canonicalize_json_value_with_capacity(&parse_strict_value(input)?, input.len())
 }
 
 pub fn jcs_serialize<T: Serialize>(value: &T) -> Result<String, TvcError> {
     canonicalize_json_value(&to_canonical_value(value)?)
 }
 
-pub fn is_rfc8785(input: &str) -> bool {
-    match canonicalize_json_str(input) {
-        Ok(canonical) => canonical == input,
-        Err(_) => false,
+/// Parse strict JSON and verify it is already in RFC 8785 canonical form in one pass,
+/// returning the parsed `Value` so callers do not need to re-parse the input string.
+pub fn parse_strict_canonical_value(input: &str) -> Result<Value, TvcError> {
+    let value = parse_strict_value(input)?;
+    let canonical = canonicalize_json_value_with_capacity(&value, input.len())?;
+    if canonical != input {
+        return Err(TvcError::new(ErrorCode::InvalidCanonicalJson));
     }
+    Ok(value)
+}
+
+pub fn is_rfc8785(input: &str) -> bool {
+    parse_strict_canonical_value(input).is_ok()
 }
