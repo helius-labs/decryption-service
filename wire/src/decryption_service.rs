@@ -4,10 +4,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::body_limit::ensure_within_body;
+use crate::body_limit::{ensure_within_body, ensure_within_body_len};
 use crate::constants::SHA256_LEN;
 use crate::digest::domain_separated_hash;
-use crate::encoding::{self, canonicalize_json_value, decimal_u64, encode_lower_hex, hex};
+use crate::encoding::{
+    self, canonicalize_json_value, canonicalize_json_value_with_capacity, decimal_u64,
+    encode_lower_hex, hex,
+};
 use crate::error::{ErrorCode, TvcError};
 use crate::types::{DecryptItem, Network, OperationKind};
 
@@ -134,6 +137,96 @@ pub fn parse_service_request(json: &str) -> Result<ServiceRequest, TvcError> {
     encoding::parse_strict_json(json)
 }
 
+/// Parse a `ServiceRequest` and compute [`service_request_digest`] from an already
+/// RFC-8785-validated JSON `Value` in a single pass, avoiding re-parsing and re-building
+/// an intermediate `Value` tree.
+pub fn parse_service_request_and_digest_from_canonical(
+    mut value: serde_json::Value,
+    plaintext_len: usize,
+) -> Result<(ServiceRequest, [u8; SHA256_LEN]), TvcError> {
+    ensure_within_body_len(plaintext_len)?;
+
+    let digest = if let Some(operation) = value
+        .get_mut("operation")
+        .and_then(|operation| operation.as_object_mut())
+    {
+        let removed_sig = operation.remove("signature");
+        let removed_null_grant = match operation.get("grant") {
+            Some(serde_json::Value::Null) => operation.remove("grant"),
+            _ => None,
+        };
+        let canonical = canonicalize_json_value_with_capacity(&value, plaintext_len)?;
+        let digest = domain_separated_hash(SERVICE_REQUEST_DIGEST_DOMAIN, canonical.as_bytes());
+        if let Some(operation) = value
+            .get_mut("operation")
+            .and_then(|operation| operation.as_object_mut())
+        {
+            if let Some(sig) = removed_sig {
+                operation.insert("signature".to_owned(), sig);
+            }
+            if let Some(grant) = removed_null_grant {
+                operation.insert("grant".to_owned(), grant);
+            }
+        }
+        Some(digest)
+    } else {
+        None
+    };
+
+    let request: ServiceRequest = encoding::from_strict_value(value)?;
+    let digest = match digest {
+        Some(digest) => digest,
+        None => service_request_digest(&request)?,
+    };
+    Ok((request, digest))
+}
+
+/// Serialize a [`ServiceResult`] directly into RFC 8785 canonical JSON without
+/// constructing an intermediate `serde_json::Value` DOM tree.
+pub fn jcs_serialize_service_result(result: &ServiceResult) -> String {
+    fn push_hex(out: &mut String, bytes: &[u8]) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+
+    match result {
+        ServiceResult::PublicKeys {
+            viewing_public_key,
+            nullifier_public_key,
+        } => {
+            // Alphabetical keys: nullifier_public_key, type, viewing_public_key
+            let mut out = String::with_capacity(200);
+            out.push_str("{\"nullifier_public_key\":\"");
+            push_hex(&mut out, nullifier_public_key);
+            out.push_str("\",\"type\":\"PublicKeys\",\"viewing_public_key\":\"");
+            push_hex(&mut out, viewing_public_key);
+            out.push_str("\"}");
+            out
+        }
+        ServiceResult::Decrypt(outputs) => {
+            // Alphabetical keys: nullifier_secret, plaintexts, type
+            let hex_bytes: usize = outputs.plaintexts.iter().map(|v| v.len() * 2 + 3).sum();
+            let mut out = String::with_capacity(128 + hex_bytes);
+            out.push_str("{\"nullifier_secret\":\"");
+            push_hex(&mut out, &outputs.nullifier_secret);
+            out.push_str("\",\"plaintexts\":[");
+            for (i, item) in outputs.plaintexts.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                push_hex(&mut out, item);
+                out.push('"');
+            }
+            out.push_str("],\"type\":\"Decrypt\"}");
+            out
+        }
+    }
+}
+
 /// `H(SERVICE_REQUEST_DIGEST_DOMAIN, JCS(request))`, without a `Decrypt`'s signature.
 pub fn service_request_digest(request: &ServiceRequest) -> Result<[u8; SHA256_LEN], TvcError> {
     let mut value = encoding::to_canonical_value(request)?;
@@ -209,4 +302,135 @@ fn offchain_message(label: &str, signer: &[u8; ADDRESS_LEN], payload: &str) -> V
     message.extend_from_slice(&length.to_le_bytes());
     message.extend_from_slice(payload.as_bytes());
     message
+}
+
+#[cfg(test)]
+mod single_pass_tests {
+    use super::*;
+    use crate::encoding::{jcs_serialize, parse_strict_canonical_value};
+    use crate::types::{
+        jcs_serialize_encrypted_response, AppProof, DecryptLabel, EncryptedResponse, KdfMode,
+    };
+
+    fn sample_item(slot: u64) -> DecryptItem {
+        DecryptItem {
+            ciphertext: vec![0xab, 0xcd, 0x01],
+            ephemeral_viewing_public_key: vec![0x11; 32],
+            salt: vec![0x22; 16],
+            slot_index: slot,
+            label: DecryptLabel::Transfer,
+            kdf: KdfMode::HkdfSha256Ctr,
+        }
+    }
+
+    fn assert_single_pass_matches(json: &str) {
+        let value = parse_strict_canonical_value(json).expect("valid canonical JSON");
+        let (fast_req, fast_digest) =
+            parse_service_request_and_digest_from_canonical(value, json.len())
+                .expect("single-pass parse");
+        let ref_req = parse_service_request(json).expect("reference parse");
+        let ref_digest = service_request_digest(&ref_req).expect("reference digest");
+        assert_eq!(fast_req, ref_req);
+        assert_eq!(fast_digest, ref_digest);
+    }
+
+    #[test]
+    fn single_pass_request_and_digest_match_reference() {
+        let pk_req = ServiceRequest {
+            version: 1,
+            request_id: [0x01; 32],
+            quorum_key_id: "key-1".to_owned(),
+            quorum_key_epoch: 1,
+            client_response_public_key: vec![0x02; 33],
+            operation: ServiceOperation::PublicKeys {
+                address: "11111111111111111111111111111111".to_owned(),
+            },
+        };
+        assert_single_pass_matches(&jcs_serialize(&pk_req).unwrap());
+
+        let decrypt_no_grant = ServiceRequest {
+            version: 1,
+            request_id: [0x03; 32],
+            quorum_key_id: "key-1".to_owned(),
+            quorum_key_epoch: 1,
+            client_response_public_key: vec![0x04; 33],
+            operation: ServiceOperation::Decrypt {
+                signer: "11111111111111111111111111111111".to_owned(),
+                signature: [0x55; 64],
+                items: vec![sample_item(0), sample_item(1)],
+                grant: None,
+            },
+        };
+        assert_single_pass_matches(&jcs_serialize(&decrypt_no_grant).unwrap());
+
+        // Explicit `"grant":null` must also hash identically to `service_request_digest`.
+        let mut with_null_grant = encoding::to_canonical_value(&decrypt_no_grant).unwrap();
+        with_null_grant["operation"]
+            .as_object_mut()
+            .unwrap()
+            .insert("grant".to_owned(), serde_json::Value::Null);
+        let null_grant_json = canonicalize_json_value(&with_null_grant).unwrap();
+        assert_single_pass_matches(&null_grant_json);
+
+        let decrypt_with_grant = ServiceRequest {
+            version: 1,
+            request_id: [0x05; 32],
+            quorum_key_id: "key-1".to_owned(),
+            quorum_key_epoch: 2,
+            client_response_public_key: vec![0x06; 33],
+            operation: ServiceOperation::Decrypt {
+                signer: "11111111111111111111111111111111".to_owned(),
+                signature: [0x77; 64],
+                items: vec![sample_item(0)],
+                grant: Some(Box::new(ViewGrant {
+                    owner: "11111111111111111111111111111111".to_owned(),
+                    grantee: "11111111111111111111111111111111".to_owned(),
+                    network: Network::Devnet,
+                    quorum_key_id: "key-1".to_owned(),
+                    quorum_key_epoch: 2,
+                    not_before_ms: 1_000,
+                    expiry_ms: 2_000,
+                    signature: [0x88; 64],
+                })),
+            },
+        };
+        assert_single_pass_matches(&jcs_serialize(&decrypt_with_grant).unwrap());
+    }
+
+    #[test]
+    fn direct_jcs_serializers_match_reference() {
+        let pk_res = ServiceResult::PublicKeys {
+            viewing_public_key: [0xaa; 33],
+            nullifier_public_key: [0xbb; 32],
+        };
+        assert_eq!(
+            jcs_serialize_service_result(&pk_res),
+            jcs_serialize(&pk_res).unwrap()
+        );
+
+        let dec_res = ServiceResult::Decrypt(DecryptedOutputs {
+            nullifier_secret: [0xcc; 31],
+            plaintexts: vec![vec![], vec![0x00, 0x0f, 0xff]],
+        });
+        assert_eq!(
+            jcs_serialize_service_result(&dec_res),
+            jcs_serialize(&dec_res).unwrap()
+        );
+
+        let enc_resp = EncryptedResponse {
+            version: 1,
+            request_id: [0xdd; 32],
+            encrypted_result: vec![0x01, 0x23, 0x45, 0xef],
+            tvc_app_proof: AppProof {
+                scheme: "spr.tvc.app_proof.v1".to_owned(),
+                public_key: vec![0x02; 33],
+                proof_payload: "{\"a\":\"b\",\"c\":1}".to_owned(),
+                signature: vec![0x99; 64],
+            },
+        };
+        assert_eq!(
+            jcs_serialize_encrypted_response(&enc_resp).unwrap(),
+            jcs_serialize(&enc_resp).unwrap()
+        );
+    }
 }

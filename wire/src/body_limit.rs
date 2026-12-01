@@ -47,10 +47,14 @@ pub fn max_inner_len() -> Result<usize, TvcError> {
     Ok(*LEN.get_or_init(|| len))
 }
 
-pub(crate) fn ensure_within_body(json: &str) -> Result<(), TvcError> {
-    if json.len() > max_inner_len()? {
+pub(crate) fn ensure_within_body_len(len: usize) -> Result<(), TvcError> {
+    if len > max_inner_len()? {
         Err(TvcError::new(ErrorCode::RequestTooLarge))
     } else {
         Ok(())
     }
+}
+
+pub(crate) fn ensure_within_body(json: &str) -> Result<(), TvcError> {
+    ensure_within_body_len(json.len())
 }

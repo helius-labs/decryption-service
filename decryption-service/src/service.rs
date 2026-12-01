@@ -35,6 +35,8 @@ use zeroize::Zeroizing;
 /// A running release: what it advertises and the QOS keys it answers with.
 pub struct Service {
     pub(crate) info: ServiceInfo,
+    pub(crate) health_json: Option<axum::body::Bytes>,
+    pub(crate) info_json: Option<axum::body::Bytes>,
     pub(crate) ephemeral: P256Pair,
     pub(crate) quorum: P256Pair,
     pub(crate) master_seed: Zeroizing<[u8; MASTER_SEED_LEN]>,
@@ -43,8 +45,16 @@ pub struct Service {
 impl Service {
     pub(crate) fn new(info: ServiceInfo, ephemeral: P256Pair, quorum: P256Pair) -> Self {
         let master_seed = keys::master_seed(&quorum);
+        let health_json = jcs_serialize(&HealthResponse {
+            status: HealthStatus::Healthy,
+        })
+        .ok()
+        .map(axum::body::Bytes::from);
+        let info_json = jcs_serialize(&info).ok().map(axum::body::Bytes::from);
         Self {
             info,
+            health_json,
+            info_json,
             ephemeral,
             quorum,
             master_seed,
@@ -117,15 +127,15 @@ const MAX_PING_BODY_BYTES: usize = 4_096;
 
 async fn serve_get_json(
     body: Body,
-    serialized: Result<String, spr_tvc_wire::TvcError>,
+    serialized: Option<&axum::body::Bytes>,
     serialize_error: PublicError,
 ) -> Response<Body> {
     if to_bytes(body, 0).await.is_err() {
         return PublicError::RequestTooLarge.into_response();
     }
     match serialized {
-        Ok(json) => http::ok(json),
-        Err(_) => serialize_error.into_response(),
+        Some(json) => http::ok(json.clone()),
+        None => serialize_error.into_response(),
     }
 }
 
@@ -133,19 +143,12 @@ async fn dispatch(State(service): State<Arc<Service>>, request: Request<Body>) -
     let (parts, body) = request.into_parts();
     match (parts.method.as_str(), parts.uri.path()) {
         ("GET", "/health") => {
-            serve_get_json(
-                body,
-                jcs_serialize(&HealthResponse {
-                    status: HealthStatus::Healthy,
-                }),
-                PublicError::Unavailable,
-            )
-            .await
+            serve_get_json(body, service.health_json.as_ref(), PublicError::Unavailable).await
         }
         ("GET", "/v1/info") => {
             serve_get_json(
                 body,
-                jcs_serialize(&service.info),
+                service.info_json.as_ref(),
                 PublicError::InvalidRequest,
             )
             .await

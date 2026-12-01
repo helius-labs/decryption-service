@@ -35,15 +35,10 @@ impl IntoResponse for PublicError {
 }
 
 /// `200 OK` with `body`, already serialized JSON.
-pub fn ok(body: String) -> Response<Body> {
+pub fn ok(body: impl Into<Body>) -> Response<Body> {
     json(StatusCode::OK, body)
 }
 
-fn json(status: StatusCode, body: String) -> Response<Body> {
-    (
-        status,
-        [(CONTENT_TYPE, "application/json")],
-        body.into_bytes(),
-    )
-        .into_response()
+fn json(status: StatusCode, body: impl Into<Body>) -> Response<Body> {
+    (status, [(CONTENT_TYPE, "application/json")], body.into()).into_response()
 }

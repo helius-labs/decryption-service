@@ -9,11 +9,14 @@ use qos_p256::P256Pair;
 use spr_tvc_wire::constants::{
     API_VERSION, MAX_ENCRYPTED_RESPONSE_BYTES, SHA256_LEN, TVC_APP_PROOF_SCHEME,
 };
-use spr_tvc_wire::decryption_service::{ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE};
+use spr_tvc_wire::decryption_service::{
+    jcs_serialize_service_result, ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
+};
 use spr_tvc_wire::digest::result_digest;
-use spr_tvc_wire::encoding::{is_rfc8785, jcs_serialize};
+use spr_tvc_wire::encoding::{jcs_serialize, parse_strict_canonical_value};
 use spr_tvc_wire::types::{
-    parse_encrypted_request, AppProof, EncryptedResponse, OperationProofPayload, ServiceInfo,
+    jcs_serialize_encrypted_response, parse_encrypted_request, AppProof, EncryptedResponse,
+    OperationProofPayload, ServiceInfo,
 };
 use zeroize::Zeroizing;
 
@@ -38,12 +41,13 @@ impl IntoResponse for Failure {
     }
 }
 
-/// Opens a request's envelope and returns its canonical JSON plaintext.
-pub(crate) fn open_envelope(
+/// Opens a request's envelope, validates RFC 8785 canonical JSON in one pass,
+/// and returns the parsed JSON value along with the canonical plaintext byte length.
+pub(crate) fn open_envelope_canonical(
     info: &ServiceInfo,
     quorum: &P256Pair,
     body: &[u8],
-) -> Result<Zeroizing<String>, Failure> {
+) -> Result<(serde_json::Value, usize), Failure> {
     let body = std::str::from_utf8(body).map_err(|_| Failure::Invalid)?;
     let encrypted = parse_encrypted_request(body).map_err(|_| Failure::Invalid)?;
     if encrypted.version != API_VERSION
@@ -58,10 +62,9 @@ pub(crate) fn open_envelope(
             .map_err(|_| Failure::Invalid)?,
     );
     let plaintext = std::str::from_utf8(&plaintext).map_err(|_| Failure::Invalid)?;
-    if !is_rfc8785(plaintext) {
-        return Err(Failure::Invalid);
-    }
-    Ok(Zeroizing::new(plaintext.to_owned()))
+    let plaintext_len = plaintext.len();
+    let value = parse_strict_canonical_value(plaintext).map_err(|_| Failure::Invalid)?;
+    Ok((value, plaintext_len))
 }
 
 /// Encrypts `result` to the response key under an App Proof the Ephemeral key signs.
@@ -72,7 +75,7 @@ pub(crate) fn respond(
     response_key: &P256EncryptPublic,
     result: &ServiceResult,
 ) -> Result<String, Failure> {
-    let plaintext = Zeroizing::new(jcs_serialize(result).map_err(|_| Failure::Unavailable)?);
+    let plaintext = Zeroizing::new(jcs_serialize_service_result(result));
     let encrypted_result = response_key
         .encrypt(plaintext.as_bytes())
         .map_err(|_| Failure::Unavailable)?;
@@ -90,7 +93,7 @@ pub(crate) fn respond(
     })
     .map_err(|_| Failure::Unavailable)?;
     let signature = sign_ephemeral_low_s(ephemeral, proof_payload.as_bytes())?;
-    jcs_serialize(&EncryptedResponse {
+    jcs_serialize_encrypted_response(&EncryptedResponse {
         version: API_VERSION,
         request_id: request.request_id,
         encrypted_result,
