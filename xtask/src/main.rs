@@ -1,3 +1,4 @@
+mod bench;
 mod policy;
 mod stage;
 mod tools;
@@ -47,6 +48,11 @@ pub(crate) enum Command {
     Policy {
         #[command(subcommand)]
         action: PolicyCommand,
+    },
+    /// Benchmark TVC enclave tiers (`small`, `medium`, `large`) and estimate Helius credit pricing.
+    Bench {
+        #[command(subcommand)]
+        action: bench::BenchCommand,
     },
 }
 
@@ -367,6 +373,7 @@ impl Command {
                 }
                 PolicyCommand::Verify(_) => {}
             },
+            Self::Bench { action } => bench::validate(action)?,
         }
         Ok(())
     }
@@ -408,6 +415,7 @@ impl Command {
                     abs(&mut args.previous_policy)?;
                 }
             },
+            Self::Bench { action } => bench::absolutize_paths(action)?,
         }
         Ok(())
     }
@@ -625,6 +633,7 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 fn dispatch(command: Command) -> Result<()> {
     command.validate()?;
     match command {
+        Command::Bench { action } => bench::run(action),
         Command::Policy {
             action: PolicyCommand::Sign(args),
         } => policy::sign_command(&args),

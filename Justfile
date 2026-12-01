@@ -25,6 +25,10 @@ test:
 bench:
     cargo bench -p spr-decryption-service --bench decrypt --features bench
 
+# Release-build TVC capacity and Helius credit pricing benchmark CLI (`just tvc-bench --help`).
+tvc-bench *args:
+    cargo run --release --locked -p xtask -- bench {{args}}
+
 regenerate-wire-fixtures:
     cargo test --locked -p spr-decryption-wire --test conformance regenerate_content_addressed_fixtures -- --ignored --exact
 
