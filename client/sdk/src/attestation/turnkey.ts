@@ -1,7 +1,9 @@
-// The COSE signature and the Nitro certificate chain are Turnkey's verifier.
-// boot-proof.ts still pins the replica key, PCR0–3, PCR17, and the manifest
-// digest. Turnkey's `verify` does not, and it also requires a `timestampMs`
-// field our proofs do not carry.
+// COSE_Sign1 ES384 verification uses WebCrypto natively here (bypassing
+// `@turnkey/crypto`'s `verifyCoseSign1Sig`, whose `cbor-js` CJS default import
+// breaks under native Node ESM), while the Nitro X.509 certificate chain uses
+// Turnkey's `verifyCertificateChain`. boot-proof.ts still pins the replica key,
+// PCR0–3, PCR17, and the manifest digest. Turnkey's `verify` does not, and it
+// also requires a `timestampMs` field our proofs do not carry.
 
 import {
   BasicConstraintsExtension,

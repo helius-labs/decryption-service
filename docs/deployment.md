@@ -202,7 +202,7 @@ Signed by a threshold (`>= 2`) of distinct keys from `releaseAuthorities` over `
   - Mainnet: `https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/mainnet.json`
 - Requires **zero** changes to Gatekeeper, Cloudflare `helius-router`, or metering/billing.
 - Served with `Content-Type: application/json`, `ETag`, CORS `*` + `Cross-Origin-Resource-Policy: cross-origin`, and short edge/client cache (`Cache-Control: public, max-age=300`, honoring origin `Cache-Control: no-cache` for urgent revocations), with no Helius API key required (and SDKs never send `x-api-key` to the policy CDN origin).
-- Clients default to the canonical HTTPS policy URL for the network (`default_policy_url(network)` in Rust, `defaultPolicyUrl(network)` in TypeScript; overridable for tests/mirrors or disabled with `policyUrl: null`) and verify every byte offline against `MainnetTrust`.
+- Mainnet clients default to `defaultPolicyUrl("mainnet")` (`default_policy_url(Network::Mainnet)` in Rust via `OperationsClient::connect_dynamic`) when no explicit `release` override is supplied (overridable for tests/mirrors or disabled with `policyUrl: null`) and verify every byte offline against `MainnetTrust`. Devnet clients use their bundled/supplied `DevnetReleasePin` statically unless `policyUrl: defaultPolicyUrl("devnet")` is passed explicitly, because `--devnet-sign` generates a fresh ephemeral authority key per pin.
 
 ### Client verification, monotonicity, and refresh (Rust and TS SDKs)
 

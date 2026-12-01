@@ -14,8 +14,9 @@
     "build:ts": "pnpm --filter @heliuslabs/spr-decryption-service build",
     "lint:ts": "eslint client/sdk examples/turnkey examples/typescript xtask eslint.config.js --max-warnings 0",
     "test:ts": "pnpm --filter @heliuslabs/spr-decryption-service test",
+    "test:esm": "pnpm --filter @heliuslabs/spr-decryption-service test:esm",
     "typecheck:ts": "pnpm --filter @heliuslabs/spr-decryption-service typecheck",
-    "ci:ts": "pnpm lint:ts && pnpm typecheck:ts && pnpm test:ts && pnpm build:ts && tsc -p xtask && pnpm typecheck:examples && pnpm test:examples",
+    "ci:ts": "pnpm lint:ts && pnpm typecheck:ts && pnpm test:ts && pnpm build:ts && pnpm test:esm && tsc -p xtask && pnpm typecheck:examples && pnpm test:examples",
     "typecheck:examples": "pnpm --filter decryption-service-typescript-client-example --filter decryption-service-typescript-sdk-example typecheck",
     "test:examples": "pnpm --filter decryption-service-typescript-client-example test"
   },

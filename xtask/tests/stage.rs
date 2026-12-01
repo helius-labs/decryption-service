@@ -121,31 +121,41 @@ fn parse_repo_digest_requires_one_exact_repository_digest() {
 #[test]
 fn parse_deployment_ready_fails_closed_on_non_ready_statuses() {
     for ready_json in [
-        json!({"status": "READY"}),
-        json!({"deploymentStatus": "TVC_DEPLOYMENT_STATUS_READY"}),
-        json!({"deployment": {"phase": "ready"}}),
-        json!({"runtimeStatus": {"state": "READY"}}),
-        json!({"reason": "deployment_runtime_status", "replicas": {"ready": 3, "desired": 3}}),
-        json!({"runtimeStatus": {"replicas": {"ready": 2, "desired": 1}}}),
+        json!({
+            "reason": "deployment_runtime_status",
+            "deploymentId": "dep-1",
+            "appId": "app-1",
+            "replicas": {"ready": 3, "desired": 3},
+        }),
+        json!({
+            "reason": "deployment_runtime_status",
+            "replicas": {"ready": 2, "desired": 1},
+        }),
     ] {
-        let (ready, _) = parse_deployment_ready(&ready_json).unwrap();
+        let (ready, _) = parse_deployment_ready(&ready_json, "dep-1").unwrap();
         assert!(ready, "expected ready for {ready_json}");
     }
     for not_ready in [
-        json!({"status": "PENDING"}),
-        json!({"deploymentStatus": "TVC_DEPLOYMENT_STATUS_PROVISIONING"}),
-        json!({"deployment": {"status": "FAILED"}}),
-        json!({"state": "APPROVED"}),
-        json!({"reason": "deployment_runtime_status", "replicas": {"ready": 0, "desired": 3}}),
-        json!({"reason": "deployment_runtime_status", "replicas": {"ready": 2, "desired": 3}}),
-        json!({"reason": "deployment_runtime_status", "replicas": {"ready": 0, "desired": 0}}),
-        json!({"reason": "deployment_runtime_status", "replicas": null}),
+        json!({"reason": "deployment_runtime_status", "deploymentId": "dep-1", "replicas": {"ready": 0, "desired": 3}}),
+        json!({"reason": "deployment_runtime_status", "deploymentId": "dep-1", "replicas": {"ready": 2, "desired": 3}}),
+        json!({"reason": "deployment_runtime_status", "deploymentId": "dep-1", "replicas": {"ready": 0, "desired": 0}}),
+        json!({"reason": "deployment_runtime_status", "deploymentId": "dep-1", "replicas": null}),
     ] {
-        let (ready, _) = parse_deployment_ready(&not_ready).unwrap();
+        let (ready, _) = parse_deployment_ready(&not_ready, "dep-1").unwrap();
         assert!(!ready, "expected not ready for {not_ready}");
     }
-    assert!(parse_deployment_ready(&json!({})).is_err());
-    assert!(parse_deployment_ready(&json!({"status": "  "})).is_err());
+    for invalid in [
+        json!({}),
+        json!({"status": "READY"}),
+        json!({"reason": "command_error", "replicas": {"ready": 3, "desired": 3}}),
+        json!({"reason": "deployment_runtime_status", "deploymentId": "dep-other", "replicas": {"ready": 3, "desired": 3}}),
+        json!({"reason": "deployment_runtime_status"}),
+    ] {
+        assert!(
+            parse_deployment_ready(&invalid, "dep-1").is_err(),
+            "expected error for {invalid}"
+        );
+    }
 
     // Hosted manifest approval outcomes and retryable TVC error codes.
     assert_eq!(

@@ -12,7 +12,7 @@ import { address } from "@solana/kit";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { checkPolicyMonotonicity, policySigningDigest } from "../../src/attestation/release-policy.js";
-import { createDecryptionService } from "../../src/client/decryption.js";
+import { createDecryptionService, resolvePolicyUrl } from "../../src/client/decryption.js";
 import { createPolicyStore, defaultPolicyUrl, requireHttpsPolicyUrl } from "../../src/connection/policy.js";
 import { signP256Message, signP256Prehash } from "../../src/crypto/p256.js";
 import { qosDecrypt, qosEncrypt } from "../../src/crypto/qos.js";
@@ -570,5 +570,74 @@ describe("end-to-end reactive refresh on Boot Proof mismatch", () => {
     await expect(service.address(owner)).rejects.toMatchObject({ code: "BootProofUnverified" });
     expect(calls).toHaveLength(4);
     expect(calls[3]).toBe("POST https://gate.example/v1/decryption/operations");
+  });
+
+  it("defaults CDN fetching to mainnet only and lets devnet stay static unless policyUrl is passed", async () => {
+    const { basePolicy, authorities, sign } = mainnetFixture("devnet");
+    const signed = sign(basePolicy);
+    const explicitRelease = { releasePolicy: signed, releaseAuthorities: authorities };
+    const now = 1_700_000_001_000n;
+
+    // Mainnet defaults to the canonical CloudFront URL unless release is overridden or policyUrl is null.
+    expect(resolvePolicyUrl("mainnet", undefined, undefined)?.href).toBe(DEFAULT_MAINNET_POLICY_URL);
+    expect(resolvePolicyUrl("mainnet", undefined, null)).toBeUndefined();
+    expect(resolvePolicyUrl("mainnet", explicitRelease, undefined)).toBeUndefined();
+    expect(resolvePolicyUrl("mainnet", explicitRelease, defaultPolicyUrl("mainnet"))?.href).toBe(
+      DEFAULT_MAINNET_POLICY_URL,
+    );
+
+    // Devnet stays static on its bundled pin by default (ephemeral --devnet-sign keypair)
+    // unless a caller explicitly opts in with policyUrl.
+    expect(resolvePolicyUrl("devnet", undefined, undefined)).toBeUndefined();
+    expect(resolvePolicyUrl("devnet", explicitRelease, undefined)).toBeUndefined();
+    expect(resolvePolicyUrl("devnet", undefined, defaultPolicyUrl("devnet"))?.href).toBe(
+      DEFAULT_DEVNET_POLICY_URL,
+    );
+    expect(() => resolvePolicyUrl("devnet", undefined, new URL("http://cdn.example/p.json"))).toThrow(
+      DecryptionServiceError,
+    );
+
+    const staticCalls: string[] = [];
+    const staticDevnet = createDecryptionService({
+      network: "devnet",
+      endpoint: new URL("https://gate.example"),
+      apiKey: "secret-api-key",
+      release: explicitRelease,
+      nowMs: () => now,
+      transport: {
+        async fetch(url, init) {
+          staticCalls.push(`${init?.method ?? "GET"} ${url.href}`);
+          return new Response("gateway stub", { status: 502 });
+        },
+      },
+    });
+    await expect(staticDevnet.address(owner)).rejects.toBeDefined();
+    expect(staticCalls).toEqual(["POST https://gate.example/v1/decryption/operations"]);
+
+    const cdnCalls: string[] = [];
+    const dynamicDevnet = createDecryptionService({
+      network: "devnet",
+      endpoint: new URL("https://gate.example"),
+      apiKey: "secret-api-key",
+      release: explicitRelease,
+      policyUrl: defaultPolicyUrl("devnet"),
+      nowMs: () => now,
+      transport: {
+        async fetch(url, init) {
+          cdnCalls.push(`${init?.method ?? "GET"} ${url.href}`);
+          if (url.href === DEFAULT_DEVNET_POLICY_URL) {
+            expect(new Headers(init?.headers).get("x-api-key")).toBeNull();
+            expect(init?.redirect).toBe("error");
+            return new Response(canonicalizeJsonValue(signed), { status: 200 });
+          }
+          return new Response("gateway stub", { status: 502 });
+        },
+      },
+    });
+    await expect(dynamicDevnet.address(owner)).rejects.toBeDefined();
+    expect(cdnCalls).toEqual([
+      `GET ${DEFAULT_DEVNET_POLICY_URL}`,
+      "POST https://gate.example/v1/decryption/operations",
+    ]);
   });
 });

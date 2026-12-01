@@ -47,6 +47,7 @@
     "prepack": "tsup",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "test": "vitest run",
+    "test:esm": "node tests/attestation/esm-smoke.mjs",
     "test:watch": "vitest",
     "clean": "rm -rf dist"
   },

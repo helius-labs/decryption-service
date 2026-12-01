@@ -556,7 +556,7 @@ fn connect_dynamic_defaults_to_canonical_policy_cdn_url() {
     );
 
     let configured = OperationsConfig::new("https://gate.example", "test-key")
-        .with_default_policy(Network::Mainnet);
+        .with_dynamic_policy(DynamicPolicyConfig::for_network(Network::Mainnet));
     assert_eq!(
         configured.policy.as_ref().map(|p| p.policy_url.as_str()),
         Some(spr_decryption_wire::DEFAULT_MAINNET_POLICY_URL)

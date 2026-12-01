@@ -43,6 +43,12 @@ pub(crate) const OPERATIONS: [OperationKind; 2] = [
     OperationKind::ServicePublicKeys,
     OperationKind::ServiceDecrypt,
 ];
+
+const POLICY_CDN_S3_PREFIX: &str = "s3://zolana-proving-keys/decryption-policy";
+
+fn policy_cdn_s3_uri(network: Network) -> String {
+    format!("{POLICY_CDN_S3_PREFIX}/{network}.json")
+}
 pub(crate) const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 pub(crate) const EXPIRY_WARN_MS: u64 = 14 * DAY_MS;
 pub(crate) const EXPIRY_CRITICAL_MS: u64 = 7 * DAY_MS;
@@ -875,8 +881,9 @@ pub(crate) fn assemble_command(args: &PolicyAssembleArgs) -> Result<()> {
         signed.policy.allowed_qos_identity_pcrs.len()
     );
     println!(
-        "Upload to the policy CDN:\n  aws s3 cp {} s3://zolana-proving-keys/decryption-policy/mainnet.json \\\n    --content-type application/json \\\n    --cache-control \"public, max-age=300\"\nCDN URL: {}",
+        "Upload to the policy CDN:\n  aws s3 cp {} {} \\\n    --content-type application/json \\\n    --cache-control \"public, max-age=300\"\nCDN URL: {}",
         out.display(),
+        policy_cdn_s3_uri(Network::Mainnet),
         default_policy_url(Network::Mainnet)
     );
     Ok(())
@@ -1096,6 +1103,20 @@ impl ReleaseContext<'_> {
                     release_authorities: authorities,
                 },
             )?;
+            println!("wrote devnet release pin to {}", out.display());
+            println!(
+                "Note: --devnet-sign generates a one-time authority keypair. Existing devnet clients\n\
+                 stay on their bundled pin by default; if you also publish to the devnet CDN for\n\
+                 monitors or explicit policyUrl callers, extract .releasePolicy:\n\
+                   jq '.releasePolicy' {} > /tmp/devnet-signed-policy.json\n\
+                   aws s3 cp /tmp/devnet-signed-policy.json {} \\\n\
+                     --content-type application/json \\\n\
+                     --cache-control \"public, max-age=300\"\n\
+                 CDN URL: {}",
+                out.display(),
+                policy_cdn_s3_uri(Network::Devnet),
+                default_policy_url(Network::Devnet)
+            );
             return Ok(());
         }
 
