@@ -2,9 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+mod attestation;
 mod cipher;
+mod clock;
 mod http;
 mod keys;
+mod limits;
 #[cfg(feature = "local-dev")]
 mod local;
 mod operations;
@@ -13,6 +16,9 @@ mod release;
 mod request;
 mod service;
 
+pub use limits::{
+    ConcurrencyLimits, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_IN_FLIGHT_PER_PROJECT, PROJECT_ID_HEADER,
+};
 #[cfg(feature = "local-dev")]
 pub use local::service as local_unattested_service;
 pub use release::Release;

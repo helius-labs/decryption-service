@@ -15,7 +15,6 @@
 client/sdk
 examples/turnkey
 examples/typescript
-gateway
 docs
 **/*.md
 package.json

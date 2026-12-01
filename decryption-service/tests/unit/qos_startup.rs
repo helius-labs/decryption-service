@@ -7,10 +7,16 @@ use qos_core::protocol::services::boot::manifest::ManifestEnvelopeV2;
 use spr_tvc_wire::encoding::encode_lower_hex;
 
 use std::io;
+use std::sync::Arc;
+use std::time::Duration;
 
 use qos_core::{EPHEMERAL_KEY_FILE, MANIFEST_FILE, QUORUM_FILE};
+use qos_nsm::mock::MockNsm;
+use qos_nsm::types::{NsmErrorCode, NsmRequest, NsmResponse};
+use qos_nsm::{nitro, NsmProvider};
 use qos_p256::P256Pair;
 
+use crate::clock::NSM_MAX_STALENESS;
 use crate::service::{require_hosted_pivot, Service};
 use crate::tests::testing;
 
@@ -32,6 +38,22 @@ fn load(quorum_seed: u8, envelope: &[u8]) -> io::Result<Service> {
 }
 
 fn load_with(quorum_seed: u8, envelope: &[u8], argv: &[String]) -> io::Result<Service> {
+    load_with_nsm(
+        quorum_seed,
+        envelope,
+        argv,
+        Arc::new(MockNsm::new()),
+        NSM_MAX_STALENESS,
+    )
+}
+
+fn load_with_nsm(
+    quorum_seed: u8,
+    envelope: &[u8],
+    argv: &[String],
+    nsm: Arc<dyn NsmProvider>,
+    clock_max_staleness: Duration,
+) -> io::Result<Service> {
     let id = encode_lower_hex(&*qos_p256::bytes_os_rng::<16>());
     let dir = std::env::temp_dir().join(format!("spr-tvc-qos-{id}"));
     fs::create_dir(&dir).unwrap();
@@ -44,7 +66,15 @@ fn load_with(quorum_seed: u8, envelope: &[u8], argv: &[String]) -> io::Result<Se
     fs::write(&quorum, encode_lower_hex(&[quorum_seed; 32])).unwrap();
     fs::write(&manifest, envelope).unwrap();
 
-    Service::load_from(testing::release(), &ephemeral, &quorum, &manifest, argv)
+    Service::load_from(
+        testing::release(),
+        &ephemeral,
+        &quorum,
+        &manifest,
+        argv,
+        nsm,
+        clock_max_staleness,
+    )
 }
 
 #[test]
@@ -207,4 +237,27 @@ fn launch_arguments_require_valid_network_and_bind_service_info() {
         ])
         .is_err());
     }
+}
+
+struct FailingNsm;
+
+impl NsmProvider for FailingNsm {
+    fn nsm_process_request(&self, _: NsmRequest) -> NsmResponse {
+        NsmResponse::Error(NsmErrorCode::InternalError)
+    }
+
+    fn timestamp_ms(&self) -> Result<u64, nitro::AttestError> {
+        Err(nitro::AttestError::UnexpectedNsmResponse(
+            NsmResponse::Error(NsmErrorCode::InternalError),
+        ))
+    }
+}
+
+#[test]
+fn startup_fails_closed_when_nsm_attestation_fails() {
+    let Err(error) = load_with_nsm(0x11, ENVELOPE, &[], Arc::new(FailingNsm), NSM_MAX_STALENESS)
+    else {
+        panic!("startup succeeded even though NSM failed to attest");
+    };
+    assert!(error.to_string().contains("NSM"), "{error}");
 }

@@ -917,26 +917,25 @@ impl ReleaseContext<'_> {
 
         self.promote_deployment(&deploy_id, args.policy.as_deref(), true, false)?;
 
-        let gateway_endpoint = args
-            .gateway_endpoint
+        let hosted_endpoint = args
+            .endpoint
             .clone()
             .or_else(|| env::var("SPR_E2E_ENDPOINT").ok().filter(|v| !v.is_empty()));
-        if let Some(endpoint) = gateway_endpoint {
-            let api_key = zeroize::Zeroizing::new(
-                env::var(&args.gateway_api_key_env).with_context(|| {
+        if let Some(endpoint) = hosted_endpoint {
+            let api_key =
+                zeroize::Zeroizing::new(env::var(&args.api_key_env).with_context(|| {
                     format!(
-                        "gateway endpoint {endpoint} was provided, but {} is unset",
-                        args.gateway_api_key_env
+                        "devnet endpoint {endpoint} was provided, but {} is unset",
+                        args.api_key_env
                     )
-                })?,
-            );
+                })?);
             let pin_path = args
                 .policy
                 .clone()
                 .unwrap_or_else(|| self.bundled_policy_path());
             ensure!(
                 pin_path.try_exists()?,
-                "devnet gateway round-trip check requires a devnet policy pin at {}",
+                "devnet round-trip check requires a devnet policy pin at {}",
                 pin_path.display()
             );
             println!("running synthetic PublicKeys + Decrypt round-trip against {endpoint}...");

@@ -129,7 +129,7 @@ describe("createDecryptionService default policy CDN URL", () => {
             expect(init?.redirect).toBe("error");
             return new Response(canonicalizeJsonValue(signed), { status: 200 });
           }
-          return new Response("gateway stub", { status: 502 });
+          return new Response("hosted endpoint stub", { status: 502 });
         },
       },
     });
@@ -159,7 +159,7 @@ describe("createDecryptionService default policy CDN URL", () => {
       transport: {
         async fetch(url, init) {
           calls.push(`${init?.method ?? "GET"} ${url.href}`);
-          return new Response("gateway stub", { status: 502 });
+          return new Response("hosted endpoint stub", { status: 502 });
         },
       },
     });
@@ -186,7 +186,7 @@ describe("createDecryptionService default policy CDN URL", () => {
       transport: {
         async fetch(url, init) {
           staticCalls.push(`${init?.method ?? "GET"} ${url.href}`);
-          return new Response("gateway stub", { status: 502 });
+          return new Response("hosted endpoint stub", { status: 502 });
         },
       },
     });
@@ -209,7 +209,7 @@ describe("createDecryptionService default policy CDN URL", () => {
             expect(init?.redirect).toBe("error");
             return new Response(canonicalizeJsonValue(signed), { status: 200 });
           }
-          return new Response("gateway stub", { status: 502 });
+          return new Response("hosted endpoint stub", { status: 502 });
         },
       },
     });

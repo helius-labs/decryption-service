@@ -15,3 +15,6 @@ mod key_derivation;
 
 #[path = "qos_startup.rs"]
 mod qos_startup;
+
+#[path = "self_attestation_and_limits.rs"]
+mod self_attestation_and_limits;
