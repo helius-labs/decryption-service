@@ -265,7 +265,7 @@ pub(crate) struct PriceArgs {
     /// One or more JSON suite reports written by `bench suite --out ...`.
     #[arg(required = true)]
     pub(crate) reports: Vec<PathBuf>,
-    /// Monthly Turnkey TVC cost per 1 replica as `<tier>=<usd>` (repeatable, e.g. `--monthly-cost small=120 --monthly-cost medium=400`).
+    /// Monthly Turnkey TVC cost per 1 replica as `<tier>=<usd>` (repeatable, e.g. `--monthly-cost small=993.46 --monthly-cost medium=2980.38 --monthly-cost large=6954.22`).
     #[arg(long = "monthly-cost", required = true)]
     pub(crate) monthly_costs: Vec<String>,
     /// Average fleet utilization in `(0, 1]`.
@@ -277,8 +277,8 @@ pub(crate) struct PriceArgs {
     /// Target gross margin in `[0, 1)`.
     #[arg(long, default_value_t = 0.70)]
     pub(crate) gross_margin: f64,
-    /// Blended Helius revenue per 1,000,000 credits (`$/1M credits`).
-    #[arg(long, default_value_t = 50.0)]
+    /// Blended Helius revenue per 1,000,000 credits (`$/1M credits`; v4 standard plans are `$5/1M`).
+    #[arg(long, default_value_t = 5.0)]
     pub(crate) usd_per_million_credits: f64,
     /// Current Helius credit price for `DECRYPTION_OPERATIONS`.
     #[arg(long, default_value_t = 200.0)]

@@ -218,13 +218,13 @@ just tvc-bench price \
   bench-results/small.json \
   bench-results/medium.json \
   bench-results/large.json \
-  --monthly-cost small=<SMALL_USD_MO> \
-  --monthly-cost medium=<MEDIUM_USD_MO> \
-  --monthly-cost large=<LARGE_USD_MO> \
+  --monthly-cost small=993.46 \
+  --monthly-cost medium=2980.38 \
+  --monthly-cost large=6954.22 \
   --utilization 0.35 \
   --ha-overhead 1.5 \
   --gross-margin 0.70 \
-  --usd-per-million-credits <HELIUS_USD_PER_1M_CREDITS> \
+  --usd-per-million-credits 5 \
   --current-credits 200 \
   --out bench-results/pricing.json
 ```
@@ -263,12 +263,15 @@ Because `POST /v1/decryption/operations` carries a QOS-encrypted JSON payload (`
      - `HTTP 429`, `Retry-After: 1`, `X-Retry-In: <Go duration>` (e.g. `74.983955ms`), body `Too Many Requests` (distinct from enclave `{"error":"RateLimited"}`).
    - Verified **per-source-IP** via simultaneous 10-second dual-IP probe at 15 RPS per IP (30 RPS combined): EC2 `us-east-1` received `123 × HTTP 200` + `27 × HTTP 429` while a second public IP simultaneously received `118 × HTTP 200` + `32 × HTTP 429` (`241 × HTTP 200 = 24.1 RPS` combined).
    - Verified **tier-independent**: `small`, `medium`, and `large` all hit the exact same `10.00 RPS` edge cap from a single source IP (`edge_429`) on `get-pubkey`, `mixed`, `decrypt-10`, `decrypt-100`, and `decrypt-1000`.
-   - **Impact on Helius Gatekeeper:** Gatekeeper proxies all customer requests from a small static pool of egress IPs (`ewr-gate-*`, `pitt-gate-*`, `slc-gate-*`). **Ask Turnkey to exempt Helius Gatekeeper egress IPs (or raise the Traefik ingress limit to match enclave capacity)** before relying on `medium`/`large` or multi-replica scaling for small/medium payloads.
+   - **Impact on Helius Gatekeeper:** Turnkey keys the `10 RPS` bucket on the TCP source IP hitting `*.app.turnkey.cloud`.
+     - If routed directly from Gatekeeper (`28` mainnet nodes across 14 PoPs, `3` devnet nodes), devnet is capped at **`30 RPS` global (`10 RPS/node`)** and mainnet PoPs are capped at **`10–30 RPS/PoP`** (`dal` has 1 node = `10 RPS`; `iad`/`ewr`/`lax`/`lon`/`mia`/`sgp`/`tyo`/etc. have 2 nodes = `20 RPS`; `fra` has 3 nodes = `30 RPS`). One busy project or burst sync on a single PoP trips Turnkey `HTTP 429` for every Helius customer sharing that PoP before the enclave's per-project isolation (`DEFAULT_MAX_IN_FLIGHT_PER_PROJECT = 16`, enabled via `forwardProjectId: true`) can act.
+     - If routed through legacy `tvc-gateway` (`1` NAT EIP on devnet, `2` NAT EIPs on mainnet), the entire environment is choked to **`10–20 RPS` globally**.
+     - **Action:** Confirm live `config-service` routes `/v1/decryption/operations` directly to `https://app-<id>.app.turnkey.cloud` with `forwardProjectId: true`, and ask Turnkey to allowlist / raise the Traefik ingress limit for the **28 mainnet + 3 devnet Gatekeeper egress IPs**.
 2. **Sporadic Cloudflare `HTTP 520` Origin Resets (`~0.15–0.3%`):**
    - Even at `9–10 RPS`, persistent HTTP/1.1 keep-alive connections saw occasional Cloudflare `HTTP 520` responses (`error code: 520`) on `get-pubkey` and `mixed`.
    - Because `POST /v1/decryption/operations` is stateless and idempotent, Gatekeeper should configure automatic single-retry on upstream `520`/`502`/`503`.
 3. **Zero OOMs Even on `small` (1 GiB RAM) Under Sustained `decrypt-10000`:**
-   - All three tiers (`small` 1 GiB, `medium` 24 GiB, `large` 48 GiB) ran `decrypt-10000` (`6.36 MB` req / `2.08 MB` resp) to full CPU saturation (`QUEUE_DIVERGING`, up to 24 in-flight on `small`, 52 on `medium`, 65 on `large`) with **zero `5xx`, zero OOM restarts, and zero enclave `429`s**. However, `medium` (24 GiB) is still strongly preferred over `small` (1 GiB) so peak burst queues up to `DEFAULT_MAX_IN_FLIGHT = 256` (`~5 GiB` worst-case working set) can never OOM.
+   - All three tiers (`small` 1 GiB, `medium` 24 GiB, `large` 48 GiB) ran `decrypt-10000` (`6.36 MB` req / `2.08 MB` resp) to full CPU saturation (`QUEUE_DIVERGING`, up to 24 in-flight on `small`, 52 on `medium`, 65 on `large`) with **zero `5xx`, zero OOM restarts, and zero enclave `429`s**. Enforcing a `<= 1 MiB` (`1,000` UTXOs) body cap cuts per-request working set by `~10x` (`~1.5–2 MiB` vs `~15–20 MiB`), making `3x small` safe up to `DEFAULT_MAX_IN_FLIGHT = 256` without OOM risk; without that cap, `medium` (24 GiB) is needed to absorb worst-case `10 MiB` burst queues safely.
 4. **Near-Linear vCPU Scaling (`97.7%` Efficiency from `2 -> 6 -> 14` vCPU) & Exact `~0.90x` Nitro Enclave Factor:**
    - All three tiers saturated **pure Nitro enclave CPU** on `decrypt-10000` cleanly below the `10 RPS/IP` edge limit:
      - `small` (`2 vCPU`): **`1.25 RPS`** sustained 0-fail (`1.38 RPS` peak = `6,900 UTXOs/s/vCPU`)
@@ -355,81 +358,98 @@ To determine true enclave compute capacity across all 6 workloads once Turnkey l
   - `large`: sustained `8.85 / 10.26 = 0.863x` (peak `9.33 / 10.26 = 0.910x`)
   - Mean Nitro Enclave overhead vs bare `c7i`: **`~10–13%`** (`0.902x` peak, `0.867x` sustained).
 
-| Scenario | Bare `c7i` (`2 / 6 / 14` vCPU) | **Calibrated TVC `small` (2 vCPU)** | **Calibrated TVC `medium` (6 vCPU)** | **Calibrated TVC `large` (14 vCPU)** | Hardware Failure Mode |
-|---|---:|---:|---:|---:|---|
-| `get-pubkey` | 1,285 / 3,871 / 8,886 RPS | **~1,070 RPS** | **~3,498 RPS** | **~7,668 RPS** | Enclave `429` (`MAX_IN_FLIGHT = 256`) after CPU saturation |
-| `mixed` (121.1 UTXOs/req) | 118.2 / 339.4 / 775.6 RPS | **~98.5 RPS** | **~307 RPS** | **~669 RPS** | `QUEUE_DIVERGING` -> Enclave `429` (`MAX_IN_FLIGHT = 256`) |
-| `decrypt-10` | 639.9 / 1,844 / 4,006 RPS | **~533 RPS** | **~1,666 RPS** | **~3,457 RPS** | Enclave `429` (`MAX_IN_FLIGHT = 256`) after CPU saturation |
-| `decrypt-100` | 120.0 / 379.8 / 894.3 RPS | **~100 RPS** | **~343 RPS** | **~772 RPS** | `QUEUE_DIVERGING` -> Enclave `429` |
-| `decrypt-1000` | 14.99 / 45.25 / 99.51 RPS | **~12.5 RPS** *(live burst 12.63)* | **~40.9 RPS** | **~85.9 RPS** | `QUEUE_DIVERGING` (pure CPU saturation) |
-| `decrypt-10000` | 1.50 / 4.36 / 10.26 RPS | **1.25 RPS** *(live measured)* | **3.94 RPS** *(live measured)* | **8.85 RPS** *(live measured)* | `QUEUE_DIVERGING` (pure CPU saturation) |
+| Scenario | Bare `c7i` (`2 / 6 / 14` vCPU) | **1× `small` (2 vCPU)** | **1× `medium` (6 vCPU)** | **1× `large` (14 vCPU)** | **3× `small` Total / `N-1`** | Hardware Failure Mode |
+|---|---:|---:|---:|---:|---:|---|
+| `get-pubkey` | 1,285 / 3,871 / 8,886 RPS | **~1,070 RPS** | **~3,498 RPS** | **~7,668 RPS** | 3,211 / **2,141 RPS** | Enclave `429` (`MAX_IN_FLIGHT = 256`) after CPU saturation |
+| `mixed` (121.1 UTXOs/req) | 118.2 / 339.4 / 775.6 RPS | **~98.5 RPS** | **~307 RPS** | **~669 RPS** | 296 / **197 RPS** | `QUEUE_DIVERGING` -> Enclave `429` (`MAX_IN_FLIGHT = 256`) |
+| `decrypt-10` | 639.9 / 1,844 / 4,006 RPS | **~533 RPS** | **~1,666 RPS** | **~3,457 RPS** | 1,600 / **1,066 RPS** | Enclave `429` (`MAX_IN_FLIGHT = 256`) after CPU saturation |
+| `decrypt-100` | 120.0 / 379.8 / 894.3 RPS | **~100 RPS** | **~343 RPS** | **~772 RPS** | 300 / **200 RPS** | `QUEUE_DIVERGING` -> Enclave `429` |
+| `decrypt-1000` | 14.99 / 45.25 / 99.51 RPS | **~12.5 RPS** *(live burst 12.63)* | **~40.9 RPS** | **~85.9 RPS** | 37.5 / **25.0 RPS** | `QUEUE_DIVERGING` (pure CPU saturation) |
+| `decrypt-10000` | 1.50 / 4.36 / 10.26 RPS | **1.25 RPS** *(live measured)* | **3.94 RPS** *(live measured)* | **8.85 RPS** *(live measured)* | 3.75 / **2.50 RPS** | `QUEUE_DIVERGING` (pure CPU saturation) |
+
+*Capacity scaling notes:*
+- **Rule of thumb:** Enclave throughput scales linearly at **`~6,250–6,800` sustained UTXOs/sec per vCPU**. Single-request latency does **not** improve with bigger tiers (each request runs on one blocking thread: `~16 ms` `get-pubkey`, `~67 ms` `decrypt-100`, `~144 ms` `decrypt-1000`, `~915 ms` `decrypt-10000` from `us-east-1`).
+- **3-replica HA mental model:** Multiply 1-replica figures by `3x` for raw ceiling or `2x` for `N-1` (1 replica down). At `50%` utilization of `N-1`, a 3-replica fleet comfortably sustains `~1x` of the single-replica table above (e.g. `3x small` comfortably serves `~100 mixed RPS` or `~12.5 decrypt-1000 RPS` with one replica down).
+- **Ingress caveat:** Multi-thousand RPS ceilings (`get-pubkey` / `decrypt-10` on `medium`/`large`) are enclave CPU limits; Turnkey's shared Cloudflare + Traefik ingress may hit proxy/connection ceilings lower on a single app hostname. Re-verify live once Turnkey lifts the `10 RPS/IP` cap.
 
 ---
 
-### Credit Pricing Decision Summary (`xtask bench price`)
+### Credit Pricing Decision Summary (`$0.68 / vCPU / hr`, Min 3 Replicas, Helius v4 Credits)
 
-Because Turnkey TVC monthly pricing is contract-specific, we provide both (a) exact **normalized credits per `$100/month` of replica cost** (multiply directly by your Turnkey quote for any tier) and (b) full `xtask bench price` tables at an illustrative Turnkey enterprise rate of **`$250 / vCPU-month`** (`small = $500/mo`, `medium = $1,500/mo`, `large = $3,500/mo`), with `u = 0.35`, `h = 1.50x`, `m = 70%` gross margin, evaluated at both **`$50 / 1M credits`** (retail/Developer) and **`$10 / 1M credits`** (Enterprise discounted rate).
+#### 1. Turnkey TVC Monthly Cost & Minimum 3-Replica Fleet Floor
 
-#### 1. Normalized Implied Credits per `$100/mo` of Turnkey Replica Cost (Calibrated Unthrottled TVC)
+At Turnkey's **`$0.68 / vCPU / hour`** (`730.485 hr/mo` = `2,629,746 s/mo`) and a **minimum 3-replica quorum/HA floor**:
 
-*Formula: `ImpliedCredits = (Turnkey_USD_per_month / 100) * Value_Below` (at `u = 0.35`, `h = 1.5`, `m = 0.70`, `S_mo = 2,629,746 s`). Scale inversely with `u`, linearly with `h`, and inversely with `(1 - m)` and `P_1M`.*
+| Tier | Spec / Replica | Cost / Replica | **Min 3-Replica Fleet** | `N-1` Capacity (`mixed` / `decrypt-1000`) |
+|---|---|---:|---:|---:|
+| **`small`** | 2 vCPU / 1 GiB | `$993.46 / mo` (`$1.36/hr`) | **`$2,980.38 / mo`** (`6 vCPU`) | `197` / `25.0` RPS *(recommended launch floor)* |
+| **`medium`** | 6 vCPU / 24 GiB | `$2,980.38 / mo` (`$4.08/hr`) | **`$8,941.14 / mo`** (`18 vCPU`) | `613` / `81.8` RPS *(upgrade past ~70–100 mixed RPS)* |
+| **`large`** | 14 vCPU / 48 GiB | `$6,954.22 / mo` (`$9.52/hr`) | **`$20,862.65 / mo`** (`42 vCPU`) | `1,339` / `171.8` RPS |
 
-| Scenario | `small` (per `$100/mo` @ `$50` / `$10` per 1M) | `medium` (per `$100/mo` @ `$50` / `$10` per 1M) | `large` (per `$100/mo` @ `$50` / `$10` per 1M) |
-|---|---:|---:|---:|
-| `get-pubkey` | 0.010 / 0.05 cr | 0.003 / 0.02 cr | 0.001 / 0.01 cr |
-| `mixed` (121.1 UTXOs) | 0.110 / 0.55 cr | 0.035 / 0.18 cr | 0.016 / 0.08 cr |
-| `decrypt-10` | 0.020 / 0.10 cr | 0.007 / 0.03 cr | 0.003 / 0.02 cr |
-| `decrypt-100` | 0.109 / 0.54 cr | 0.032 / 0.16 cr | 0.014 / 0.07 cr |
-| `decrypt-1000` | 0.870 / 4.35 cr | 0.266 / 1.33 cr | 0.127 / 0.63 cr |
-| `decrypt-10000` | 8.711 / 43.56 cr | 2.756 / 13.78 cr | 1.228 / 6.14 cr |
+Helius credit realization rates (from `helius-labs/monorepo`):
+- **Standard v4 plans (`developer_v4` `$49/10M`, `business_v4` `$499/100M` + `$5/1M` overage, `professional_v4` `$999/200M`):** **`$5.00 / 1M credits`** (`$0.000005 / credit`).
+- **Discounted enterprise tiers:** **`$3.00 / 1M credits`**.
+- **Agent / PAYG (`agent_v4`):** **`$10.00 / 1M credits`**.
+- **Current SPR prices:** `DECRYPTION_SESSION = 200 cr`, `DECRYPTION_OPERATIONS = 200 cr`, `PROVE = 1,000 cr`, SPR indexer reads = `10 cr`.
 
-#### 2. `xtask bench price` Output — Calibrated Unthrottled TVC (`small=$500`, `medium=$1,500`, `large=$3,500 / mo`, `u=35%`, `h=1.5x`, `m=70%`)
+#### 2. All-In Unit Economics on `3x small` (`$2,980.38 / mo`, Post-Exemption)
 
-| Scenario | Optimal Tier | Calibrated RPS | Infra `$/1M req` | Sell `$/1M req` | Implied Credits (`$50/1M`) | Implied Credits (`$10/1M` Ent.) | vs Current `200` (`$50` / `$10`) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `get-pubkey` | **`medium`** | 3,497.5 | $0.70 | $2.33 | **0.05** | **0.23** | 0.0002x / 0.001x |
-| `decrypt-10` | **`medium`** | 1,666.1 | $1.47 | $4.89 | **0.10** | **0.49** | 0.0005x / 0.002x |
-| `decrypt-100` | **`medium`** | 343.2 | $7.12 | $23.75 | **0.47** | **2.37** | 0.002x / 0.012x |
-| `mixed` (121.1 UTXOs) | **`medium`** | 306.6 | $7.97 | $26.57 | **0.53** | **2.66** | 0.003x / 0.013x |
-| `decrypt-1000` | **`medium`** | 40.9 | $59.80 | $199.32 | **3.99** | **19.93** | 0.020x / 0.100x |
-| `decrypt-10000` | **`medium`** | 3.94 | $620.03 | $2,066.76 | **41.34** | **206.68** | 0.207x / **1.033x** |
+On a 3-replica fleet, `N-1` (2 surviving replicas) has an exact HA multiplier of `h = 3/2 = 1.50x`. Evaluating at **`u = 35%`** of `N-1` (`23.3%` of 3-node capacity), **`$0.09 / GB` AWS response egress**, and **`70%` target gross margin** (`medium` is `~5–8%` cheaper per request at identical utilization, but costs `$5,961/mo` more at the 3-replica floor):
 
-OLS Linear Cost Fit (`credits(N) = a + b * N`, `R² = 1.0000` on all three tiers):
-- At **`$50 / 1M credits`** (`medium`, `$1,500/mo`): `credits(N) ≈ 0.05 + 0.00413 * N` (`~4.1 credits` per 1,000 UTXOs)
-- At **`$10 / 1M credits`** (`medium`, `$1,500/mo`): `credits(N) ≈ 0.23 + 0.02066 * N` (`~20.7 credits` per 1,000 UTXOs)
+| Workload | `N-1` Max RPS | Compute `$/1M` | Egress `$/1M` | **All-In `$/1M`** | Break-Even (`$5` / `$3`) | **70% GM Credits (`$5` / `$3`)** | **GM @ `200 cr` (`$5` / `$3`)** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `get-pubkey` (1.1 KB / 16.8 KB) | 2,140.8 | $1.51 | $1.51 | **$3.03** | 0.6 / 1.0 cr | **2.0 / 3.4 cr** | `99.7%` / `99.5%` |
+| `decrypt-10` (7.8 KB / 18.7 KB) | 1,066.4 | $3.04 | $1.68 | **$4.72** | 0.9 / 1.6 cr | **3.1 / 5.2 cr** | `99.5%` / `99.2%` |
+| `decrypt-100` (65 KB / 37 KB) | 200.0 | $16.19 | $3.35 | **$19.54** | 3.9 / 6.5 cr | **13.0 / 21.7 cr** | `98.0%` / `96.7%` |
+| `mixed` (121.1 UTXOs avg) | 197.0 | $16.44 | $3.75 | **$20.19** | 4.0 / 6.7 cr | **13.5 / 22.4 cr** | `98.0%` / `96.6%` |
+| `decrypt-1000` (1 SDK page, 637 KB) | 25.0 | $129.63 | $20.04 | **$149.66** | 29.9 / 49.9 cr | **99.8 / 166.3 cr** | `85.0%` / `75.1%` |
+| `decrypt-10000` (6.36 MB, *live*) | 2.50 | $1,295.24 | $186.90 | **$1,482.14** | 296.4 / 494.0 cr | **988.1 / 1,646.8 cr** | **`-48.2%` / `-147.0%`** |
+| `10 MiB` wire cap (`~16,480` UTXOs, *extrap.*) | 1.52 | $2,134.55 | $307.44 | **$2,441.99** | 488.4 / 814.0 cr | **1,628.0 / 2,713.3 cr** | **`-144.2%` / `-307.0%`** |
 
-#### 3. Egress Bandwidth Cost Check (Not Captured in Pure Compute Formula)
+All-in linear decrypt fit at `70%` GM on `3x small` (`R² = 1.0000`):
+- At **`$5 / 1M credits`**: `credits(N) ≈ 2.0 + 0.099 * N` (**`~100 credits` per 1,000 UTXOs**; `~95 cr / 1,000` on `medium`).
+- At **`$3 / 1M credits`** (enterprise): `credits(N) ≈ 3.4 + 0.165 * N` (**`~165 credits` per 1,000 UTXOs**; `~158 cr / 1,000` on `medium`).
 
-Large decrypt responses also incur cloud egress (`decrypt-10000` returns `2.08 MB`, `decrypt-1000` returns `223 KB`, `mixed` averages `~41 KB`). At AWS standard internet egress `$0.09 / GB` and `70%` gross margin:
-- `decrypt-10000` (`2.08 MB`): `$0.000187` cost -> `$0.000624` sell -> **`+12.5 credits`** at `$50/1M` (**`+62.4 credits`** at `$10/1M`), bringing all-in `decrypt-10000` implied credits to **`~54 credits`** (`$50/1M`) or **`~269 credits`** (`$10/1M`).
-- `decrypt-1000` (`223 KB`): **`+1.3 credits`** (`$50/1M`) / **`+6.7 credits`** (`$10/1M`).
-- `mixed` / `decrypt-100` / `get-pubkey`: **`< 0.3 credits`** (`$50/1M`) / **`< 1.3 credits`** (`$10/1M`).
+#### 3. Fixed-Floor Break-Even Volume (`3x small = $2,980.38 / mo` vs `3x medium = $8,941.14 / mo`)
 
-#### 4. Live Ingress-Capped Sensitivity (If Traefik `10 RPS/IP` Cap Remains Unlifted)
+Because the 3-replica fixed floor is paid even at low launch traffic (using `mixed` egress `$3.75/1M` and `$5/1M` credits):
 
-If a single Gatekeeper egress IP remains throttled at `10 RPS`:
-- At `$500/mo` (`small`, optimal when ingress-capped), `mixed` / `decrypt-10..1000` cost **`5.43 credits`** at `$50/1M` (**`27.2 credits`** at `$10/1M`) — still well below `200 credits`, meaning the `10 RPS/IP` cap is primarily an **availability & latency outage risk** rather than a unit-economics issue.
-- Paying for `medium` (`$1,500/mo`) or `large` (`$3,500/mo`) while capped at `10 RPS/IP` wastes `>97%` of enclave CPU on typical wallet workloads (`get-pubkey`, `mixed`, `decrypt-10..100`).
+| Flat Price (`$5 / 1M cr`) | `3x small` Break-Even | `3x small` 70% GM | `3x medium` Break-Even | `3x medium` 70% GM |
+|---|---:|---:|---:|---:|
+| **`200 cr`** (`$1.00 / 1k req`) | **2.99M req/mo (`1.14 RPS`)** | **10.06M req/mo (`3.83 RPS`)** | 8.97M req/mo (`3.41 RPS`) | 30.18M req/mo (`11.48 RPS`) |
+| **`150 cr`** (`$0.75 / 1k req`) | 3.99M req/mo (`1.52 RPS`) | 13.47M req/mo (`5.12 RPS`) | 11.98M req/mo (`4.56 RPS`) | 40.41M req/mo (`15.37 RPS`) |
+| **`100 cr`** (`$0.50 / 1k req`) | 6.01M req/mo (`2.28 RPS`) | 20.38M req/mo (`7.75 RPS`) | 18.02M req/mo (`6.85 RPS`) | 61.14M req/mo (`23.25 RPS`) |
+| **`50 cr`** (`$0.25 / 1k req`) | 12.10M req/mo (`4.60 RPS`) | 41.83M req/mo (`15.91 RPS`) | 36.31M req/mo (`13.81 RPS`) | 125.49M req/mo (`47.72 RPS`) |
+| **`25 cr`** (`$0.125 / 1k req`) | 24.58M req/mo (`9.35 RPS`) | 88.31M req/mo (`33.58 RPS`) | 73.74M req/mo (`28.04 RPS`) | 264.92M req/mo (`100.74 RPS`) |
+
+#### 4. Live Ingress-Capped Sensitivity (If Traefik `10 RPS / IP` Cap Remains Unlifted)
+
+- If traffic funnels through a single IP (`10 RPS` cap) onto **`3x small` (`$2,980.38/mo`)**, `3.5–10 avg RPS` (`9.2–26.3M req/mo`) yields `$117–$328 / 1M` all-in (`78–218 cr` @ 70% GM) — **`200 cr` remains profitable (`67%–88%` GM) above `3.5 avg RPS`**, whereas **`3x medium` (`$8,941/mo`) loses money at `200 cr` even at `100%` of a `10 RPS` cap**.
+- Under direct Gatekeeper routing (`28` mainnet nodes), individual PoPs are still limited to `10–30 RPS`, creating an availability/noisy-neighbor risk until Turnkey allowlists Gatekeeper egress IPs.
 
 #### 5. Concrete Recommendations for Helius
 
 1. **Before launch / scaling (P0 infra):**
-   - Request a **Turnkey TVC ingress rate-limit exemption** for Helius Gatekeeper egress IPs (to unlock `>10 RPS/IP`).
+   - Confirm live `config-service` routes `/v1/decryption/operations` directly to `https://app-<id>.app.turnkey.cloud` with `forwardProjectId: true` (skipping `tvc-gateway`).
+   - Request a **Turnkey TVC Traefik rate-limit exemption / raise** for the **28 mainnet + 3 devnet Gatekeeper egress IPs** (`zolana-infra/infra/envs/{mainnet,devnet-e}/main.tf`). Until granted, set a per-API-key Gatekeeper RPS cap (`2–5 RPS`) so one caller cannot exhaust a 1–2 node PoP (`10–20 RPS`).
    - Add stateless upstream retry on Cloudflare `520`/`502`/`503` in Gatekeeper for `/v1/decryption/operations`.
 2. **Production instance sizing:**
-   - **Recommend `medium` (`6 vCPU, 24 GiB`)** as the standard production tier (deploy `>= 2–3` replicas for HA/AZ redundancy). It delivers the highest per-vCPU sustained efficiency across all 6 workloads (`3.15x` `small` sustained throughput at `3.0x` vCPU), provides `24x` RAM eliminating OOM risk at `MAX_IN_FLIGHT = 256`, and avoids concentrating blast radius in a single `large` instance (switch to `large` only if Turnkey discounts `$/vCPU` on `large` or single-tenant traffic exceeds ~600 mixed RPS).
-3. **Credit pricing for `DECRYPTION_OPERATIONS` (currently flat `200` credits):**
-   - **Verdict on current flat `200 credits`:**
-     - On normal wallet traffic (`get_pubkey`, `decrypt_1..100`, `mixed`), **`200 credits` is ~75x–400x above marginal compute+egress cost** (even at `$10/1M` enterprise rates and `$250/vCPU-mo` TVC pricing). It easily covers fixed idle fleet costs during early low-volume rollout, but creates high friction for frequent wallet syncs.
-     - On adversarial worst-case **`decrypt-10000` (`6.4 MB`)** batches at heavily discounted enterprise credit rates (`$10/1M`) plus egress, **`200 credits` is right at/slightly below the 70% gross margin target (`~269 credits` implied)** — a flat fee suffers from a **`~500x` compute spread** between `get_pubkey` and `decrypt-10000`.
-   - **Recommended pricing structure — Gatekeeper `Content-Length` tiers (zero enclave/protocol changes):**
-     Because outer `EncryptedRequest` byte length scales linearly with `items.len()`, Gatekeeper can price by HTTP `Content-Length` bucket without decrypting the payload:
+   - **Launch on `3x small` (`$2,980.38 / mo`, 6 vCPU total, `N-1` = `197 mixed RPS` / `25 decrypt-1000 RPS`).** It saves `$5,961/mo` vs `3x medium` (`$8,941/mo`) and breaks even at `1.14 avg RPS` (`200 cr`).
+   - **Upgrade to `3x medium` (`$8,941.14 / mo`)** only once sustained traffic exceeds `~70–100 avg mixed RPS` (or `~10–15 avg RPS` of `decrypt-1000`) and after Turnkey exempts Gatekeeper egress IPs.
+3. **Credit pricing & abuse protection:**
+   - **Close the `10 MiB` bulk-abuse hole:** Currently `MAX_ENCRYPTED_REQUEST_BYTES = 10 MiB` has no server-side item cap, allowing `10,000–16,480` UTXOs in one call (`-48%` to `-144%` GM at `200 cr` @ `$5/1M`, `-147%` to `-307%` @ `$3/1M`). The official SDK already batches at `NOTES_PER_SIGNATURE = 1,000` (`~675 KB`).
+   - **Option A — Simplest for Launch (Zero billing changes):**
+     - Enforce **`<= 1 MiB` (`<= 1,000` UTXOs)** on `DECRYPTION_OPERATIONS` at Gatekeeper/enclave (also protects `small`'s 1 GiB RAM ceiling).
+     - **`DECRYPTION_SESSION`**: lower from `200` → **`10–25 credits`** (`94%–98%` GM @ `$5/1M`; matches SPR indexer reads `10 cr`).
+     - **`DECRYPTION_OPERATIONS`**: **keep `200 credits`** for launch (`85%` GM on worst-case `decrypt-1000` @ `$5/1M`, `75%` @ `$3/1M`; `3.83 RPS` hits 70% GM on the `$2,980/mo` floor), stepping down to **`100–150 credits`** once sustained traffic passes `~15–20 avg RPS`.
+   - **Option B — Best Long-Term (Gatekeeper `Content-Length` Tiering, Zero Enclave Changes):**
+     Because outer `EncryptedRequest` byte length scales linearly with `items.len()`, Gatekeeper can bill by HTTP `Content-Length` without decrypting:
 
-     | Gatekeeper `Content-Length` Bucket | Covers Workload | Suggested Credits | Est. Margin @ `$50/1M` | Est. Margin @ `$10/1M` |
+     | Gatekeeper `Content-Length` Bucket | Covered Workloads | Suggested Credits | GM @ `$5/1M` (v4) | GM @ `$3/1M` (Ent.) |
      |---|---|---:|---:|---:|
-     | **Base (`<= 128 KiB`)** | `get_pubkey`, `decrypt <= ~200` | **5–10 credits** | `>97%` | `~85–92%` |
-     | **Page (`<= 1 MiB`)** | `decrypt ~201..1,500` (1 indexer page) | **25–50 credits** | `>94%` | `~75–85%` |
-     | **Bulk (`> 1 MiB`, max `10 MiB`)** | `decrypt ~1,501..10,000` | **200–300 credits** | `>92%` | `~70–75%` |
-
-   - **Fallback if keeping a single flat price temporarily:** Keep **`200 credits`** only while `10,000`-UTXO batches remain permitted on discounted plans, OR reduce the flat fee to **`15–25 credits`** paired with either a lower default batch cap (e.g. `<= 1,000` UTXOs / `<= 1 MiB` body) or the bulk tier above.
+     | `DECRYPTION_SESSION` | `/v1/decryption/session` handshake | **10 credits** | `94%` | `90%` |
+     | **Tier 1 (`<= 16 KiB`)** | `get_pubkey`, `decrypt <= 20` UTXOs | **10 credits** | `91%–94%` | `84%–90%` |
+     | **Tier 2 (`16 KiB – 128 KiB`)** | Normal sync (`~21–190` UTXOs, `mixed`) | **25 credits** | `84%` | `73%–74%` |
+     | **Tier 3 (`128 KiB – 1 MiB`)** | Full SDK page (`<= 1,000` UTXOs, `637 KB`) | **150 credits** | `80%` | `67%` |
+     | **Tier 4 (`> 1 MiB`, max `10 MiB`)** | Bulk `1,500–16,480` UTXOs *(or reject `> 1 MiB`)* | **1,650–2,000 cr** *(or `165 cr / MiB`)* | `70%–76%` | `51%–59%` |
 
