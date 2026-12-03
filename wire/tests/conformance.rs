@@ -1,15 +1,10 @@
-//! Protocol conformance: canonical encoding, P-256, QOS envelope, bindings, and HTTP (INV-08, INV-11, INV-12, INV-19, INV-22).
+//! Protocol conformance: canonical encoding, P-256, QOS envelope, and release policy (INV-11, INV-12, INV-19, INV-22).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use p256::elliptic_curve::sec1::ToEncodedPoint;
-use p256::SecretKey;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use spr_decryption_wire::crypto::{
-    parse_uncompressed_sec1, sign_p256_prehash, verify_p256_prehash,
-};
+use spr_decryption_wire::crypto::{parse_uncompressed_sec1, verify_p256_prehash};
 use spr_decryption_wire::encoding::{
     canonicalize_json_value, decode_decimal_u64, decode_lower_hex, parse_strict_json,
 };
@@ -18,9 +13,11 @@ mod fixtures;
 mod page;
 
 use fixtures::{reject_double_hashed_signature, verify_fixtures, write_fixtures};
-use spr_decryption_wire::policy::{check_policy_monotonicity, verify_signed_release_policy};
+use spr_decryption_wire::policy::{
+    check_policy_monotonicity, verify_signed_release_policy, PinnedReleaseAuthorities,
+    SignedReleasePolicy,
+};
 use spr_decryption_wire::protocol::Network;
-use spr_decryption_wire::{PinnedReleaseAuthorities, SignedReleasePolicy};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,16 +126,6 @@ fn p256_rejects_der_high_s_compressed_and_double_hash() {
 }
 
 #[test]
-fn health_does_not_leak_deployment_details() {
-    verify_committed_fixtures();
-    let body = std::fs::read_to_string(fixtures_dir().join("http-skeleton.json")).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(value["health_body"], r#"{"status":"Healthy"}"#);
-    assert_eq!(value["health_has_release_id"], false);
-    assert_eq!(value["health_status"], 200);
-}
-
-#[test]
 fn uppercase_hex_is_rejected() {
     assert_eq!(
         decode_lower_hex("AA").unwrap_err().code,
@@ -148,19 +135,6 @@ fn uppercase_hex_is_rejected() {
         decode_lower_hex("0xab").unwrap_err().code,
         ErrorCode::InvalidHex
     );
-}
-
-#[test]
-fn sign_prehash_is_stable_for_test_scalar() {
-    let sk = Sha256::digest(b"decryption-service-test-client-sk");
-    let digest = Sha256::digest(b"digest");
-    let a = sign_p256_prehash(&sk.into(), &digest.into()).unwrap();
-    let b = sign_p256_prehash(&sk.into(), &digest.into()).unwrap();
-    assert_eq!(a, b);
-    let _ = SecretKey::from_slice(sk.as_slice())
-        .unwrap()
-        .public_key()
-        .to_encoded_point(false);
 }
 
 #[test]

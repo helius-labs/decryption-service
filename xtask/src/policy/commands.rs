@@ -1,5 +1,3 @@
-//! CLI commands for the release-policy ceremony: `propose`, `sign`, `assemble`, and `verify`.
-
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -24,10 +22,8 @@ use crate::config::{read_json, with_release_context, write_json, ReleaseContext}
 use crate::deploy::live_deployment_id;
 use crate::tools::Credentials;
 
-const POLICY_CDN_S3_PREFIX: &str = "s3://zolana-proving-keys/decryption-policy";
-
 fn policy_cdn_s3_uri(network: Network) -> String {
-    format!("{POLICY_CDN_S3_PREFIX}/{network}.json")
+    format!("s3://zolana-proving-keys/decryption-policy/{network}.json")
 }
 
 pub(crate) fn sign_command(args: &PolicySignArgs) -> Result<()> {
@@ -44,7 +40,7 @@ pub(crate) fn sign_command(args: &PolicySignArgs) -> Result<()> {
     let out = args
         .out
         .clone()
-        .unwrap_or_else(|| Path::new(&format!("{}.sig.json", args.key_id)).to_path_buf());
+        .unwrap_or_else(|| format!("{}.sig.json", args.key_id).into());
     write_json(&out, &fragment)?;
     println!(
         "signed proposal digest {} as authority '{}'",
@@ -96,7 +92,7 @@ pub(crate) fn assemble_command(args: &PolicyAssembleArgs) -> Result<()> {
     let out = args
         .out
         .clone()
-        .unwrap_or_else(|| Path::new("mainnet-policy.json").to_path_buf());
+        .unwrap_or_else(|| "mainnet-policy.json".into());
     write_json(&out, &signed)?;
     if args.write_bundled_fallback {
         write_json(Path::new("client/sdk/releases/mainnet.json"), &signed)?;
@@ -186,7 +182,7 @@ impl ReleaseContext<'_> {
             args.extra_qos_pcrs.as_deref().map(read_json).transpose()?;
         let previous = match &args.previous_policy {
             Some(path) => Some(
-                load_policy_file(path, self.network(), trust.as_ref())?
+                load_policy_file(path, self.network, trust.as_ref())?
                     .signed
                     .policy,
             ),
@@ -194,7 +190,7 @@ impl ReleaseContext<'_> {
         };
 
         let proposal = build_policy_proposal(PolicyProposalInput {
-            network: self.network(),
+            network: self.network,
             security_domain_id: self.app.security_domain_id,
             quorum_key_id: &self.app.quorum_key_id,
             quorum_key_epoch: self.app.quorum_key_epoch,
@@ -244,7 +240,7 @@ impl ReleaseContext<'_> {
         let out = args
             .out
             .clone()
-            .unwrap_or_else(|| Path::new("policy-proposal.json").to_path_buf());
+            .unwrap_or_else(|| "policy-proposal.json".into());
         write_json(&out, &proposal)?;
         println!("proposal digest: {}", proposal.digest);
         println!(

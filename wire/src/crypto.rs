@@ -7,8 +7,8 @@ use p256::PublicKey;
 use sha2::{Digest, Sha256};
 
 use crate::constants::{
-    RAW_P256_SIGNATURE_LEN, RELEASE_POLICY_DOMAIN, RESULT_DIGEST_DOMAIN, SEC1_COMPRESSED_LEN,
-    SEC1_UNCOMPRESSED_LEN, SHA256_LEN,
+    RAW_P256_SIGNATURE_LEN, RESULT_DIGEST_DOMAIN, SEC1_COMPRESSED_LEN, SEC1_UNCOMPRESSED_LEN,
+    SHA256_LEN,
 };
 use crate::error::{ErrorCode, TvcError};
 
@@ -23,11 +23,6 @@ pub fn domain_separated_hash(domain: &[u8], payload: &[u8]) -> [u8; SHA256_LEN] 
 /// Digest of the encrypted result signed in the operation proof.
 pub fn result_digest(encrypted_result: &[u8]) -> [u8; SHA256_LEN] {
     domain_separated_hash(RESULT_DIGEST_DOMAIN, encrypted_result)
-}
-
-/// Digest of the canonical release policy.
-pub fn release_policy_digest(policy_jcs: &[u8]) -> [u8; SHA256_LEN] {
-    domain_separated_hash(RELEASE_POLICY_DOMAIN, policy_jcs)
 }
 
 pub fn parse_uncompressed_sec1(bytes: &[u8]) -> Result<PublicKey, TvcError> {

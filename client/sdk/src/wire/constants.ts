@@ -1,10 +1,5 @@
 export const API_VERSION = 1;
 
-/** One SPR indexer page. An empty page fits in the encrypted body cap. */
-export const UTXOS_PER_SIGNATURE = 1000;
-/** Photon's body cap, and the SPR SDK indexer client's. Pinned by `wire/fixtures/page-limit.json`. */
-export const MAX_ENCRYPTED_REQUEST_BYTES = 10 * 1024 * 1024;
-export const MAX_ENCRYPTED_RESPONSE_BYTES = MAX_ENCRYPTED_REQUEST_BYTES;
 export const EXPECTED_TURNKEY_TRUST_ROOT_ID = "aws-nitro-root-g1";
 export const TVC_APP_PROOF_SCHEME = "SIGNATURE_SCHEME_EPHEMERAL_KEY_P256";
 export const TVC_APP_PROOF_KEYS = ["scheme", "public_key", "proof_payload", "signature"] as const;
@@ -20,7 +15,6 @@ export const QOS_P256_PUBLIC_LEN = SEC1_UNCOMPRESSED_LEN * 2;
 export const RAW_P256_SIGNATURE_LEN = 64;
 export const ED25519_SIGNATURE_LEN = 64;
 
-export const ADDRESS_LEN = 32;
 export const NULLIFIER_SECRET_LEN = 31;
 export const X25519_PUBLIC_KEY_LEN = 33;
 
@@ -34,6 +28,8 @@ export const SHA384_LEN = 48;
 export const QOS_ENCRYPTION_HMAC_MESSAGE = "qos_encryption_hmac_message";
 
 export const MIN_MAINNET_THRESHOLD = 2;
+/** Longest window a replayed mainnet policy can stay valid. */
+export const MAX_MAINNET_POLICY_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 export const MAX_IDENTIFIER_LEN = 128;
 /** Maximum distinct QOS identity PCR0–3 tuples allowed in one release policy (1..=2). */
 export const MAX_ALLOWED_QOS_IDENTITY_PCRS = 2;
@@ -47,6 +43,8 @@ export const DEFAULT_MAINNET_POLICY_URL = `${DEFAULT_POLICY_CDN_ORIGIN}/decrypti
 export const DEFAULT_POLICY_CACHE_TTL_MS = 300_000;
 /** Default minimum interval between reactive policy refreshes after a Boot Proof mismatch. */
 export const DEFAULT_POLICY_REFRESH_COOLDOWN_MS = 10_000;
+/** The policy document is at most 64 KiB on a static CDN; a slow fetch falls back to the cached policy. */
+export const POLICY_FETCH_TIMEOUT_MS = 10_000;
 
 export const MAX_U64_BIGINT = 0xffff_ffff_ffff_ffffn;
 export const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);

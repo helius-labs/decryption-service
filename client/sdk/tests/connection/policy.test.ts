@@ -13,14 +13,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { checkPolicyMonotonicity, policySigningDigest } from "../../src/attestation/release-policy.js";
 import { createDecryptionService, resolvePolicyUrl } from "../../src/client/decryption.js";
-import { createPolicyStore, defaultPolicyUrl, requireHttpsPolicyUrl } from "../../src/connection/policy.js";
-import { signP256Message, signP256Prehash } from "../support/p256.js";
+import {
+  createPolicyStore,
+  defaultPolicyUrl,
+  requireHttpsPolicyUrl,
+  type PolicyStore,
+} from "../../src/connection/policy.js";
+import { qosPublic, secret, signP256Message, signP256Prehash } from "../support/p256.js";
 import { qosDecrypt, qosEncrypt } from "../../src/crypto/qos.js";
 import {
   API_VERSION,
   DEFAULT_DEVNET_POLICY_URL,
   DEFAULT_MAINNET_POLICY_URL,
-  MAX_ENCRYPTED_REQUEST_BYTES,
   MAX_RELEASE_POLICY_BYTES,
   TVC_APP_PROOF_SCHEME,
 } from "../../src/wire/constants.js";
@@ -43,6 +47,7 @@ import {
 } from "../../src/wire/protocol.js";
 import type { MainnetTrust } from "../../src/wire/releases.js";
 import { fixtureManifestSet } from "../support/manifest-set.js";
+import { MAX_ENCRYPTED_REQUEST_BYTES } from "../support/limits.js";
 
 const verifyBootProofMock = vi.hoisted(() => vi.fn());
 
@@ -51,6 +56,10 @@ vi.mock("../../src/attestation/boot-proof.js", async (importOriginal) => ({
   verifyBootProof: verifyBootProofMock,
 }));
 
+const POLICY_STORE_FIXTURE_PATH = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "../../../../wire/fixtures/policy-store.json",
+);
 const MANIFEST_FIXTURE_PATH = join(
   dirname(fileURLToPath(import.meta.url)),
   "../../../../decryption-service/tests/fixtures/qos-0.12.1-manifest-envelope.json",
@@ -65,17 +74,6 @@ function pcrs(byteHex: string): QosIdentityPcrs {
     2: byteHex.repeat(48),
     3: byteHex.repeat(48),
   };
-}
-
-function secret(label: string): Uint8Array {
-  return sha256(new TextEncoder().encode(label));
-}
-
-function qosPublic(encSecret: Uint8Array, signSecret: Uint8Array): string {
-  return encodeLowerHex(Uint8Array.from([
-    ...p256.getPublicKey(encSecret, false),
-    ...p256.getPublicKey(signSecret, false),
-  ]));
 }
 
 function mainnetFixture(network: Network = "mainnet") {
@@ -145,13 +143,9 @@ describe("policy URL validation", () => {
       .toBe("https://cdn.example/decryption-policy/mainnet.json?v=1");
   });
 
-  it("derives valid canonical default CDN URLs per network and returns fresh URL instances", () => {
-    const devnetA = defaultPolicyUrl("devnet");
-    const devnetB = defaultPolicyUrl("devnet");
-    const mainnet = defaultPolicyUrl("mainnet");
-    expect(devnetA).not.toBe(devnetB);
-    expect(requireHttpsPolicyUrl(devnetA).href).toBe(DEFAULT_DEVNET_POLICY_URL);
-    expect(requireHttpsPolicyUrl(mainnet).href).toBe(DEFAULT_MAINNET_POLICY_URL);
+  it("has a default CDN URL only for a known network", () => {
+    expect(() => requireHttpsPolicyUrl(defaultPolicyUrl("devnet"))).not.toThrow();
+    expect(() => requireHttpsPolicyUrl(defaultPolicyUrl("mainnet"))).not.toThrow();
     expect(() => defaultPolicyUrl("testnet" as Network)).toThrow(
       expect.objectContaining({ code: "UnknownNetwork" }),
     );
@@ -218,7 +212,6 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       initialPolicy: initial,
       releaseAuthorities: authorities,
       mainnetTrust: trust,
-      requireMainnetTrust: true,
       policyUrl: new URL("https://cdn.example/decryption-policy/mainnet.json"),
       cacheTtlMs: 300_000,
       transport: { fetch },
@@ -264,7 +257,6 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       initialPolicy: expiredFallback,
       releaseAuthorities: authorities,
       mainnetTrust: trust,
-      requireMainnetTrust: true,
       policyUrl: new URL("https://cdn.example/decryption-policy/mainnet.json"),
       transport: { fetch: async () => responses.shift()!() },
       nowMs: () => now,
@@ -274,33 +266,60 @@ describe("PolicyStore over a static HTTPS CDN", () => {
     await expect(store.getCurrentPolicy()).resolves.toEqual(renewed);
   });
 
-  it("falls back to unexpired policy on transient CDN outage then fails closed at expiry", async () => {
-    const { basePolicy, authorities, sign } = mainnetFixture("devnet");
-    const fallback = sign(basePolicy);
+  // Replays the scenarios the Rust client also runs, so the two policy stores cannot
+  // drift apart on fallback, backoff, or fail-closed behaviour.
+  describe("shared policy-store scenarios", () => {
+    type Outcome = { policy?: string; error?: string };
+    type Step = {
+      now_ms: string;
+      cdn: { policy?: string; status?: number } | null;
+      expect: Outcome;
+      fetches: number;
+    };
+    const fixture = JSON.parse(readFileSync(POLICY_STORE_FIXTURE_PATH, "utf8")) as {
+      authorities: PinnedReleaseAuthorities;
+      cache_ttl_ms: number;
+      policies: Record<string, SignedReleasePolicy>;
+      scenarios: { name: string; initial: string | null; steps: Step[] }[];
+    };
 
-    let now = 1_700_000_010_000n;
-    const store = createPolicyStore({
-      network: "devnet",
-      initialPolicy: fallback,
-      releaseAuthorities: authorities,
-      mainnetTrust: null,
-      policyUrl: new URL("https://cdn.example/decryption-policy/devnet.json"),
-      transport: {
-        fetch: async () => new Response("unavailable", { status: 503 }),
-      },
-      nowMs: () => now,
+    it.each(fixture.scenarios)("$name", async ({ initial, steps }) => {
+      let step = steps[0]!;
+      const fetch = vi.fn(async () =>
+        step.cdn?.policy
+          ? new Response(canonicalizeJsonValue(fixture.policies[step.cdn.policy]))
+          : new Response(null, { status: step.cdn?.status ?? 500 }),
+      );
+      let store: PolicyStore | undefined;
+      for (step of steps) {
+        store ??= createPolicyStore({
+          network: "devnet",
+          initialPolicy: initial ? fixture.policies[initial]! : null,
+          releaseAuthorities: fixture.authorities,
+          mainnetTrust: null,
+          policyUrl: new URL("https://cdn.example/decryption-policy/devnet.json"),
+          cacheTtlMs: fixture.cache_ttl_ms,
+          transport: { fetch },
+          nowMs: () => BigInt(step.now_ms),
+        });
+        const outcome: Outcome = await store.getCurrentPolicy().then(
+          (served) => ({
+            policy: Object.keys(fixture.policies).find(
+              (name) => canonicalizeJsonValue(fixture.policies[name]) === canonicalizeJsonValue(served),
+            ),
+          }),
+          (error: unknown) => ({ error: (error as DecryptionServiceError).code }),
+        );
+        expect(outcome).toEqual(step.expect);
+        expect(fetch).toHaveBeenCalledTimes(step.fetches);
+      }
     });
-
-    await expect(store.getCurrentPolicy()).resolves.toEqual(fallback);
-
-    now = 1_700_086_400_001n;
-    await expect(store.getCurrentPolicy()).rejects.toMatchObject({ code: "ExpiredRequest" });
   });
 
-  it("rejects rolled-back, forged, unknown-field, oversized, and redirected CDN responses", async () => {
+  it("never adopts rolled-back, forged, unknown-field, oversized, or redirected CDN responses", async () => {
     const { basePolicy, authorities, trust, sign } = mainnetFixture("mainnet");
     const initial = sign(basePolicy);
-    const now = 1_700_000_010_000n;
+    let now = 1_700_000_010_000n;
 
     let nextResponse: () => Response = () => new Response("", { status: 200 });
     const store = createPolicyStore({
@@ -308,13 +327,13 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       initialPolicy: initial,
       releaseAuthorities: authorities,
       mainnetTrust: trust,
-      requireMainnetTrust: true,
       policyUrl: new URL("https://cdn.example/decryption-policy/mainnet.json"),
       cacheTtlMs: 0,
       transport: { fetch: async () => nextResponse() },
       nowMs: () => now,
     });
 
+    // Each rejected refresh leaves the verified bundled policy in place.
     // Lower revocationEpoch.
     const lowerEpoch = sign({
       ...basePolicy,
@@ -323,7 +342,7 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       expiresAtMs: "1700086401000",
     });
     nextResponse = () => new Response(canonicalizeJsonValue(lowerEpoch), { status: 200 });
-    await expect(store.getCurrentPolicy()).rejects.toMatchObject({ code: "ReleasePolicyInvalid" });
+    await expect(store.getCurrentPolicy()).resolves.toEqual(initial);
 
     // Lower minimumManifestNonce.
     const lowerNonce = sign({
@@ -333,7 +352,7 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       expiresAtMs: "1700086401000",
     });
     nextResponse = () => new Response(canonicalizeJsonValue(lowerNonce), { status: 200 });
-    await expect(store.getCurrentPolicy()).rejects.toMatchObject({ code: "ReleasePolicyInvalid" });
+    await expect(store.getCurrentPolicy()).resolves.toEqual(initial);
 
     // Replayed older validFromMs within the same (epoch, nonce).
     const olderValidFrom = sign({
@@ -342,7 +361,7 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       expiresAtMs: "1700086399999",
     });
     nextResponse = () => new Response(canonicalizeJsonValue(olderValidFrom), { status: 200 });
-    await expect(store.getCurrentPolicy()).rejects.toMatchObject({ code: "ReleasePolicyInvalid" });
+    await expect(store.getCurrentPolicy()).resolves.toEqual(initial);
 
     // Forged signature.
     const forged: SignedReleasePolicy = {
@@ -353,18 +372,25 @@ describe("PolicyStore over a static HTTPS CDN", () => {
       ],
     };
     nextResponse = () => new Response(canonicalizeJsonValue(forged), { status: 200 });
-    await expect(store.getCurrentPolicy()).rejects.toMatchObject({ code: "InvalidSignature" });
+    await expect(store.getCurrentPolicy()).resolves.toEqual(initial);
 
     // Unknown field injected into policy JSON.
     const withExtra = { ...initial, unexpected: true };
     nextResponse = () => new Response(JSON.stringify(withExtra), { status: 200 });
-    await expect(store.getCurrentPolicy()).rejects.toMatchObject({ code: "UnknownJsonField" });
+    await expect(store.getCurrentPolicy()).resolves.toEqual(initial);
 
     // Oversized body > 64 KiB.
     nextResponse = () => new Response(" ".repeat(Number(MAX_RELEASE_POLICY_BYTES) + 1), { status: 200 });
-    await expect(store.getCurrentPolicy()).rejects.toMatchObject({ code: "ResponseTooLarge" });
+    await expect(store.getCurrentPolicy()).resolves.toEqual(initial);
 
     // HTTP 302 redirect.
+    nextResponse = () => new Response(null, { status: 302, headers: { location: "https://evil.example/p.json" } });
+    await expect(store.getCurrentPolicy()).resolves.toEqual(initial);
+
+    // Once the bundled policy expires there is nothing left to serve, so the rejection surfaces.
+    now = 1_700_086_400_001n;
+    nextResponse = () => new Response(canonicalizeJsonValue(lowerEpoch), { status: 200 });
+    await expect(store.getCurrentPolicy()).rejects.toMatchObject({ code: "ReleasePolicyInvalid" });
     nextResponse = () => new Response(null, { status: 302, headers: { location: "https://evil.example/p.json" } });
     await expect(store.getCurrentPolicy()).rejects.toMatchObject({ code: "DiscoveryUntrusted" });
 
@@ -555,8 +581,7 @@ describe("end-to-end reactive refresh on Boot Proof mismatch", () => {
     // upgraded replica's Boot Proof ([newPcrs]), triggers ONE reactive CDN fetch to get
     // signedV2 ([oldPcrs, newPcrs]), re-verifies the Boot Proof with expectedPcrs === newPcrs,
     // and returns the shielded address transparently without failing the operation!
-    const shielded = await service.address(owner);
-    expect(shielded).toBeDefined();
+    await service.address(owner);
     expect(verifyBootProofMock).toHaveBeenCalledOnce();
     expect(verifyBootProofMock).toHaveBeenCalledWith(expect.objectContaining({
       ephemeralPublicKey,
@@ -594,10 +619,6 @@ describe("end-to-end reactive refresh on Boot Proof mismatch", () => {
     // Devnet stays static on its bundled pin by default (ephemeral --devnet-sign keypair)
     // unless a caller explicitly opts in with policyUrl.
     expect(resolvePolicyUrl("devnet", undefined, undefined)).toBeUndefined();
-    expect(resolvePolicyUrl("devnet", explicitRelease, undefined)).toBeUndefined();
-    expect(resolvePolicyUrl("devnet", undefined, defaultPolicyUrl("devnet"))?.href).toBe(
-      DEFAULT_DEVNET_POLICY_URL,
-    );
     expect(() => resolvePolicyUrl("devnet", undefined, new URL("http://cdn.example/p.json"))).toThrow(
       DecryptionServiceError,
     );

@@ -8,9 +8,8 @@ pub const EXPECTED_TURNKEY_TRUST_ROOT_ID: &str = "aws-nitro-root-g1";
 pub const RESULT_DIGEST_DOMAIN: &[u8] = b"SPR_DECRYPTION_SERVICE_RESULT_V1";
 pub const RELEASE_POLICY_DOMAIN: &[u8] = b"SPR_DECRYPTION_SERVICE_RELEASE_POLICY_V1";
 
-/// Default public CloudFront CDN origin serving signed decryption-service release
-/// policies (backed by `s3://zolana-proving-keys/decryption-policy/` in `zolana-infra`).
-pub const DEFAULT_POLICY_CDN_ORIGIN: &str = "https://d3gbdb0egjwcw9.cloudfront.net";
+/// Signed release policies on the public CloudFront CDN (backed by
+/// `s3://zolana-proving-keys/decryption-policy/` in `zolana-infra`).
 pub const DEFAULT_DEVNET_POLICY_URL: &str =
     "https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/devnet.json";
 pub const DEFAULT_MAINNET_POLICY_URL: &str =
@@ -58,6 +57,8 @@ pub const MAX_RELEASE_POLICY_BYTES: usize = 64 * 1024;
 
 /// Minimum threshold required for mainnet release authorities and manifest/share quorums.
 pub const MIN_MAINNET_THRESHOLD: u8 = 2;
+/// Longest window a replayed mainnet policy can stay valid.
+pub const MAX_MAINNET_POLICY_LIFETIME_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// One SPR indexer page (`PAGE_LIMIT` in the Zolana SDK). One owner signature
 /// covers this many UTXOs. The body cap is 10 MiB, not this count.

@@ -1,23 +1,26 @@
-// AWS Nitro COSE_Sign1 ES384 + X.509 certificate-chain verification using
-// WebCrypto and `@peculiar/x509` directly (no `@turnkey/*` runtime dependencies).
+// AWS Nitro COSE_Sign1 ES384 and X.509 chain verification against the pinned AWS root.
 // `boot-proof.ts` pins the replica key, PCR0–3, PCR17, and the manifest digest.
 
 import { sha256 } from "@noble/hashes/sha256";
 import {
   BasicConstraintsExtension,
   cryptoProvider,
+  ExtendedKeyUsage,
+  ExtendedKeyUsageExtension,
   KeyUsageFlags,
   KeyUsagesExtension,
   X509Certificate,
   X509ChainBuilder,
 } from "@peculiar/x509";
 import { encode as encodeCbor } from "cborg";
-import { bytesEqual, encodeLowerHex } from "../wire/encoding.js";
+import { encodeLowerHex } from "../wire/encoding.js";
 
 const ES384_RAW_SIGNATURE_LEN = 96;
+/** basicConstraints, keyUsage, extKeyUsage: the only extensions this verifier processes. */
+const PROCESSED_EXTENSIONS = new Set(["2.5.29.19", "2.5.29.15", "2.5.29.37"]);
 
 function ensureWebCrypto(): Crypto {
-  if (typeof globalThis === "undefined" || !globalThis.crypto?.subtle) {
+  if (!globalThis.crypto?.subtle) {
     throw new Error("Web Crypto API is not available in this environment");
   }
   cryptoProvider.set(globalThis.crypto);
@@ -34,18 +37,15 @@ export function encodeCoseSign1SigStructure(
   );
 }
 
-/** Verifies a Nitro COSE_Sign1 ES384 signature directly with WebCrypto. */
+/** Verifies a Nitro COSE_Sign1 ES384 signature against the leaf certificate's P-384 key. */
 export async function verifyCoseSign1Es384(
   coseSign1: CoseSign1,
-  leafCertOrDer: X509Certificate | Uint8Array,
+  leafCert: X509Certificate,
 ): Promise<void> {
   if (coseSign1.signature.length !== ES384_RAW_SIGNATURE_LEN) {
     throw new Error("COSE_Sign1 ES384 signature must be 96 bytes");
   }
   const webCrypto = ensureWebCrypto();
-  const leafCert = leafCertOrDer instanceof X509Certificate
-    ? leafCertOrDer
-    : new X509Certificate(new Uint8Array(leafCertOrDer));
   const publicKey = await webCrypto.subtle.importKey(
     "spki",
     leafCert.publicKey.rawData,
@@ -53,14 +53,11 @@ export async function verifyCoseSign1Es384(
     false,
     ["verify"],
   );
-  const tbs = encodeCoseSign1SigStructure(coseSign1.protectedHeaders, coseSign1.payload);
-  const signature = new Uint8Array(new ArrayBuffer(coseSign1.signature.length));
-  signature.set(coseSign1.signature);
   const valid = await webCrypto.subtle.verify(
     { name: "ECDSA", hash: { name: "SHA-384" } },
     publicKey,
-    signature,
-    tbs,
+    new Uint8Array(coseSign1.signature),
+    encodeCoseSign1SigStructure(coseSign1.protectedHeaders, coseSign1.payload),
   );
   if (!valid) {
     throw new Error("COSE_Sign1 ES384 verification failed");
@@ -86,22 +83,13 @@ IwLz3/Y=
 -----END CERTIFICATE-----`;
 
 const AWS_NITRO_ROOT_CERT = new X509Certificate(AWS_NITRO_ROOT_CERT_PEM);
-const AWS_NITRO_ROOT_DER = new Uint8Array(AWS_NITRO_ROOT_CERT.rawData);
-if (encodeLowerHex(sha256(AWS_NITRO_ROOT_DER)) !== AWS_NITRO_ROOT_CERT_SHA256) {
+if (encodeLowerHex(sha256(new Uint8Array(AWS_NITRO_ROOT_CERT.rawData))) !== AWS_NITRO_ROOT_CERT_SHA256) {
   throw new Error("pinned AWS Nitro root fingerprint mismatch");
 }
-const AWS_NITRO_ROOT_NOT_BEFORE_MS = BigInt(AWS_NITRO_ROOT_CERT.notBefore.getTime());
-const AWS_NITRO_ROOT_NOT_AFTER_MS = BigInt(AWS_NITRO_ROOT_CERT.notAfter.getTime());
-
-export function awsNitroRootValidityBoundsMs(): {
-  readonly notBeforeMs: bigint;
-  readonly notAfterMs: bigint;
-} {
-  return {
-    notBeforeMs: AWS_NITRO_ROOT_NOT_BEFORE_MS,
-    notAfterMs: AWS_NITRO_ROOT_NOT_AFTER_MS,
-  };
-}
+export const AWS_NITRO_ROOT_VALIDITY_MS = {
+  notBefore: BigInt(AWS_NITRO_ROOT_CERT.notBefore.getTime()),
+  notAfter: BigInt(AWS_NITRO_ROOT_CERT.notAfter.getTime()),
+} as const;
 
 export type CoseSign1 = {
   readonly protectedHeaders: Uint8Array;
@@ -115,43 +103,51 @@ export type BootProofWire = {
   readonly qosManifestEnvelopeB64: string;
 };
 
+/**
+ * Path constraints over a built chain, leaf first: a non-CA leaf, each issuer's
+ * `pathLenConstraint`, no unprocessed critical extension, and `serverAuth` in any
+ * extended key usage, as webpki enforces for the Rust client.
+ */
+export function assertChainConstraints(chain: readonly X509Certificate[]): void {
+  chain.forEach((cert, depth) => {
+    const basicConstraints = cert.getExtension(BasicConstraintsExtension);
+    if (depth === 0 && basicConstraints?.ca) {
+      throw new Error("CA certificate used as the attestation leaf");
+    }
+    // `depth - 1` intermediate CAs sit between this issuer and the leaf.
+    if (basicConstraints?.pathLength !== undefined && basicConstraints.pathLength < depth - 1) {
+      throw new Error("pathLenConstraint violated");
+    }
+    if (cert.extensions.some((ext) => ext.critical && !PROCESSED_EXTENSIONS.has(ext.type))) {
+      throw new Error("unsupported critical certificate extension");
+    }
+    const signature = cert.signatureAlgorithm as { name?: string; hash?: { name?: string } };
+    const key = cert.publicKey.algorithm as { name?: string; namedCurve?: string };
+    if (signature.name !== "ECDSA" || signature.hash?.name !== "SHA-384" ||
+        key.name !== "ECDSA" || key.namedCurve !== "P-384") {
+      throw new Error("certificate is not ECDSA P-384 with SHA-384");
+    }
+    const extendedKeyUsage = cert.getExtension(ExtendedKeyUsageExtension);
+    if (extendedKeyUsage && !extendedKeyUsage.usages.includes(ExtendedKeyUsage.serverAuth)) {
+      throw new Error("certificate extended key usage excludes serverAuth");
+    }
+  });
+}
+
 async function verifyAwsCertificateChain(
   intermediates: readonly X509Certificate[],
   leaf: X509Certificate,
-  nowMs: number,
 ): Promise<void> {
   ensureWebCrypto();
-  const builder = new X509ChainBuilder({
+  // The builder links a certificate to an issuer only when the issuer's subject
+  // matches and its key verifies the signature, and it stops at a self-signed one.
+  const chain = await new X509ChainBuilder({
     certificates: [AWS_NITRO_ROOT_CERT, ...intermediates],
-  });
-  const chain = await builder.build(leaf);
-  if (chain.length !== intermediates.length + 2) {
-    throw new Error("incomplete X.509 certificate chain");
+  }).build(leaf);
+  if (chain.length !== intermediates.length + 2 || chain.at(-1) !== AWS_NITRO_ROOT_CERT) {
+    throw new Error("certificate chain does not use every intermediate up to the pinned AWS Nitro root");
   }
-  const anchor = chain[chain.length - 1];
-  if (!anchor || !bytesEqual(new Uint8Array(anchor.rawData), AWS_NITRO_ROOT_DER)) {
-    throw new Error("certificate chain did not anchor at pinned AWS Nitro root");
-  }
-  const checkDate = new Date(nowMs);
-  for (let i = 0; i < chain.length; i += 1) {
-    const cert = chain[i];
-    if (!cert) throw new Error("missing certificate in chain");
-    if (i === chain.length - 1) {
-      const ok = await cert.verify({ publicKey: cert.publicKey, date: checkDate });
-      if (!ok) throw new Error("pinned root failed self-signature verification");
-    } else {
-      const issuer = chain[i + 1];
-      if (!issuer) throw new Error("missing issuer certificate in chain");
-      // Leaf and intermediate validity windows were verified at attestationTimestampMs;
-      // Nitro attestation leaf certs expire after 3 hours while enclaves are immutable.
-      const ok = await cert.verify({
-        publicKey: issuer.publicKey,
-        signatureOnly: true,
-        date: checkDate,
-      });
-      if (!ok) throw new Error("certificate signature verification failed");
-    }
-  }
+  assertChainConstraints(chain);
 }
 
 export async function verifyTurnkeyAwsAttestation(
@@ -159,43 +155,31 @@ export async function verifyTurnkeyAwsAttestation(
   certificate: Uint8Array,
   cabundle: Uint8Array[],
   timestampMs: number,
-  attestationTimestampMs: number = timestampMs,
+  attestationTimestampMs: number,
 ): Promise<void> {
-  assertCertValidAt(AWS_NITRO_ROOT_CERT, attestationTimestampMs, true);
-  assertCertValidAt(AWS_NITRO_ROOT_CERT, timestampMs, true);
+  // Enclaves outlive the 3-hour Nitro leaf certificate, so the verifier clock applies
+  // only to the pinned root; the leaf and intermediates are checked at the attestation time.
+  assertCertValidAt(AWS_NITRO_ROOT_CERT, attestationTimestampMs);
+  assertCertValidAt(AWS_NITRO_ROOT_CERT, timestampMs);
   const leaf = new X509Certificate(new Uint8Array(certificate));
-  assertCertValidAt(leaf, attestationTimestampMs, false);
-  // cabundle[0] is an untrusted copy of the root; verifyAwsCertificateChain discards it
-  // and substitutes AWS_NITRO_ROOT_CERT, so parse and check only intermediates here.
+  assertCertValidAt(leaf, attestationTimestampMs);
+  // cabundle[0] is an untrusted copy of the root; the pinned root replaces it.
   const intermediates = cabundle.slice(1).map((der) => {
     const cert = new X509Certificate(new Uint8Array(der));
     assertCertValidAt(cert, attestationTimestampMs, true);
     return cert;
   });
   await verifyCoseSign1Es384(coseSign1, leaf);
-  await verifyAwsCertificateChain(intermediates, leaf, timestampMs);
+  await verifyAwsCertificateChain(intermediates, leaf);
 }
 
-/** Enforces X.509 validity at `timestampMs` and, for CA certs, CA constraints. */
-export function assertCertValidAt(
-  certOrDer: X509Certificate | Uint8Array,
-  timestampMs: number,
-  requireCa = false,
-): void {
-  if (!Number.isSafeInteger(timestampMs) || timestampMs <= 0) {
-    throw new Error("invalid certificate check timestamp");
-  }
-  const cert = certOrDer instanceof X509Certificate
-    ? certOrDer
-    : new X509Certificate(new Uint8Array(certOrDer));
-  const notBeforeMs = cert.notBefore.getTime();
-  const notAfterMs = cert.notAfter.getTime();
-  if (notBeforeMs > notAfterMs || timestampMs < notBeforeMs || timestampMs > notAfterMs) {
+/** Enforces X.509 validity at `timestampMs` and, for an issuer, `CA:true` with `keyCertSign` when key usage is present. */
+export function assertCertValidAt(cert: X509Certificate, timestampMs: number, requireCa = false): void {
+  if (timestampMs < cert.notBefore.getTime() || timestampMs > cert.notAfter.getTime()) {
     throw new Error("certificate outside validity window");
   }
   if (requireCa) {
-    const basicConstraints = cert.getExtension(BasicConstraintsExtension);
-    if (!basicConstraints?.ca) {
+    if (!cert.getExtension(BasicConstraintsExtension)?.ca) {
       throw new Error("intermediate certificate is not a CA");
     }
     const keyUsage = cert.getExtension(KeyUsagesExtension);

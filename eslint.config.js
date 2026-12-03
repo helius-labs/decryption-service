@@ -9,16 +9,15 @@ export default [
   js.configs.recommended,
   {
     files: [
-      "client/sdk/**/*.{ts,tsx}",
-      "examples/turnkey/**/*.{ts,tsx}",
-      "examples/typescript/**/*.{ts,tsx}",
+      "client/sdk/**/*.ts",
+      "examples/turnkey/**/*.ts",
+      "examples/typescript/**/*.ts",
     ],
     languageOptions: {
       parser: tsParser,
       parserOptions: {
         ecmaVersion: 2022,
         sourceType: "module",
-        ecmaFeatures: { jsx: true },
       },
     },
     plugins: {

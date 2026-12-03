@@ -1,6 +1,3 @@
-//! Enclave session: holds the signed release policy store and verifies each reply's
-//! replica ephemeral key and Boot Proof (with bounded caching and reactive policy refresh).
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -10,7 +7,7 @@ use spr_decryption_wire::constants::{
     QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN, TVC_APP_PROOF_SCHEME,
 };
 use spr_decryption_wire::crypto::verify_p256_message;
-use spr_decryption_wire::encoding::{is_rfc8785, parse_strict_json};
+use spr_decryption_wire::encoding::parse_strict_json;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
 #[cfg(test)]
 use spr_decryption_wire::policy::policy_signing_digest;
@@ -19,8 +16,8 @@ use spr_decryption_wire::policy::{
 };
 use spr_decryption_wire::protocol::{AppProof, Network};
 
+use super::policy::{DynamicPolicyConfig, PolicyStore};
 use super::transport::Transport;
-use crate::attestation::policy::{DynamicPolicyConfig, PolicyStore};
 use crate::attestation::{
     approved_manifest_digest, now_ms, verify_boot_proof, BootProof, VerifiedBootBounds,
 };
@@ -94,23 +91,13 @@ pub(crate) fn pinned_mainnet_trust() -> Result<Option<MainnetTrust>, TvcError> {
     parse_strict_json(MAINNET_TRUST_JSON)
 }
 
-#[cfg(test)]
-pub(crate) fn bind_mainnet_release(
-    release: &SignedReleasePolicy,
-    authorities: &PinnedReleaseAuthorities,
-    trust: Option<&MainnetTrust>,
-) -> Result<(), TvcError> {
-    let trust = trust.ok_or_else(|| TvcError::new(ErrorCode::ReleaseNotPinned))?;
-    trust.bind_release(release, authorities)
-}
-
-pub(crate) struct ConnectConfig<T> {
+pub(crate) struct ConnectConfig {
     pub(crate) network: Network,
     pub(crate) endpoint: String,
     pub(crate) release: Option<SignedReleasePolicy>,
     pub(crate) authorities: PinnedReleaseAuthorities,
     pub(crate) dynamic_policy: Option<DynamicPolicyConfig>,
-    pub(crate) transport: T,
+    /// Test clock. Mainnet always reads the system clock.
     pub(crate) now_ms: Option<fn() -> u64>,
 }
 
@@ -121,9 +108,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn connect<T: Transport>(
-        config: ConnectConfig<T>,
-    ) -> Result<(Self, T), ClientError> {
+    pub(crate) fn connect(config: ConnectConfig) -> Result<Self, ClientError> {
         let now = if config.network == Network::Mainnet {
             now_ms
         } else {
@@ -142,14 +127,11 @@ impl Session {
             config.dynamic_policy,
             now,
         )?;
-        Ok((
-            Self {
-                endpoint: config.endpoint,
-                policies: Box::new(policies),
-                boot_cache: VerifiedBootCache::new(),
-            },
-            config.transport,
-        ))
+        Ok(Self {
+            endpoint: config.endpoint,
+            policies: Box::new(policies),
+            boot_cache: VerifiedBootCache::new(),
+        })
     }
 
     pub(crate) fn endpoint(&self) -> &str {
@@ -200,8 +182,7 @@ impl Session {
         boot: &BootProof,
         transport: &dyn Transport,
     ) -> Result<(), ClientError> {
-        verify_app_signature(proof)?;
-        let key = ephemeral_key(&proof.public_key)?;
+        let key = verify_app_signature(proof)?;
         let (release, policy_digest) = self.policies.require_current_with_digest()?;
         let boot_digest = boot_proof_digest(boot);
         let now = self.policies.now_ms();
@@ -242,7 +223,7 @@ impl Session {
     }
 }
 
-fn verify_boot_against_policy(
+pub(crate) fn verify_boot_against_policy(
     key: &[u8; QOS_P256_PUBLIC_LEN],
     boot: &BootProof,
     policy: &ReleasePolicy,
@@ -262,35 +243,25 @@ fn is_policy_mismatch_boot_error(error: &ClientError) -> bool {
     )
 }
 
-#[cfg(test)]
-pub(crate) fn verify_reply_boot(
-    release: &SignedReleasePolicy,
+/// Checks the App Proof signature over the raw payload bytes and returns the replica key that
+/// made it. `bind_operation_proof` then requires the payload to be canonical.
+pub(crate) fn verify_app_signature(
     proof: &AppProof,
-    boot: &BootProof,
-    now: u64,
-) -> Result<(), ClientError> {
-    verify_app_signature(proof)?;
-    let key = ephemeral_key(&proof.public_key)?;
-    verify_boot_against_policy(&key, boot, &release.policy, now)?;
-    Ok(())
-}
-
-pub(crate) fn verify_app_signature(proof: &AppProof) -> Result<(), TvcError> {
-    if proof.scheme != TVC_APP_PROOF_SCHEME || !is_rfc8785(&proof.proof_payload) {
+) -> Result<[u8; QOS_P256_PUBLIC_LEN], TvcError> {
+    if proof.scheme != TVC_APP_PROOF_SCHEME {
         return Err(TvcError::new(ErrorCode::TurnkeyEvidenceInvalid));
     }
-    let key = ephemeral_key(&proof.public_key)?;
+    let key: [u8; QOS_P256_PUBLIC_LEN] = proof
+        .public_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
     verify_p256_message(
         &key[SEC1_UNCOMPRESSED_LEN..],
         proof.proof_payload.as_bytes(),
         &proof.signature,
-    )
-}
-
-fn ephemeral_key(bytes: &[u8]) -> Result<[u8; QOS_P256_PUBLIC_LEN], TvcError> {
-    bytes
-        .try_into()
-        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))
+    )?;
+    Ok(key)
 }
 
 pub(crate) fn response_keypair() -> (P256EncryptPair, Vec<u8>) {

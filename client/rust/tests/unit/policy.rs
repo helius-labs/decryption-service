@@ -116,11 +116,17 @@ fn fixture(network: Network) -> PolicyFixture {
         security_domain_id: [0x33; 32],
         namespace: "spr-decryption".into(),
         manifest_set: ManifestSetPolicy {
-            threshold: 1,
-            members: vec![ManifestSetMember {
-                alias: "op".into(),
-                public_key: quorum.clone(),
-            }],
+            threshold: 2,
+            members: vec![
+                ManifestSetMember {
+                    alias: "op1".into(),
+                    public_key: quorum.clone(),
+                },
+                ManifestSetMember {
+                    alias: "op2".into(),
+                    public_key: [p2.as_slice(), p1.as_slice()].concat(),
+                },
+            ],
         },
         minimum_manifest_nonce: 2,
         allowed_qos_identity_pcrs: vec![pcrs(0x10)],
@@ -317,48 +323,79 @@ fn expired_bundled_fallback_recovers_from_cdn_and_fails_closed_when_cdn_is_down(
     assert_eq!(store.current_policy(&up_cdn).unwrap(), renewed);
 }
 
+/// Replays the scenarios the TypeScript client also runs, so the two policy stores cannot
+/// drift apart on fallback, backoff, or fail-closed behaviour.
 #[test]
-fn transient_cdn_outage_falls_back_to_unexpired_policy_then_fails_closed_at_expiry() {
-    let PolicyFixture {
-        policy: base,
-        authorities,
-        trust,
-        keys,
-    } = fixture(Network::Devnet);
-    let fallback = sign(base.clone(), &authorities.authority_set_id, &keys);
+fn replays_the_shared_policy_store_scenarios() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../wire/fixtures/policy-store.json")).unwrap();
+    let authorities: PinnedReleaseAuthorities =
+        serde_json::from_value(fixture["authorities"].clone()).unwrap();
+    let policy = |name: &serde_json::Value| -> SignedReleasePolicy {
+        serde_json::from_value(fixture["policies"][name.as_str().unwrap()].clone()).unwrap()
+    };
 
-    set_clock(base.valid_from_ms + 1_000);
-    let store = PolicyStore::new(
-        Network::Devnet,
-        Some(fallback.clone()),
-        authorities,
-        trust,
-        Some(DynamicPolicyConfig::new(
-            "https://cdn.example/decryption-policy/devnet.json",
-        )),
-        test_clock,
-    )
-    .unwrap();
+    for scenario in fixture["scenarios"].as_array().unwrap() {
+        let name = scenario["name"].as_str().unwrap();
+        let steps = scenario["steps"].as_array().unwrap();
+        let cdn = MockCdn::new(Vec::new());
+        let mut store = None;
+        for (index, step) in steps.iter().enumerate() {
+            set_clock(step["now_ms"].as_str().unwrap().parse().unwrap());
+            let store = store.get_or_insert_with(|| {
+                PolicyStore::new(
+                    Network::Devnet,
+                    (!scenario["initial"].is_null()).then(|| policy(&scenario["initial"])),
+                    authorities.clone(),
+                    None,
+                    Some(DynamicPolicyConfig {
+                        policy_url: "https://cdn.example/decryption-policy/devnet.json".into(),
+                        cache_ttl_ms: fixture["cache_ttl_ms"].as_u64(),
+                        refresh_cooldown_ms: None,
+                    }),
+                    test_clock,
+                )
+                .unwrap()
+            });
+            // HTTP statuses arrive as the errors `ReqwestTransport` maps them to.
+            let response = match (&step["cdn"]["policy"], step["cdn"]["status"].as_u64()) {
+                (name, None) if !name.is_null() => Some(Ok(to_bytes(&policy(name)))),
+                (_, Some(429)) => Some(Err(ClientError::RateLimited {
+                    retry_after_secs: None,
+                })),
+                (_, Some(500..)) => Some(Err(ClientError::Transport)),
+                (_, Some(_)) => Some(Err(TvcError::new(ErrorCode::DiscoveryUntrusted).into())),
+                (_, None) => None,
+            };
+            cdn.responses.borrow_mut().extend(response);
 
-    let outage = MockCdn::new(vec![
-        Err(ClientError::Transport),
-        Err(ClientError::Transport),
-    ]);
-    assert_eq!(store.current_policy(&outage).unwrap(), fallback);
-
-    // Once past expires_at_ms, fallback refuses to serve and fails closed.
-    set_clock(base.expires_at_ms + 1);
-    assert!(matches!(
-        store.current_policy(&outage),
-        Err(ClientError::Protocol(TvcError {
-            code: ErrorCode::ExpiredRequest,
-            ..
-        }))
-    ));
+            let outcome = match store.current_policy(&cdn) {
+                Ok(served) => {
+                    serde_json::json!({ "policy": serde_json::to_value(served).unwrap() })
+                }
+                Err(ClientError::Protocol(error)) => {
+                    serde_json::json!({ "error": error.code.as_str() })
+                }
+                Err(other) => panic!("{name}, step {index}: {other:?}"),
+            };
+            let expected = match &step["expect"]["policy"] {
+                name if !name.is_null() => {
+                    serde_json::json!({ "policy": fixture["policies"][name.as_str().unwrap()] })
+                }
+                _ => step["expect"].clone(),
+            };
+            assert_eq!(outcome, expected, "{name}, step {index}");
+            assert_eq!(
+                cdn.gets.borrow().len() as u64,
+                step["fetches"].as_u64().unwrap(),
+                "{name}, step {index}"
+            );
+        }
+    }
 }
 
 #[test]
-fn rejects_rolled_back_forged_oversized_and_redirected_cdn_policies() {
+fn never_adopts_rolled_back_forged_oversized_or_redirected_cdn_policies() {
     let PolicyFixture {
         policy: base,
         authorities,
@@ -370,7 +407,7 @@ fn rejects_rolled_back_forged_oversized_and_redirected_cdn_policies() {
     set_clock(base.valid_from_ms + 5_000);
     let store = PolicyStore::new(
         Network::Mainnet,
-        Some(initial),
+        Some(initial.clone()),
         authorities.clone(),
         trust,
         Some(DynamicPolicyConfig {
@@ -382,11 +419,61 @@ fn rejects_rolled_back_forged_oversized_and_redirected_cdn_policies() {
     )
     .unwrap();
 
+    // Each rejected refresh leaves the verified bundled policy in place.
     // Rolled-back revocation_epoch.
     let mut lower_epoch = base.clone();
     lower_epoch.revocation_epoch = base.revocation_epoch - 1;
     lower_epoch.valid_from_ms += 1_000;
     lower_epoch.expires_at_ms += 1_000;
+    let cdn = MockCdn::new(vec![Ok(to_bytes(&sign(
+        lower_epoch.clone(),
+        &authorities.authority_set_id,
+        &keys,
+    )))]);
+    assert_eq!(store.current_policy(&cdn).unwrap(), initial);
+
+    // Rolled-back minimum_manifest_nonce.
+    let mut lower_nonce = base.clone();
+    lower_nonce.minimum_manifest_nonce = base.minimum_manifest_nonce - 1;
+    lower_nonce.valid_from_ms += 1_000;
+    lower_nonce.expires_at_ms += 1_000;
+    let cdn = MockCdn::new(vec![Ok(to_bytes(&sign(
+        lower_nonce,
+        &authorities.authority_set_id,
+        &keys,
+    )))]);
+    assert_eq!(store.current_policy(&cdn).unwrap(), initial);
+
+    // Replayed older valid_from_ms with same epoch and nonce.
+    let mut older_valid_from = base.clone();
+    older_valid_from.valid_from_ms -= 1;
+    older_valid_from.expires_at_ms -= 1;
+    let cdn = MockCdn::new(vec![Ok(to_bytes(&sign(
+        older_valid_from,
+        &authorities.authority_set_id,
+        &keys,
+    )))]);
+    assert_eq!(store.current_policy(&cdn).unwrap(), initial);
+
+    // Forged signature.
+    let mut forged = sign(base.clone(), &authorities.authority_set_id, &keys);
+    forged.signatures[0].signature[0] ^= 1;
+    let cdn = MockCdn::new(vec![Ok(to_bytes(&forged))]);
+    assert_eq!(store.current_policy(&cdn).unwrap(), initial);
+
+    // Oversized > 64 KiB body.
+    let oversized = vec![b' '; MAX_RELEASE_POLICY_BYTES + 1];
+    let cdn = MockCdn::new(vec![Ok(oversized)]);
+    assert_eq!(store.current_policy(&cdn).unwrap(), initial);
+
+    // Redirect / non-200 status mapped by transport.
+    let cdn = MockCdn::new(vec![Err(
+        TvcError::new(ErrorCode::DiscoveryUntrusted).into()
+    )]);
+    assert_eq!(store.current_policy(&cdn).unwrap(), initial);
+
+    // Once the bundled policy expires there is nothing left to serve, so the rejection surfaces.
+    set_clock(base.expires_at_ms + 1);
     let cdn = MockCdn::new(vec![Ok(to_bytes(&sign(
         lower_epoch,
         &authorities.authority_set_id,
@@ -399,63 +486,6 @@ fn rejects_rolled_back_forged_oversized_and_redirected_cdn_policies() {
             ..
         }))
     ));
-
-    // Rolled-back minimum_manifest_nonce.
-    let mut lower_nonce = base.clone();
-    lower_nonce.minimum_manifest_nonce = base.minimum_manifest_nonce - 1;
-    lower_nonce.valid_from_ms += 1_000;
-    lower_nonce.expires_at_ms += 1_000;
-    let cdn = MockCdn::new(vec![Ok(to_bytes(&sign(
-        lower_nonce,
-        &authorities.authority_set_id,
-        &keys,
-    )))]);
-    assert!(matches!(
-        store.current_policy(&cdn),
-        Err(ClientError::Protocol(TvcError {
-            code: ErrorCode::ReleasePolicyInvalid,
-            ..
-        }))
-    ));
-
-    // Replayed older valid_from_ms with same epoch and nonce.
-    let mut older_valid_from = base.clone();
-    older_valid_from.valid_from_ms -= 1;
-    older_valid_from.expires_at_ms -= 1;
-    let cdn = MockCdn::new(vec![Ok(to_bytes(&sign(
-        older_valid_from,
-        &authorities.authority_set_id,
-        &keys,
-    )))]);
-    assert!(matches!(
-        store.current_policy(&cdn),
-        Err(ClientError::Protocol(TvcError {
-            code: ErrorCode::ReleasePolicyInvalid,
-            ..
-        }))
-    ));
-
-    // Forged signature.
-    let mut forged = sign(base.clone(), &authorities.authority_set_id, &keys);
-    forged.signatures[0].signature[0] ^= 1;
-    let cdn = MockCdn::new(vec![Ok(to_bytes(&forged))]);
-    assert!(matches!(
-        store.current_policy(&cdn),
-        Err(ClientError::Protocol(TvcError {
-            code: ErrorCode::InvalidSignature,
-            ..
-        }))
-    ));
-
-    // Oversized > 64 KiB body.
-    let oversized = vec![b' '; MAX_RELEASE_POLICY_BYTES + 1];
-    let cdn = MockCdn::new(vec![Ok(oversized)]);
-    assert!(matches!(
-        store.current_policy(&cdn),
-        Err(ClientError::ResponseTooLarge)
-    ));
-
-    // Redirect / non-200 status mapped by transport.
     let cdn = MockCdn::new(vec![Err(
         TvcError::new(ErrorCode::DiscoveryUntrusted).into()
     )]);
@@ -597,16 +627,4 @@ fn cdn_429_rate_limit_falls_back_to_unexpired_policy_and_fails_closed_at_expiry(
             retry_after_secs: Some(7),
         })
     ));
-}
-
-#[test]
-fn dynamic_policy_for_network_uses_valid_canonical_cdn_urls() {
-    for network in [Network::Devnet, Network::Mainnet] {
-        let cfg = DynamicPolicyConfig::for_network(network);
-        assert_eq!(
-            cfg.policy_url,
-            spr_decryption_wire::default_policy_url(network)
-        );
-        require_https_policy_url(&cfg.policy_url).unwrap();
-    }
 }

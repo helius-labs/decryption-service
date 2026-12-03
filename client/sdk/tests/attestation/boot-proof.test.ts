@@ -4,11 +4,11 @@ import { p256 } from "@noble/curves/p256";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_CLOCK_SKEW_MS } from "../../src/wire/constants.js";
 import { encodeLowerHex } from "../../src/wire/encoding.js";
+import { secret } from "../support/p256.js";
 import {
-  appProof,
+  EPHEMERAL_PUBLIC_KEY_HEX,
   bootProof,
   EXPECTED_PCRS,
-  label,
   MANIFEST_DIGEST,
   NOW_MS,
   pcr,
@@ -26,7 +26,7 @@ const { isVerifiedBootProofValidAt, verifyBootProof } = await import("../../src/
 
 function verify(overrides: AttestationOverrides = {}, input: Record<string, unknown> = {}) {
   return verifyBootProof({
-    ephemeralPublicKey: appProof().publicKey,
+    ephemeralPublicKey: EPHEMERAL_PUBLIC_KEY_HEX,
     bootProof: bootProof(overrides),
     expectedManifestSha256: encodeLowerHex(MANIFEST_DIGEST),
     expectedPcrs: EXPECTED_PCRS,
@@ -70,7 +70,7 @@ describe("verifyBootProof", () => {
 
   it("rejects a manifest digest that is not the attested user data", async () => {
     await expect(
-      verify({}, { expectedManifestSha256: encodeLowerHex(label("other-manifest")) }),
+      verify({}, { expectedManifestSha256: encodeLowerHex(secret("other-manifest")) }),
     ).rejects.toMatchObject({
       code: "BootProofUnverified",
       message: "BootProofUnverified: bindings",
@@ -104,8 +104,8 @@ describe("verifyBootProof", () => {
 
   it("rejects an attested key that differs from the App Proof key", async () => {
     const other = Uint8Array.from([
-      ...p256.getPublicKey(label("other-encryption"), false),
-      ...p256.getPublicKey(label("other-signing"), false),
+      ...p256.getPublicKey(secret("other-encryption"), false),
+      ...p256.getPublicKey(secret("other-signing"), false),
     ]);
     await expect(verify({ entries: { public_key: other } })).rejects.toMatchObject({
       code: "BootProofUnverified",
@@ -124,7 +124,7 @@ describe("verifyBootProof", () => {
   });
 
   it("rejects a non-null nonce, a non-SHA384 digest, and a missing module id", async () => {
-    await expect(verify({ entries: { nonce: label("n") } })).rejects.toMatchObject({
+    await expect(verify({ entries: { nonce: secret("n") } })).rejects.toMatchObject({
       code: "BootProofUnverified",
       message: "BootProofUnverified: shape",
     });

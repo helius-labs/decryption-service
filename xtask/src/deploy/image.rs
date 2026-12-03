@@ -1,6 +1,3 @@
-//! Immutable container image resolution, GitHub SLSA provenance verification,
-//! `/tvc_app` binary measurement, and local reproducible Docker builds.
-
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -9,7 +6,7 @@ use spr_decryption_wire::protocol::Network;
 
 use super::tvc::PIVOT_PATH;
 use crate::config::{
-    lower_hex, validate_commit, ReleaseContext, GIT_SHA_HEX_LEN, SHA256_HEX_LEN, SHORT_SHA_HEX_LEN,
+    lower_hex, validate_commit, ReleaseContext, SHA256_HEX_LEN, SHORT_SHA_HEX_LEN,
 };
 use crate::tools::{capture, run, run_interactive};
 
@@ -38,7 +35,7 @@ pub(crate) fn image_digest<'a>(
     );
     if let Some(commit) = source_commit {
         ensure!(
-            lower_hex(commit, GIT_SHA_HEX_LEN) && suffix == &commit[..SHORT_SHA_HEX_LEN],
+            release_label(commit)? == suffix,
             "image tag must name the reviewed source commit"
         );
     }
@@ -142,7 +139,7 @@ fn measure_pivot_digest(image: &str) -> Result<String> {
 }
 
 fn reproduce_pivot_digest(commit: &str) -> Result<String> {
-    validate_commit(commit)?;
+    let label = release_label(commit)?;
     let epoch_bytes = capture(Command::new("git").args(["show", "-s", "--format=%ct", commit]))
         .with_context(|| format!("resolve git commit timestamp for {commit}"))?;
     let source_date_epoch = std::str::from_utf8(&epoch_bytes)?.trim().to_owned();
@@ -173,11 +170,7 @@ fn reproduce_pivot_digest(commit: &str) -> Result<String> {
     );
 
     let temp_image = TempDockerImage {
-        tag: format!(
-            "decryption-service-repro:{}-{}",
-            &commit[..SHORT_SHA_HEX_LEN],
-            std::process::id()
-        ),
+        tag: format!("decryption-service-repro:{label}-{}", std::process::id()),
     };
     println!("reproducing /tvc_app locally from git commit {commit} (SOURCE_DATE_EPOCH={source_date_epoch})...");
     run_interactive(
@@ -229,7 +222,7 @@ impl ReleaseContext<'_> {
         let image = self.resolve_image(commit, explicit_image)?;
         let repository = &self.config.image_repository;
         let digest = image_digest(&image, repository, Some(commit))?;
-        if self.network() == Network::Mainnet {
+        if self.network == Network::Mainnet {
             run(&mut provenance_command(repository, digest, commit))?;
         }
         let pivot_digest = measure_pivot_digest(&image)?;

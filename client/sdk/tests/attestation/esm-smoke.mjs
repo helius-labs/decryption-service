@@ -11,10 +11,11 @@ import { address } from "@solana/kit";
 
 import {
   createDecryptionService,
+  decodeLowerHex,
   DecryptionServiceError,
   defaultPolicyUrl,
+  encodeLowerHex,
 } from "../../dist/index.js";
-import { decodeLowerHex, encodeLowerHex } from "../../dist/wire.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEVNET_PIN = JSON.parse(

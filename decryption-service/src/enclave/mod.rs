@@ -81,9 +81,7 @@ impl Service {
 
     /// Loads the QOS keys from canonical paths, verifies the approved manifest,
     /// requests this replica's Nitro Boot Proof from `/dev/nsm`, and anchors the
-    /// enclave clock to NSM.
-    ///
-    /// `argv` is `std::env::args().skip(1)` and must equal the manifest's pivot arguments.
+    /// enclave clock to NSM. The process arguments must equal the manifest's pivot arguments.
     pub fn load(release: Release) -> io::Result<Self> {
         let argv: Vec<String> = std::env::args().skip(1).collect();
         Self::load_from(

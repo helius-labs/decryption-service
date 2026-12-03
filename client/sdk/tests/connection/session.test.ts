@@ -11,14 +11,15 @@ import { qosJsonHash } from "../../src/attestation/manifest.js";
 import { policySigningDigest } from "../../src/attestation/release-policy.js";
 import { createPolicyStore } from "../../src/connection/policy.js";
 import { createAttestedSession } from "../../src/connection/session.js";
-import { MAX_CLOCK_SKEW_MS, MAX_ENCRYPTED_REQUEST_BYTES } from "../../src/wire/constants.js";
+import { MAX_CLOCK_SKEW_MS } from "../../src/wire/constants.js";
 import { encodeLowerHex } from "../../src/wire/encoding.js";
 import type {
   PinnedReleaseAuthorities,
   ReleasePolicy,
   SignedReleasePolicy,
 } from "../../src/wire/protocol.js";
-import { signP256Prehash } from "../support/p256.js";
+import { qosPublic, secret, signP256Prehash } from "../support/p256.js";
+import { MAX_ENCRYPTED_REQUEST_BYTES } from "../support/limits.js";
 
 const verifyBootProofMock = vi.hoisted(() => vi.fn());
 
@@ -26,19 +27,6 @@ vi.mock("../../src/attestation/boot-proof.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../src/attestation/boot-proof.js")>()),
   verifyBootProof: verifyBootProofMock,
 }));
-
-function secret(label: string): Uint8Array {
-  return sha256(new TextEncoder().encode(label));
-}
-
-function qosPublic(encryptionSecret: Uint8Array, signingSecret: Uint8Array): string {
-  return encodeLowerHex(
-    Uint8Array.from([
-      ...p256.getPublicKey(encryptionSecret, false),
-      ...p256.getPublicKey(signingSecret, false),
-    ]),
-  );
-}
 
 function sessionFixture() {
   const quorumPublicKey = qosPublic(secret("cache-quorum-enc"), secret("cache-quorum-sign"));

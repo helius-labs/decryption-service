@@ -1,5 +1,6 @@
 export class DecryptionServiceError extends Error {
   readonly code: string;
+  readonly detail: string | undefined;
 
   /**
    * `code` is the stable protocol identifier callers compare against; `detail`
@@ -10,6 +11,7 @@ export class DecryptionServiceError extends Error {
     super(detail ? `${code}: ${detail}` : code);
     this.name = "DecryptionServiceError";
     this.code = code;
+    this.detail = detail;
   }
 }
 

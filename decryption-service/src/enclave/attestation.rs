@@ -9,7 +9,7 @@ use qos_nsm::types::{NsmRequest, NsmResponse};
 use qos_nsm::NsmProvider;
 use serde::Serialize;
 use serde_json::value::RawValue;
-use spr_decryption_wire::constants::{QOS_P256_PUBLIC_LEN, SHA256_LEN};
+use spr_decryption_wire::constants::SHA256_LEN;
 use spr_decryption_wire::encoding::encode_lower_hex;
 
 #[derive(Serialize)]
@@ -40,19 +40,6 @@ pub(crate) fn build_boot_proof(
     ephemeral_public_key: &[u8],
     manifest_envelope_bytes: &[u8],
 ) -> io::Result<BootProofBundle> {
-    if ephemeral_public_key.len() != QOS_P256_PUBLIC_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "QOS ephemeral public key has an unexpected length",
-        ));
-    }
-    if manifest_envelope_bytes.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "QOS manifest envelope is empty",
-        ));
-    }
-
     let response = nsm.nsm_process_request(NsmRequest::Attestation {
         user_data: Some(manifest_digest.to_vec()),
         nonce: None,

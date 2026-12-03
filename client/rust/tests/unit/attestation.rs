@@ -2,6 +2,16 @@
 //! Covers INV-15 (AWS Nitro root & X.509/ES384 chain), INV-16 (attestation shape, PCR0-3 & PCR17),
 //! and INV-17 (strict manifest envelope & approved manifest set).
 
+use std::time::Duration;
+
+use p384::ecdsa::Signature;
+use rustls_pki_types::CertificateDer;
+use sha2::Sha256;
+use webpki::anchor_from_trusted_cert;
+use x509_cert::der::Decode;
+use x509_cert::Certificate;
+
+use super::cbor::encode_cose_sig_structure;
 use super::*;
 use crate::ClientError;
 

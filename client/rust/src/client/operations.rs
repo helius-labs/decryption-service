@@ -1,16 +1,10 @@
-//! Attested client posting to `POST /v1/decryption/operations`.
-//! Each reply carries the Boot Proof of the replica that signed it, checked with
-//! the App Proof before the result opens.
-
 use spr_decryption_wire::policy::{PinnedReleaseAuthorities, SignedReleasePolicy};
 use spr_decryption_wire::protocol::{Network, ViewGrant, ADDRESS_LEN};
 use spr_keypair::ShieldedAddress;
 
 use super::exchange::{fetch_address, ExchangeClient};
 use super::keys::{grant_owner, ServiceKeys};
-use crate::attestation::DynamicPolicyConfig;
-#[cfg(test)]
-use crate::connection::session::verify_reply_boot;
+use crate::connection::DynamicPolicyConfig;
 use crate::connection::{require_https_origin, ConnectConfig, Session, Transport};
 use crate::{ClientError, OwnerSigner};
 
@@ -18,8 +12,6 @@ use crate::{ClientError, OwnerSigner};
 pub struct OperationsConfig {
     pub endpoint: String,
     pub api_key: String,
-    /// Optional static HTTPS URL serving a `SignedReleasePolicy` JSON document.
-    /// Never receives `x-api-key`, forbids redirects, and caps responses at 64 KiB.
     pub policy: Option<DynamicPolicyConfig>,
 }
 
@@ -30,11 +22,6 @@ impl OperationsConfig {
             api_key: api_key.into(),
             policy: None,
         }
-    }
-
-    pub fn with_policy_url(mut self, policy_url: impl Into<String>) -> Self {
-        self.policy = Some(DynamicPolicyConfig::new(policy_url));
-        self
     }
 
     pub fn with_dynamic_policy(mut self, policy: DynamicPolicyConfig) -> Self {
@@ -70,9 +57,9 @@ impl<T: Transport> OperationsClient<T> {
         authorities: PinnedReleaseAuthorities,
         transport: T,
     ) -> Result<Self, ClientError> {
-        if config.policy.is_none() {
-            config.policy = Some(DynamicPolicyConfig::for_network(network));
-        }
+        config
+            .policy
+            .get_or_insert_with(|| DynamicPolicyConfig::for_network(network));
         Self::connect_with_clock(
             network,
             config,
@@ -97,13 +84,12 @@ impl<T: Transport> OperationsClient<T> {
         {
             return Err(ClientError::InvalidServiceConfig);
         }
-        let (session, transport) = Session::connect(ConnectConfig {
+        let session = Session::connect(ConnectConfig {
             network,
             endpoint: config.endpoint,
             release: fallback_release,
             authorities,
             dynamic_policy: config.policy,
-            transport,
             now_ms: clock,
         })?;
         Ok(Self {

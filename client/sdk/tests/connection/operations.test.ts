@@ -7,15 +7,14 @@ import { describe, expect, it, vi } from "vitest";
 import { qosEncrypt } from "../../src/crypto/qos.js";
 import {
   API_VERSION,
-  MAX_ENCRYPTED_REQUEST_BYTES,
-  MAX_ENCRYPTED_RESPONSE_BYTES,
   TVC_APP_PROOF_SCHEME,
 } from "../../src/wire/constants.js";
 import { canonicalizeJsonValue, encodeLowerHex } from "../../src/wire/encoding.js";
 import { resultDigest, SERVICE_PROOF_TYPE } from "../../src/wire/protocol.js";
 import type { DecryptionServiceSession, ServiceTarget } from "../../src/connection/session.js";
-import { sealedExchange, sendOperation, type Exchange } from "../../src/connection/operations.js";
+import { sealedExchangeJson, sendOperation, type Exchange } from "../../src/connection/operations.js";
 import { signP256Message } from "../support/p256.js";
+import { MAX_ENCRYPTED_REQUEST_BYTES } from "../support/limits.js";
 
 const bytes = (value: number) => new Uint8Array(32).fill(value);
 const signing = bytes(1);
@@ -24,6 +23,11 @@ const quorum = publicKey(bytes(2)) + publicKey(bytes(3));
 const ephemeral = publicKey(bytes(4)) + publicKey(signing);
 const requestId = "aa".repeat(32);
 const text = new TextEncoder();
+const sealedExchange = (
+  session: DecryptionServiceSession,
+  target: ServiceTarget,
+  exchange: Exchange,
+) => sealedExchangeJson<{ type: string }>(session, target, exchange, ["type"]);
 
 function fixture() {
   const exchange: Exchange = {
@@ -67,6 +71,7 @@ function fixture() {
     quorumKeyId: "quorum",
     quorumKeyEpoch: "1",
     quorumPublicKey: quorum,
+    allowedOperations: ["ServicePublicKeys", "ServiceDecrypt"],
     maxEncryptedRequestBytes: BigInt(MAX_ENCRYPTED_REQUEST_BYTES),
     maxEncryptedResponseBytes: BigInt(MAX_ENCRYPTED_REQUEST_BYTES),
   };
@@ -114,7 +119,7 @@ describe("operation transport", () => {
     await expect(
       sendOperation(
         { endpoint: new URL("https://example.invalid"), apiKey: "test-key" },
-        { version: 1, quorum_key_id: "quorum", quorum_key_epoch: "1", ciphertext: "00" },
+        "{}",
         { fetch: async () => new Response(null, { status, headers: { "retry-after": "1" } }) },
         1024n,
       ),
@@ -125,7 +130,7 @@ describe("operation transport", () => {
     await expect(
       sendOperation(
         { endpoint: new URL("https://example.invalid"), apiKey: "test-key" },
-        { version: 1, quorum_key_id: "quorum", quorum_key_epoch: "1", ciphertext: "00" },
+        "{}",
         { fetch: async () => Response.json({ response: {}, bootProof: null }) },
         1024n,
       ),
@@ -136,7 +141,7 @@ describe("operation transport", () => {
 describe("operation replies", () => {
   it("opens only a reply signed by the replica for this request and ciphertext", async () => {
     const f = fixture();
-    await expect(sealedExchange(f.session, f.target, f.exchange)).resolves.toBe(f.result);
+    await expect(sealedExchange(f.session, f.target, f.exchange)).resolves.toEqual({ type: "PublicKeys" });
     expect(f.verifyReplyTrust).toHaveBeenCalledWith(ephemeral, f.bootProof, undefined);
   });
 
@@ -164,7 +169,7 @@ describe("operation replies", () => {
     expect(wrong.verifyReplyTrust).not.toHaveBeenCalled();
 
     const oversized = fixture();
-    oversized.response.encrypted_result = "00".repeat(MAX_ENCRYPTED_RESPONSE_BYTES + 1);
+    oversized.response.encrypted_result = "00".repeat(MAX_ENCRYPTED_REQUEST_BYTES + 1);
     await expect(
       sealedExchange(oversized.session, oversized.target, oversized.exchange),
     ).rejects.toMatchObject({ code: "ResponseTooLarge" });

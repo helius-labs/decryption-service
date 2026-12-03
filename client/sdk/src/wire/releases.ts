@@ -2,7 +2,11 @@ import devnet from "../../releases/devnet.json";
 import mainnet from "../../releases/mainnet.json";
 import mainnetTrust from "../../trust/mainnet.json";
 import { allowedPcrsAreValid } from "../attestation/release-policy.js";
-import { MAX_SAFE_INTEGER_BIGINT, MIN_MAINNET_THRESHOLD } from "./constants.js";
+import {
+  MAX_MAINNET_POLICY_LIFETIME_MS,
+  MAX_SAFE_INTEGER_BIGINT,
+  MIN_MAINNET_THRESHOLD,
+} from "./constants.js";
 import { decodeDecimalU64 } from "./encoding.js";
 import { DecryptionServiceError } from "./error.js";
 import type { Network, PinnedReleaseAuthorities, SignedReleasePolicy } from "./protocol.js";
@@ -12,15 +16,6 @@ export type ReleaseTrust = {
   readonly releasePolicy: SignedReleasePolicy;
   readonly releaseAuthorities: PinnedReleaseAuthorities;
 };
-
-/** The releases a set of per-network files pins; `null` in a file pins none for its network. */
-export function pinnedReleases(
-  files: Readonly<Record<Network, unknown>>,
-): Readonly<Partial<Record<Network, ReleaseTrust>>> {
-  return Object.freeze(
-    Object.fromEntries(Object.entries(files).filter(([, release]) => release !== null)),
-  );
-}
 
 export type MainnetTrust = {
   readonly releaseAuthorities: PinnedReleaseAuthorities;
@@ -32,23 +27,18 @@ export type MainnetTrust = {
 const deployedMainnet = mainnet as SignedReleasePolicy | null;
 const pinnedMainnetTrust = mainnetTrust as MainnetTrust | null;
 
-export function pinnedMainnetTrustAnchor(): MainnetTrust | null {
-  return pinnedMainnetTrust ? structuredClone(pinnedMainnetTrust) : null;
-}
-
-export function bindMainnetRelease(
-  releasePolicy: SignedReleasePolicy,
-  trust: MainnetTrust | null,
-): ReleaseTrust {
+/** Rejects a mainnet policy outside the independently pinned Quorum key, domain, and lifetime bounds. */
+export function bindMainnetRelease(releasePolicy: SignedReleasePolicy, trust: MainnetTrust | null): void {
   if (!trust) throw new DecryptionServiceError("ReleaseNotPinned", "mainnet trust anchors are unavailable");
   const { policy } = releasePolicy;
-  const { releaseAuthorities, maximumPolicyLifetimeMs } = trust;
+  const { maximumPolicyLifetimeMs } = trust;
   if (policy.network !== "mainnet" || policy.securityDomainId !== trust.securityDomainId ||
       policy.quorumPublicKey !== trust.quorumPublicKey ||
       !allowedPcrsAreValid(policy.allowedQosIdentityPcrs) ||
-      !Number.isSafeInteger(releaseAuthorities.threshold) ||
-      releaseAuthorities.threshold < MIN_MAINNET_THRESHOLD ||
-      !Number.isSafeInteger(maximumPolicyLifetimeMs) || maximumPolicyLifetimeMs <= 0) {
+      trust.releaseAuthorities.threshold < MIN_MAINNET_THRESHOLD ||
+      !(policy.manifestSet.threshold >= MIN_MAINNET_THRESHOLD) ||
+      !Number.isSafeInteger(maximumPolicyLifetimeMs) || maximumPolicyLifetimeMs <= 0 ||
+      maximumPolicyLifetimeMs > MAX_MAINNET_POLICY_LIFETIME_MS) {
     throw new DecryptionServiceError("ReleasePolicyInvalid");
   }
   const validFromMs = decodeDecimalU64(policy.validFromMs);
@@ -58,58 +48,56 @@ export function bindMainnetRelease(
       lifetime <= 0n || lifetime > BigInt(maximumPolicyLifetimeMs)) {
     throw new DecryptionServiceError("ReleasePolicyInvalid");
   }
-  return structuredClone({ releasePolicy, releaseAuthorities });
 }
 
-export const DECRYPTION_SERVICE_RELEASES = pinnedReleases({
-  devnet,
-  mainnet: deployedMainnet && pinnedMainnetTrust
-    ? structuredClone({ releasePolicy: deployedMainnet, releaseAuthorities: pinnedMainnetTrust.releaseAuthorities })
-    : null,
-});
+/** The release each network pins; mainnet is absent until its policy and trust anchors ship. */
+export const DECRYPTION_SERVICE_RELEASES: Readonly<Partial<Record<Network, ReleaseTrust>>> =
+  Object.freeze({
+    devnet: devnet as ReleaseTrust,
+    ...(deployedMainnet && pinnedMainnetTrust
+      ? {
+          mainnet: {
+            releasePolicy: deployedMainnet,
+            releaseAuthorities: pinnedMainnetTrust.releaseAuthorities,
+          },
+        }
+      : {}),
+  });
 
 /**
- * Resolves initial trust anchors for a connection that may also fetch dynamic policies from `policyUrl`.
- * On mainnet, the SDK always supplies its independently pinned `MainnetTrust` and fails closed when absent.
+ * Initial trust anchors for a connection. On mainnet the SDK always supplies its
+ * independently pinned `MainnetTrust` and fails closed when absent; the policy
+ * store binds and verifies whichever policy it starts from or fetches.
  */
 export function connectionTrust(
   network: Network,
   supplied?: ReleaseTrust,
-  hasPolicyUrl = false,
 ): {
   readonly initialPolicy: SignedReleasePolicy | null;
   readonly releaseAuthorities: PinnedReleaseAuthorities;
   readonly mainnetTrust: MainnetTrust | null;
 } {
   if (network === "mainnet") {
-    const trust = pinnedMainnetTrustAnchor();
-    if (!trust) {
+    if (!pinnedMainnetTrust) {
       throw new DecryptionServiceError("ReleaseNotPinned", "mainnet trust anchors are unavailable");
     }
-    const policy = supplied?.releasePolicy ?? deployedMainnet;
-    if (!policy && !hasPolicyUrl) {
-      throw new DecryptionServiceError("ReleaseNotPinned", "mainnet policy is unavailable");
-    }
-    if (policy) {
-      bindMainnetRelease(policy, trust);
-    }
     return {
-      initialPolicy: policy ? structuredClone(policy) : null,
-      releaseAuthorities: trust.releaseAuthorities,
-      mainnetTrust: trust,
+      initialPolicy: supplied?.releasePolicy ?? deployedMainnet,
+      releaseAuthorities: pinnedMainnetTrust.releaseAuthorities,
+      mainnetTrust: pinnedMainnetTrust,
     };
   }
   const release = supplied ?? releaseFor(network);
   return {
-    initialPolicy: structuredClone(release.releasePolicy),
+    initialPolicy: release.releasePolicy,
     releaseAuthorities: structuredClone(release.releaseAuthorities),
     mainnetTrust: null,
   };
 }
 
-/** The release `releases` pins for `network`; a network without one is `ReleaseNotPinned`. */
-export function releaseFor(network: Network, releases = DECRYPTION_SERVICE_RELEASES): ReleaseTrust {
-  const release = Object.hasOwn(releases, network) ? releases[network] : undefined;
+/** The release this package pins for `network`; a network without one is `ReleaseNotPinned`. */
+export function releaseFor(network: Network): ReleaseTrust {
+  const release = DECRYPTION_SERVICE_RELEASES[network];
   if (release === undefined) {
     throw new DecryptionServiceError("ReleaseNotPinned", `this package pins no ${network} release`);
   }

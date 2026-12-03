@@ -1,5 +1,3 @@
-//! Client error and owner-signing traits.
-
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use spr_decryption_wire::error::TvcError;

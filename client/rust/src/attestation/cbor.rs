@@ -6,11 +6,14 @@
 //! bounded indefinite root map a real Nitro attestation document uses.
 
 use ciborium_ll::{simple, Decoder, Encoder, Header};
-use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::error::TvcError;
+
+use super::unverified;
 
 const COSE_SIGN1_TAG: u64 = 18;
 const MAX_DEPTH: usize = 16;
-const MAX_INDEFINITE_ROOT_MAP_ENTRIES: usize = 32;
+/// Nitro documents carry at most 32 PCRs; the cap also bounds the duplicate-key scan.
+const MAX_MAP_ENTRIES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CborKey<'a> {
@@ -33,35 +36,35 @@ impl<'a> Cbor<'a> {
     pub(crate) fn as_bytes(&self) -> Result<&'a [u8], TvcError> {
         match self {
             Self::Bytes(bytes) => Ok(bytes),
-            _ => Err(boot()),
+            _ => Err(unverified()),
         }
     }
 
     pub(crate) fn as_str(&self) -> Result<&'a str, TvcError> {
         match self {
             Self::Text(text) => Ok(text),
-            _ => Err(boot()),
+            _ => Err(unverified()),
         }
     }
 
     pub(crate) fn as_i64(&self) -> Result<i64, TvcError> {
         match self {
             Self::Int(value) => Ok(*value),
-            _ => Err(boot()),
+            _ => Err(unverified()),
         }
     }
 
     pub(crate) fn as_array(&self) -> Result<&[Cbor<'a>], TvcError> {
         match self {
             Self::Array(items) => Ok(items),
-            _ => Err(boot()),
+            _ => Err(unverified()),
         }
     }
 
     pub(crate) fn as_map(&self) -> Result<&[(CborKey<'a>, Cbor<'a>)], TvcError> {
         match self {
             Self::Map(entries) => Ok(entries),
-            _ => Err(boot()),
+            _ => Err(unverified()),
         }
     }
 
@@ -70,7 +73,7 @@ impl<'a> Cbor<'a> {
             .iter()
             .find(|(candidate, _)| matches!(candidate, CborKey::Text(k) if *k == key))
             .map(|(_, value)| value)
-            .ok_or_else(boot)
+            .ok_or_else(unverified)
     }
 
     pub(crate) fn map_get_int(&self, key: i64) -> Result<&Cbor<'a>, TvcError> {
@@ -78,12 +81,8 @@ impl<'a> Cbor<'a> {
             .iter()
             .find(|(candidate, _)| matches!(candidate, CborKey::Int(k) if *k == key))
             .map(|(_, value)| value)
-            .ok_or_else(boot)
+            .ok_or_else(unverified)
     }
-}
-
-fn boot() -> TvcError {
-    TvcError::new(ErrorCode::BootProofUnverified)
 }
 
 struct StrictDecoder<'a> {
@@ -103,7 +102,7 @@ impl<'a> StrictDecoder<'a> {
         };
         let value = reader.read_value(0)?;
         if reader.cursor() != input.len() {
-            return Err(boot());
+            return Err(unverified());
         }
         Ok(value)
     }
@@ -122,23 +121,23 @@ impl<'a> StrictDecoder<'a> {
     /// shortest-form encoding of the same header.
     fn pull_canonical(&mut self) -> Result<Header, TvcError> {
         let start = self.cursor();
-        let header = self.decoder.pull().map_err(|_| boot())?;
+        let header = self.decoder.pull().map_err(|_| unverified())?;
         let end = self.cursor();
         let mut canonical = [0u8; 9];
         let mut writer = &mut canonical[..];
         Encoder::from(&mut writer)
             .push(header)
-            .map_err(|_| boot())?;
+            .map_err(|_| unverified())?;
         let canonical_len = 9 - writer.len();
         if self.input.get(start..end) != Some(&canonical[..canonical_len]) {
-            return Err(boot());
+            return Err(unverified());
         }
         Ok(header)
     }
 
     fn read_value(&mut self, depth: usize) -> Result<Cbor<'a>, TvcError> {
         if depth > MAX_DEPTH {
-            return Err(boot());
+            return Err(unverified());
         }
         let header = self.pull_canonical()?;
         self.read_header(header, depth)
@@ -146,12 +145,12 @@ impl<'a> StrictDecoder<'a> {
 
     fn read_header(&mut self, header: Header, depth: usize) -> Result<Cbor<'a>, TvcError> {
         match header {
-            Header::Positive(n) => Ok(Cbor::Int(i64::try_from(n).map_err(|_| boot())?)),
+            Header::Positive(n) => Ok(Cbor::Int(i64::try_from(n).map_err(|_| unverified())?)),
             Header::Negative(n) => {
                 let value = i64::try_from(n)
                     .ok()
                     .and_then(|magnitude| (-1i64).checked_sub(magnitude))
-                    .ok_or_else(boot)?;
+                    .ok_or_else(unverified)?;
                 Ok(Cbor::Int(value))
             }
             Header::Simple(simple::FALSE) => Ok(Cbor::Bool(false)),
@@ -161,7 +160,7 @@ impl<'a> StrictDecoder<'a> {
             Header::Text(Some(len)) => Ok(Cbor::Text(self.read_text(len)?)),
             Header::Array(Some(len)) => {
                 if len > self.remaining() {
-                    return Err(boot());
+                    return Err(unverified());
                 }
                 let mut items = Vec::with_capacity(len.min(64));
                 for _ in 0..len {
@@ -170,14 +169,14 @@ impl<'a> StrictDecoder<'a> {
                 Ok(Cbor::Array(items))
             }
             Header::Map(Some(len)) => {
-                if len > self.remaining() / 2 {
-                    return Err(boot());
+                if len > MAX_MAP_ENTRIES {
+                    return Err(unverified());
                 }
-                let mut entries = Vec::with_capacity(len.min(64));
+                let mut entries = Vec::with_capacity(len);
                 for _ in 0..len {
                     let key = map_key(self.read_value(depth + 1)?)?;
                     if entries.iter().any(|(existing, _)| existing == &key) {
-                        return Err(boot());
+                        return Err(unverified());
                     }
                     entries.push((key, self.read_value(depth + 1)?));
                 }
@@ -187,14 +186,14 @@ impl<'a> StrictDecoder<'a> {
                 self.read_indefinite_root_map(depth)
             }
             Header::Tag(COSE_SIGN1_TAG) if depth == 0 => self.read_value(depth + 1),
-            _ => Err(boot()),
+            _ => Err(unverified()),
         }
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], TvcError> {
         let start = self.cursor();
-        let end = start.checked_add(len).ok_or_else(boot)?;
-        let slice = self.input.get(start..end).ok_or_else(boot)?;
+        let end = start.checked_add(len).ok_or_else(unverified)?;
+        let slice = self.input.get(start..end).ok_or_else(unverified)?;
         self.base = end;
         self.decoder = Decoder::from(&self.input[end..]);
         Ok(slice)
@@ -202,7 +201,7 @@ impl<'a> StrictDecoder<'a> {
 
     fn read_text(&mut self, len: usize) -> Result<&'a str, TvcError> {
         let bytes = self.read_bytes(len)?;
-        std::str::from_utf8(bytes).map_err(|_| boot())
+        std::str::from_utf8(bytes).map_err(|_| unverified())
     }
 
     fn read_indefinite_root_map(&mut self, depth: usize) -> Result<Cbor<'a>, TvcError> {
@@ -212,16 +211,16 @@ impl<'a> StrictDecoder<'a> {
             if matches!(key_header, Header::Break) {
                 return Ok(Cbor::Map(entries));
             }
-            if entries.len() >= MAX_INDEFINITE_ROOT_MAP_ENTRIES {
-                return Err(boot());
+            if entries.len() >= MAX_MAP_ENTRIES {
+                return Err(unverified());
             }
             let key = map_key(self.read_header(key_header, depth + 1)?)?;
             if entries.iter().any(|(existing, _)| existing == &key) {
-                return Err(boot());
+                return Err(unverified());
             }
             let value_header = self.pull_canonical()?;
             if matches!(value_header, Header::Break) {
-                return Err(boot());
+                return Err(unverified());
             }
             let value = self.read_header(value_header, depth + 1)?;
             entries.push((key, value));
@@ -233,7 +232,7 @@ fn map_key<'a>(value: Cbor<'a>) -> Result<CborKey<'a>, TvcError> {
     match value {
         Cbor::Int(value) => Ok(CborKey::Int(value)),
         Cbor::Text(value) => Ok(CborKey::Text(value)),
-        _ => Err(boot()),
+        _ => Err(unverified()),
     }
 }
 

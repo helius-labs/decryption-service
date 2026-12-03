@@ -19,12 +19,14 @@ use spr_decryption_wire::policy::{
     ReleaseAuthorityKey, ReleaseAuthoritySignature, ReleasePolicy, SignedReleasePolicy,
 };
 use spr_decryption_wire::protocol::{
-    parse_service_request, AppProof, EncryptedRequest, EncryptedResponse, Network, OperationKind,
+    parse_canonical_service_request, AppProof, EncryptedRequest, EncryptedResponse, Network,
+    OperationKind,
 };
 
 use super::*;
 use crate::attestation::BootProof;
 use crate::client::exchange::parse_operation_answer;
+use crate::connection::session::verify_boot_against_policy;
 
 struct Gate {
     encryption: P256EncryptPair,
@@ -56,7 +58,7 @@ impl Transport for Gate {
         let request: EncryptedRequest = parse_strict_json(body).unwrap();
         let inner = self.encryption.decrypt(&request.ciphertext).unwrap();
         let inner = std::str::from_utf8(&inner).unwrap();
-        let service = parse_service_request(inner).unwrap();
+        let service = parse_canonical_service_request(inner).unwrap().0;
         let proof_payload = "{}";
         let signature = sign_p256_message(&self.signing_secret, proof_payload.as_bytes()).unwrap();
         let answer = OperationWire {
@@ -182,8 +184,8 @@ fn gate() -> (Gate, Rc<RefCell<Vec<String>>>) {
     )
 }
 
-fn pcrs() -> spr_decryption_wire::IdentityPcrs {
-    spr_decryption_wire::IdentityPcrs {
+fn pcrs() -> spr_decryption_wire::policy::IdentityPcrs {
+    spr_decryption_wire::policy::IdentityPcrs {
         pcr0: [1; 48],
         pcr1: [1; 48],
         pcr2: [1; 48],
@@ -260,7 +262,7 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
     };
     let manifest = &envelope.manifest;
     let pcr = |bytes: &[u8]| -> [u8; SHA384_LEN] { bytes.try_into().unwrap() };
-    let new_pcrs = spr_decryption_wire::IdentityPcrs {
+    let new_pcrs = spr_decryption_wire::policy::IdentityPcrs {
         pcr0: pcr(&manifest.enclave.pcr0),
         pcr1: pcr(&manifest.enclave.pcr1),
         pcr2: pcr(&manifest.enclave.pcr2),
@@ -304,7 +306,7 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
             let request: EncryptedRequest = parse_strict_json(body).unwrap();
             let inner = self.inner.encryption.decrypt(&request.ciphertext).unwrap();
             let inner = std::str::from_utf8(&inner).unwrap();
-            let service = parse_service_request(inner).unwrap();
+            let service = parse_canonical_service_request(inner).unwrap().0;
             let proof_payload = "{}";
             let signature =
                 sign_p256_message(&self.inner.signing_secret, proof_payload.as_bytes()).unwrap();
@@ -348,7 +350,7 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
             })
             .collect(),
     };
-    let make_signed = |allowed: Vec<spr_decryption_wire::IdentityPcrs>,
+    let make_signed = |allowed: Vec<spr_decryption_wire::policy::IdentityPcrs>,
                        quorum_public_key: Vec<u8>,
                        valid_from_ms: u64| {
         let policy = ReleasePolicy {
@@ -401,28 +403,30 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
         manifest.namespace.quorum_key.clone(),
         2_000,
     );
-    let proof_payload = "{}";
-    let proof_sig = sign_p256_message(&base_gate.signing_secret, proof_payload.as_bytes()).unwrap();
-    let app_proof = AppProof {
-        scheme: TVC_APP_PROOF_SCHEME.into(),
-        public_key: base_gate.ephemeral.clone(),
-        proof_payload: proof_payload.into(),
-        signature: proof_sig.to_vec(),
-    };
     let real_manifest_boot = BootProof {
         attestation: b"not-cbor".to_vec(),
         ephemeral_public_key: base_gate.ephemeral.as_slice().try_into().unwrap(),
         manifest_envelope: manifest_bytes.to_vec(),
     };
     assert!(matches!(
-        verify_reply_boot(&manifest_v1, &app_proof, &real_manifest_boot, 5_000),
+        verify_boot_against_policy(
+            &real_manifest_boot.ephemeral_public_key,
+            &real_manifest_boot,
+            &manifest_v1.policy,
+            5_000
+        ),
         Err(ClientError::Protocol(TvcError {
             code: ErrorCode::BootProofUnverified,
             detail: Some("manifest"),
         }))
     ));
     assert!(matches!(
-        verify_reply_boot(&manifest_v2, &app_proof, &real_manifest_boot, 5_000),
+        verify_boot_against_policy(
+            &real_manifest_boot.ephemeral_public_key,
+            &real_manifest_boot,
+            &manifest_v2.policy,
+            5_000
+        ),
         Err(ClientError::Protocol(TvcError {
             code: ErrorCode::BootProofUnverified,
             detail: Some("decode"),
@@ -550,17 +554,16 @@ fn connect_dynamic_defaults_to_canonical_policy_cdn_url() {
     assert_eq!(
         urls.borrow().as_slice(),
         [
-            format!("GET {}", spr_decryption_wire::DEFAULT_DEVNET_POLICY_URL),
+            format!(
+                "GET {}",
+                spr_decryption_wire::constants::DEFAULT_DEVNET_POLICY_URL
+            ),
             "POST https://gate.example/v1/decryption/operations".to_owned(),
-            format!("GET {}", spr_decryption_wire::DEFAULT_DEVNET_POLICY_URL),
+            format!(
+                "GET {}",
+                spr_decryption_wire::constants::DEFAULT_DEVNET_POLICY_URL
+            ),
         ]
-    );
-
-    let configured = OperationsConfig::new("https://gate.example", "test-key")
-        .with_dynamic_policy(DynamicPolicyConfig::for_network(Network::Mainnet));
-    assert_eq!(
-        configured.policy.as_ref().map(|p| p.policy_url.as_str()),
-        Some(spr_decryption_wire::DEFAULT_MAINNET_POLICY_URL)
     );
 }
 

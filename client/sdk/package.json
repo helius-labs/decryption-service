@@ -24,10 +24,6 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./wire": {
-      "types": "./dist/wire.d.ts",
-      "import": "./dist/wire.js"
-    },
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -39,9 +35,7 @@
     "prepack": "tsup",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "test": "vitest run",
-    "test:esm": "node tests/attestation/esm-smoke.mjs",
-    "test:watch": "vitest",
-    "clean": "rm -rf dist"
+    "test:esm": "node tests/attestation/esm-smoke.mjs"
   },
   "dependencies": {
     "@humanwhocodes/momoa": "3.3.13",
@@ -61,7 +55,6 @@
     "@types/node": "^24.0.0",
     "tsup": "^9.0.0",
     "typescript": "^5.7.2",
-    "vite": "^8.3.8",
     "vitest": "^5.1.1"
   }
 }

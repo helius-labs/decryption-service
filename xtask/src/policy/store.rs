@@ -1,5 +1,3 @@
-//! Release policy file loading, deployment compatibility gates, and wall-clock helper.
-
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,28 +40,34 @@ pub(crate) fn load_mainnet_trust_file() -> Result<MainnetTrust> {
     Ok(trust)
 }
 
+/// Reads a mainnet `SignedReleasePolicy` or devnet `DevnetReleasePin`; a JSON `null` file holds no policy.
+fn read_policy(
+    path: &Path,
+    network: Network,
+    mainnet_trust: Option<&MainnetTrust>,
+) -> Result<Option<LoadedPolicy>> {
+    Ok(match network {
+        Network::Mainnet => {
+            let trust = mainnet_trust.context("mainnet trust anchors are required")?;
+            read_json::<Option<SignedReleasePolicy>>(path)?.map(|signed| LoadedPolicy {
+                signed,
+                authorities: trust.release_authorities.clone(),
+            })
+        }
+        Network::Devnet => read_json::<Option<DevnetReleasePin>>(path)?.map(|pin| LoadedPolicy {
+            signed: pin.release_policy,
+            authorities: pin.release_authorities,
+        }),
+    })
+}
+
 pub(crate) fn load_policy_file(
     path: &Path,
     network: Network,
     mainnet_trust: Option<&MainnetTrust>,
 ) -> Result<LoadedPolicy> {
-    match network {
-        Network::Mainnet => {
-            let trust = mainnet_trust.context("mainnet trust anchors are required")?;
-            let signed: SignedReleasePolicy = read_json(path)?;
-            Ok(LoadedPolicy {
-                signed,
-                authorities: trust.release_authorities.clone(),
-            })
-        }
-        Network::Devnet => {
-            let pin: DevnetReleasePin = read_json(path)?;
-            Ok(LoadedPolicy {
-                signed: pin.release_policy,
-                authorities: pin.release_authorities,
-            })
-        }
-    }
+    read_policy(path, network, mainnet_trust)?
+        .with_context(|| format!("{} holds no policy", path.display()))
 }
 
 pub(super) fn load_optional_bundled_policy(
@@ -74,26 +78,7 @@ pub(super) fn load_optional_bundled_policy(
     if !path.try_exists()? {
         return Ok(None);
     }
-    match release.network() {
-        Network::Mainnet => {
-            let signed: Option<SignedReleasePolicy> = read_json(&path)?;
-            let Some(signed) = signed else {
-                return Ok(None);
-            };
-            let trust = mainnet_trust.context("mainnet trust anchors are required")?;
-            Ok(Some(LoadedPolicy {
-                signed,
-                authorities: trust.release_authorities.clone(),
-            }))
-        }
-        Network::Devnet => {
-            let pin: Option<DevnetReleasePin> = read_json(&path)?;
-            Ok(pin.map(|pin| LoadedPolicy {
-                signed: pin.release_policy,
-                authorities: pin.release_authorities,
-            }))
-        }
-    }
+    read_policy(&path, release.network, mainnet_trust)
 }
 
 pub(crate) fn load_verified_active_policy(
@@ -102,13 +87,13 @@ pub(crate) fn load_verified_active_policy(
     mainnet_trust: Option<&MainnetTrust>,
 ) -> Result<Option<LoadedPolicy>> {
     let loaded = match explicit_path {
-        Some(path) => Some(load_policy_file(path, release.network(), mainnet_trust)?),
+        Some(path) => Some(load_policy_file(path, release.network, mainnet_trust)?),
         None => load_optional_bundled_policy(release, mainnet_trust)?,
     };
     if let Some(loaded) = &loaded {
         verify_policy_document(VerifyPolicyInput {
             signed: &loaded.signed,
-            network: release.network(),
+            network: release.network,
             authorities: &loaded.authorities,
             trust: mainnet_trust,
             previous: None,

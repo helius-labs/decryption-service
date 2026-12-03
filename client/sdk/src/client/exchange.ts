@@ -40,8 +40,8 @@ type DecryptCall = {
   readonly grant?: ViewGrant;
 };
 
-export type ServiceCall = Extract<ServiceOperation, { type: "PublicKeys" }> | DecryptCall;
-export type ServiceCallResult<T extends ServiceCall> = Extract<ServiceResult, { type: T["type"] }>;
+type ServiceCall = Extract<ServiceOperation, { type: "PublicKeys" }> | DecryptCall;
+type ServiceCallResult<T extends ServiceCall> = Extract<ServiceResult, { type: T["type"] }>;
 
 /** Requests an Ed25519 signature over `message` from `signer` and enforces its exact byte length. */
 export async function signOffchainMessage(
@@ -92,7 +92,7 @@ export function validateGrantForTarget(
   );
 }
 
-/** Check the pin's window and build the response key before the owner signs a batch. */
+/** Check the pin's window and allowed operations, and build the response key, before the owner signs a batch. */
 export async function executeServiceCall<T extends ServiceCall>(
   session: DecryptionServiceSession,
   call: T,
@@ -100,7 +100,10 @@ export async function executeServiceCall<T extends ServiceCall>(
 ): Promise<ServiceCallResult<T>> {
   signal.throwIfAborted();
   const target = await session.currentTarget(signal);
-  session.requirePolicyWindow(session.nowMs());
+  session.requirePolicyWindow();
+  if (!target.allowedOperations.includes(OPERATION_KINDS[call.type])) {
+    throw new DecryptionServiceError("ReleaseBindingMismatch");
+  }
   const responseSecret = p256.utils.randomPrivateKey();
   try {
     if (call.type === "Decrypt" && call.grant) {
@@ -139,7 +142,7 @@ export async function executeServiceCall<T extends ServiceCall>(
       request = { ...request, operation: { ...operation, signature: encodeLowerHex(signature) } };
     }
 
-    session.requirePolicyWindow(session.nowMs());
+    session.requirePolicyWindow();
     const result = await sealedExchangeJson<ServiceResult>(
       session,
       target,

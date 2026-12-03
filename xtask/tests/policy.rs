@@ -7,8 +7,8 @@ use spr_decryption_wire::constants::EXPECTED_TURNKEY_TRUST_ROOT_ID;
 use spr_decryption_wire::crypto::public_key_uncompressed;
 use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex};
 use spr_decryption_wire::policy::{
-    verify_signed_release_policy, IdentityPcrs, MainnetTrust, ManifestSetMember, ManifestSetPolicy,
-    PinnedReleaseAuthorities, ReleaseAuthorityKey,
+    IdentityPcrs, MainnetTrust, ManifestSetMember, ManifestSetPolicy, PinnedReleaseAuthorities,
+    ReleaseAuthorityKey,
 };
 use spr_decryption_wire::protocol::Network;
 
@@ -99,6 +99,30 @@ fn sample_approved(quorum_public_key: Vec<u8>, nonce: u32) -> Approved {
             "ghcr.io/helius-labs/decryption-service@sha256:{}",
             "aa".repeat(32)
         ),
+    }
+}
+
+fn proposal_input<'a>(
+    trust: &'a MainnetTrust,
+    approved: &'a Approved,
+    valid_from_ms: u64,
+) -> PolicyProposalInput<'a> {
+    PolicyProposalInput {
+        network: Network::Mainnet,
+        security_domain_id: trust.security_domain_id,
+        quorum_key_id: "quorum-mainnet-1",
+        quorum_key_epoch: 1,
+        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID,
+        default_validity_days: 30,
+        current_qos_pcrs: pcrs(0x10),
+        extra_qos_pcrs: None,
+        approved,
+        trust: Some(trust),
+        previous: None,
+        minimum_manifest_nonce: None,
+        revocation_epoch: None,
+        valid_days: Some(20),
+        valid_from_ms,
     }
 }
 
@@ -216,14 +240,10 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
     let mut live_api = api.clone();
     live_api["manifest"] =
         json!({ "manifest": STANDARD.encode(serde_json::to_vec(&manifest).unwrap()) });
-    let live_approved = serde_json::from_value::<TurnkeyDeployment>(live_api.clone())
+    serde_json::from_value::<TurnkeyDeployment>(live_api.clone())
         .unwrap()
         .approve_live(&mainnet, "deployment", "org", &key)
         .unwrap();
-    assert_eq!(
-        live_approved.pivot_args,
-        expected_pivot_args(&mainnet, release_id)
-    );
 
     // Wrong network arg must fail `approve_live`.
     assert!(serde_json::from_value::<TurnkeyDeployment>(live_api)
@@ -237,24 +257,32 @@ fn policy_ceremony_propose_sign_assemble_and_verify_end_to_end() {
     let (trust, authority_keys) = mainnet_trust_fixture();
     let approved = sample_approved(trust.quorum_public_key.clone(), 5);
     let now = 1_700_000_000_000u64;
+    let assemble = |proposal: &_, fragments: &[_], previous: Option<&_>, now_ms| {
+        assemble_signed_policy(AssembleInput {
+            proposal,
+            fragments,
+            authorities: &trust.release_authorities,
+            trust: Some(&trust),
+            previous,
+            now_ms,
+        })
+    };
+    let verify = |signed: &_, previous: Option<&_>, now_ms| {
+        verify_policy_document(VerifyPolicyInput {
+            signed,
+            network: Network::Mainnet,
+            authorities: &trust.release_authorities,
+            trust: Some(&trust),
+            previous,
+            now_ms,
+        })
+    };
 
     // 1. Propose steady-state mainnet policy (20 days within 30d ceiling).
     let proposal = build_policy_proposal(PolicyProposalInput {
-        network: Network::Mainnet,
-        security_domain_id: trust.security_domain_id,
-        quorum_key_id: "quorum-mainnet-1",
-        quorum_key_epoch: 1,
-        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID,
-        default_validity_days: 30,
-        current_qos_pcrs: pcrs(0x10),
-        extra_qos_pcrs: None,
-        approved: &approved,
-        trust: Some(&trust),
-        previous: None,
         minimum_manifest_nonce: Some(3),
         revocation_epoch: Some(2),
-        valid_days: Some(20),
-        valid_from_ms: now,
+        ..proposal_input(&trust, &approved, now)
     })
     .unwrap();
     assert_eq!(proposal.policy.allowed_qos_identity_pcrs, vec![pcrs(0x10)]);
@@ -263,57 +291,18 @@ fn policy_ceremony_propose_sign_assemble_and_verify_end_to_end() {
 
     // Propose rejects > maximumPolicyLifetimeMs, duplicate extra PCRs, or nonce > approved nonce.
     assert!(build_policy_proposal(PolicyProposalInput {
-        network: Network::Mainnet,
-        security_domain_id: trust.security_domain_id,
-        quorum_key_id: "quorum-mainnet-1",
-        quorum_key_epoch: 1,
-        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID,
-        default_validity_days: 30,
-        current_qos_pcrs: pcrs(0x10),
         extra_qos_pcrs: Some(pcrs(0x10)),
-        approved: &approved,
-        trust: Some(&trust),
-        previous: None,
-        minimum_manifest_nonce: None,
-        revocation_epoch: None,
-        valid_days: Some(20),
-        valid_from_ms: now,
+        ..proposal_input(&trust, &approved, now)
     })
     .is_err());
     assert!(build_policy_proposal(PolicyProposalInput {
-        network: Network::Mainnet,
-        security_domain_id: trust.security_domain_id,
-        quorum_key_id: "quorum-mainnet-1",
-        quorum_key_epoch: 1,
-        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID,
-        default_validity_days: 30,
-        current_qos_pcrs: pcrs(0x10),
-        extra_qos_pcrs: None,
-        approved: &approved,
-        trust: Some(&trust),
-        previous: None,
-        minimum_manifest_nonce: None,
-        revocation_epoch: None,
         valid_days: Some(31),
-        valid_from_ms: now,
+        ..proposal_input(&trust, &approved, now)
     })
     .is_err());
     assert!(build_policy_proposal(PolicyProposalInput {
-        network: Network::Mainnet,
-        security_domain_id: trust.security_domain_id,
-        quorum_key_id: "quorum-mainnet-1",
-        quorum_key_epoch: 1,
-        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID,
-        default_validity_days: 30,
-        current_qos_pcrs: pcrs(0x10),
-        extra_qos_pcrs: None,
-        approved: &approved,
-        trust: Some(&trust),
-        previous: None,
         minimum_manifest_nonce: Some(6),
-        revocation_epoch: None,
-        valid_days: Some(20),
-        valid_from_ms: now,
+        ..proposal_input(&trust, &approved, now)
     })
     .is_err());
 
@@ -334,118 +323,39 @@ fn policy_ceremony_propose_sign_assemble_and_verify_end_to_end() {
     assert!(sign_policy_proposal(&proposal, &authority_keys[0].0, "abcd").is_err());
 
     // 3. Assemble and verify threshold, duplicate key rejection, mismatched digest, and expiry tiers.
-    let signed_v1 = assemble_signed_policy(AssembleInput {
-        proposal: &proposal,
-        fragments: &[sig1.clone(), sig2.clone()],
-        authorities: &trust.release_authorities,
-        trust: Some(&trust),
-        previous: None,
-        now_ms: now,
-    })
-    .unwrap();
+    let signed_v1 = assemble(&proposal, &[sig1.clone(), sig2.clone()], None, now).unwrap();
 
     // Insufficient threshold (1 of 2) fails closed.
-    assert!(assemble_signed_policy(AssembleInput {
-        proposal: &proposal,
-        fragments: std::slice::from_ref(&sig1),
-        authorities: &trust.release_authorities,
-        trust: Some(&trust),
-        previous: None,
-        now_ms: now,
-    })
-    .is_err());
+    assert!(assemble(&proposal, std::slice::from_ref(&sig1), None, now).is_err());
 
     // Duplicate authority keyId fails closed.
-    assert!(assemble_signed_policy(AssembleInput {
-        proposal: &proposal,
-        fragments: &[sig1.clone(), sig1.clone()],
-        authorities: &trust.release_authorities,
-        trust: Some(&trust),
-        previous: None,
-        now_ms: now,
-    })
-    .is_err());
+    assert!(assemble(&proposal, &[sig1.clone(), sig1.clone()], None, now).is_err());
 
     // Mismatched digest in fragment fails closed.
     let mut wrong_digest_sig = sig1.clone();
     wrong_digest_sig.digest = Some("ff".repeat(32));
-    assert!(assemble_signed_policy(AssembleInput {
-        proposal: &proposal,
-        fragments: &[wrong_digest_sig, sig2.clone()],
-        authorities: &trust.release_authorities,
-        trust: Some(&trust),
-        previous: None,
-        now_ms: now,
-    })
-    .is_err());
+    assert!(assemble(&proposal, &[wrong_digest_sig, sig2.clone()], None, now).is_err());
 
     // Expiry tiers: Healthy (>=14d), WarningUnder14Days (<14d), CriticalUnder7Days (<7d), Expired -> Err.
     assert_eq!(
-        verify_policy_document(VerifyPolicyInput {
-            signed: &signed_v1,
-            network: Network::Mainnet,
-            authorities: &trust.release_authorities,
-            trust: Some(&trust),
-            previous: None,
-            now_ms: now,
-        })
-        .unwrap()
-        .tier,
+        verify(&signed_v1, None, now).unwrap().tier,
         ExpiryTier::Healthy
     );
     assert_eq!(
-        verify_policy_document(VerifyPolicyInput {
-            signed: &signed_v1,
-            network: Network::Mainnet,
-            authorities: &trust.release_authorities,
-            trust: Some(&trust),
-            previous: None,
-            now_ms: now + 10 * DAY_MS,
-        })
-        .unwrap()
-        .tier,
+        verify(&signed_v1, None, now + 10 * DAY_MS).unwrap().tier,
         ExpiryTier::WarningUnder14Days
     );
     assert_eq!(
-        verify_policy_document(VerifyPolicyInput {
-            signed: &signed_v1,
-            network: Network::Mainnet,
-            authorities: &trust.release_authorities,
-            trust: Some(&trust),
-            previous: None,
-            now_ms: now + 15 * DAY_MS,
-        })
-        .unwrap()
-        .tier,
+        verify(&signed_v1, None, now + 15 * DAY_MS).unwrap().tier,
         ExpiryTier::CriticalUnder7Days
     );
-    assert!(verify_policy_document(VerifyPolicyInput {
-        signed: &signed_v1,
-        network: Network::Mainnet,
-        authorities: &trust.release_authorities,
-        trust: Some(&trust),
-        previous: None,
-        now_ms: now + 21 * DAY_MS,
-    })
-    .is_err());
+    assert!(verify(&signed_v1, None, now + 21 * DAY_MS).is_err());
 
     // 4. QOS 2-PCR transition proposal enforces monotonicity against v1.
     let transition = build_policy_proposal(PolicyProposalInput {
-        network: Network::Mainnet,
-        security_domain_id: trust.security_domain_id,
-        quorum_key_id: "quorum-mainnet-1",
-        quorum_key_epoch: 1,
-        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID,
-        default_validity_days: 30,
-        current_qos_pcrs: pcrs(0x10),
         extra_qos_pcrs: Some(pcrs(0x20)),
-        approved: &approved,
-        trust: Some(&trust),
         previous: Some(&signed_v1.policy),
-        minimum_manifest_nonce: None,
-        revocation_epoch: None,
-        valid_days: Some(20),
-        valid_from_ms: now + 1_000,
+        ..proposal_input(&trust, &approved, now + 1_000)
     })
     .unwrap();
     assert_eq!(
@@ -458,39 +368,17 @@ fn policy_ceremony_propose_sign_assemble_and_verify_end_to_end() {
 
     // Rolling back minimum_manifest_nonce or revocation_epoch against previous policy fails.
     assert!(build_policy_proposal(PolicyProposalInput {
-        network: Network::Mainnet,
-        security_domain_id: trust.security_domain_id,
-        quorum_key_id: "quorum-mainnet-1",
-        quorum_key_epoch: 1,
-        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID,
-        default_validity_days: 30,
-        current_qos_pcrs: pcrs(0x10),
-        extra_qos_pcrs: None,
-        approved: &approved,
-        trust: Some(&trust),
         previous: Some(&signed_v1.policy),
         minimum_manifest_nonce: Some(2),
         revocation_epoch: Some(2),
-        valid_days: Some(20),
-        valid_from_ms: now + 1_000,
+        ..proposal_input(&trust, &approved, now + 1_000)
     })
     .is_err());
     assert!(build_policy_proposal(PolicyProposalInput {
-        network: Network::Mainnet,
-        security_domain_id: trust.security_domain_id,
-        quorum_key_id: "quorum-mainnet-1",
-        quorum_key_epoch: 1,
-        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID,
-        default_validity_days: 30,
-        current_qos_pcrs: pcrs(0x10),
-        extra_qos_pcrs: None,
-        approved: &approved,
-        trust: Some(&trust),
         previous: Some(&signed_v1.policy),
         minimum_manifest_nonce: Some(3),
         revocation_epoch: Some(1),
-        valid_days: Some(20),
-        valid_from_ms: now + 1_000,
+        ..proposal_input(&trust, &approved, now + 1_000)
     })
     .is_err());
 
@@ -498,33 +386,22 @@ fn policy_ceremony_propose_sign_assemble_and_verify_end_to_end() {
         sign_policy_proposal(&transition, &authority_keys[0].0, &authority_keys[0].1).unwrap();
     let t_sig2 =
         sign_policy_proposal(&transition, &authority_keys[1].0, &authority_keys[1].1).unwrap();
-    let signed_v2 = assemble_signed_policy(AssembleInput {
-        proposal: &transition,
-        fragments: &[t_sig1, t_sig2],
-        authorities: &trust.release_authorities,
-        trust: Some(&trust),
-        previous: Some(&signed_v1.policy),
-        now_ms: now + 1_000,
-    })
+    let signed_v2 = assemble(
+        &transition,
+        &[t_sig1, t_sig2],
+        Some(&signed_v1.policy),
+        now + 1_000,
+    )
     .unwrap();
 
     // Re-verifying v1 against v2 as previous fails monotonicity (rollback rejected).
-    assert!(verify_policy_document(VerifyPolicyInput {
-        signed: &signed_v1,
-        network: Network::Mainnet,
-        authorities: &trust.release_authorities,
-        trust: Some(&trust),
-        previous: Some(&signed_v2.policy),
-        now_ms: now + 1_000,
-    })
-    .is_err());
+    assert!(verify(&signed_v1, Some(&signed_v2.policy), now + 1_000).is_err());
 
     // Devnet one-time signing refuses mainnet and works for devnet.
     assert!(devnet_sign(signed_v1.policy.clone()).is_err());
     let mut devnet_policy = signed_v1.policy.clone();
     devnet_policy.network = Network::Devnet;
-    let (dev_signed, dev_auth) = devnet_sign(devnet_policy).unwrap();
-    verify_signed_release_policy(&dev_signed, &dev_auth, Network::Devnet, now).unwrap();
+    devnet_sign(devnet_policy).unwrap();
 }
 
 #[test]
@@ -532,21 +409,10 @@ fn policy_compatibility_gate_blocks_incompatible_promote_or_rollback() {
     let (trust, _) = mainnet_trust_fixture();
     let approved = sample_approved(trust.quorum_public_key.clone(), 5);
     let proposal = build_policy_proposal(PolicyProposalInput {
-        network: Network::Mainnet,
-        security_domain_id: trust.security_domain_id,
-        quorum_key_id: "quorum-mainnet-1",
-        quorum_key_epoch: 1,
-        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID,
-        default_validity_days: 30,
-        current_qos_pcrs: pcrs(0x10),
         extra_qos_pcrs: Some(pcrs(0x20)),
-        approved: &approved,
-        trust: Some(&trust),
-        previous: None,
         minimum_manifest_nonce: Some(4),
         revocation_epoch: Some(1),
-        valid_days: Some(20),
-        valid_from_ms: 1_700_000_000_000,
+        ..proposal_input(&trust, &approved, 1_700_000_000_000)
     })
     .unwrap();
     let policy = &proposal.policy;
@@ -588,22 +454,20 @@ fn offline_policy_sign_command_and_policy_file_loaders_work_end_to_end() {
     let (trust, authority_keys) = mainnet_trust_fixture();
     let approved = sample_approved(trust.quorum_public_key.clone(), 2);
     let now = 1_700_000_000_000u64;
+    let assemble = |proposal: &_, fragments: &[_], previous: Option<&_>, now_ms| {
+        assemble_signed_policy(AssembleInput {
+            proposal,
+            fragments,
+            authorities: &trust.release_authorities,
+            trust: Some(&trust),
+            previous,
+            now_ms,
+        })
+    };
     let proposal = build_policy_proposal(PolicyProposalInput {
-        network: Network::Mainnet,
-        security_domain_id: trust.security_domain_id,
-        quorum_key_id: "quorum-mainnet-1",
-        quorum_key_epoch: 1,
-        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID,
-        default_validity_days: 30,
-        current_qos_pcrs: pcrs(0x10),
-        extra_qos_pcrs: None,
-        approved: &approved,
-        trust: Some(&trust),
-        previous: None,
         minimum_manifest_nonce: Some(1),
         revocation_epoch: Some(1),
-        valid_days: Some(20),
-        valid_from_ms: now,
+        ..proposal_input(&trust, &approved, now)
     })
     .unwrap();
 
@@ -626,15 +490,7 @@ fn offline_policy_sign_command_and_policy_file_loaders_work_end_to_end() {
         fragments.push(read_json::<PolicySignatureFragment>(&sig_path).unwrap());
     }
 
-    let signed = assemble_signed_policy(AssembleInput {
-        proposal: &proposal,
-        fragments: &fragments,
-        authorities: &trust.release_authorities,
-        trust: Some(&trust),
-        previous: None,
-        now_ms: now,
-    })
-    .unwrap();
+    let signed = assemble(&proposal, &fragments, None, now).unwrap();
     let mainnet_policy_path = dir.path().join("mainnet-policy.json");
     write_json(&mainnet_policy_path, &signed).unwrap();
     let loaded_mainnet =

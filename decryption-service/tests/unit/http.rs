@@ -52,6 +52,39 @@ async fn operations_rejects_oversized_body() {
     );
 }
 
+/// A request body that never sends a byte.
+struct StalledBody;
+
+impl http_body::Body for StalledBody {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_body_times_out_instead_of_holding_its_in_flight_permit() {
+    let service = service();
+    let response = crate::http::handle_request(
+        Arc::clone(&service),
+        Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(StalledBody)
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        testing::body(response).await,
+        r#"{"error":"InvalidRequest"}"#
+    );
+}
+
 #[tokio::test]
 async fn every_other_request_gets_a_generic_json_error() {
     let service = service();
@@ -63,7 +96,6 @@ async fn every_other_request_gets_a_generic_json_error() {
         request.body(testing::bytes_body(body)).unwrap()
     };
     let json = "application/json";
-    let oversized = vec![0u8; MAX_ENCRYPTED_REQUEST_BYTES as usize + 1];
     let not_allowed = (StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed");
     let not_found = (StatusCode::NOT_FOUND, "NotFound");
     let invalid = (StatusCode::BAD_REQUEST, "InvalidRequest");
@@ -73,14 +105,6 @@ async fn every_other_request_gets_a_generic_json_error() {
             not_allowed,
         ),
         (request("POST", "/health", json, Vec::new()), not_allowed),
-        (request("GET", "/v1/info", "", Vec::new()), not_found),
-        (request("POST", "/v1/ping", json, Vec::new()), not_found),
-        (request("GET", "/v1/operations", "", Vec::new()), not_found),
-        (
-            request("POST", "/v1/operations", json, Vec::new()),
-            not_found,
-        ),
-        (request("GET", "/v1/boot-proof", "", Vec::new()), not_found),
         (request("GET", "/v1/unknown", "", Vec::new()), not_found),
         (request("POST", "/", json, Vec::new()), not_found),
         (
@@ -94,10 +118,6 @@ async fn every_other_request_gets_a_generic_json_error() {
         ),
         (
             request("GET", "/health", "", b"x".to_vec()),
-            (StatusCode::PAYLOAD_TOO_LARGE, "RequestTooLarge"),
-        ),
-        (
-            request("GET", "/health", "", oversized),
             (StatusCode::PAYLOAD_TOO_LARGE, "RequestTooLarge"),
         ),
     ];

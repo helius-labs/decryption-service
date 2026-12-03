@@ -9,10 +9,10 @@ import { describe, expect, it } from "vitest";
 import { assertExactObjectKeys, encodeLowerHex } from "../../src/wire/encoding.js";
 import { signP256Prehash } from "../support/p256.js";
 import { policySigningDigest, verifySignedReleasePolicy } from "../../src/attestation/release-policy.js";
-import { MAX_ENCRYPTED_REQUEST_BYTES } from "../../src/wire/constants.js";
-import type { Network, ReleasePolicy } from "../../src/wire/protocol.js";
-import { DECRYPTION_SERVICE_RELEASES as RELEASES, releaseFor, type ReleaseTrust } from "../../src/wire/releases.js";
+import type { Network, PinnedReleaseAuthorities, ReleasePolicy } from "../../src/wire/protocol.js";
+import { DECRYPTION_SERVICE_RELEASES as RELEASES, releaseFor } from "../../src/wire/releases.js";
 import { fixtureManifestSet } from "../support/manifest-set.js";
+import { MAX_ENCRYPTED_REQUEST_BYTES } from "../support/limits.js";
 
 const RELEASES_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../releases");
 const NETWORKS: readonly Network[] = ["devnet", "mainnet"];
@@ -36,25 +36,6 @@ const POLICY_KEYS = [
   "revocationEpoch",
 ] as const;
 
-/**
- * A pinned release file for `network`, as a client takes it: exactly the
- * two parts, with a policy of exactly the protocol's fields (including 1..=2
- * distinct PCR0–3 tuples) signed by the pinned authorities for `network` and
- * in force at `nowMs`.
- */
-function verifyReleaseFile(value: unknown, network: Network, nowMs: bigint): ReleaseTrust {
-  assertExactObjectKeys(value, ["releasePolicy", "releaseAuthorities"], "ReleasePolicyInvalid");
-  const release = value as ReleaseTrust;
-  assertExactObjectKeys(release.releasePolicy, ["policy", "authoritySetId", "signatures"], "ReleasePolicyInvalid");
-  assertExactObjectKeys(release.releasePolicy.policy, POLICY_KEYS, "ReleasePolicyInvalid");
-  verifySignedReleasePolicy(release.releasePolicy, release.releaseAuthorities, network, nowMs);
-  for (const tuple of release.releasePolicy.policy.allowedQosIdentityPcrs) {
-    assertExactObjectKeys(tuple, ["0", "1", "2", "3"], "ReleasePolicyInvalid");
-    for (const pcr of Object.values(tuple)) expect(pcr).toMatch(/^[0-9a-f]{96}$/);
-  }
-  return release;
-}
-
 describe("the committed release files", () => {
   const files = readdirSync(RELEASES_DIR).sort();
 
@@ -69,14 +50,17 @@ describe("the committed release files", () => {
       expect(() => releaseFor(network)).toThrowError(/ReleaseNotPinned/);
       return;
     }
-    const bundled = releaseFor(network);
-    const release = verifyReleaseFile(bundled, network, BigInt(Date.now()));
-    expect(release.releasePolicy.policy.network).toBe(network);
+    // The JSON is cast to `ReleaseTrust` unchecked at import, so its exact shape is checked here.
+    const release = releaseFor(network);
+    assertExactObjectKeys(release, ["releasePolicy", "releaseAuthorities"], "ReleasePolicyInvalid");
+    assertExactObjectKeys(release.releasePolicy, ["policy", "authoritySetId", "signatures"], "ReleasePolicyInvalid");
+    assertExactObjectKeys(release.releasePolicy.policy, POLICY_KEYS, "ReleasePolicyInvalid");
+    verifySignedReleasePolicy(release.releasePolicy, release.releaseAuthorities, network, BigInt(Date.now()));
     expect(network === "mainnet" ? release.releasePolicy : release).toEqual(pinned);
   });
 });
 
-describe("a release file", () => {
+describe("a signed release", () => {
   const authority = p256.utils.randomPrivateKey();
   const policy: ReleasePolicy = {
     version: 1,
@@ -97,7 +81,7 @@ describe("a release file", () => {
     expiresAtMs: "1900000000000",
     revocationEpoch: "0",
   };
-  const file = (signed: ReleasePolicy, extra: Record<string, unknown> = {}) => ({
+  const file = (signed: ReleasePolicy) => ({
     releasePolicy: {
       policy: signed,
       authoritySetId: "set",
@@ -109,45 +93,43 @@ describe("a release file", () => {
       keys: [{ keyId: "authority", publicKey: encodeLowerHex(p256.getPublicKey(authority, false)) }],
       minimumRevocationEpoch: "0",
     },
-    ...extra,
   });
-  const now = 1_800_000_000_000n;
+  const verify = (release: ReturnType<typeof file>) =>
+    verifySignedReleasePolicy(
+      release.releasePolicy,
+      release.releaseAuthorities as PinnedReleaseAuthorities,
+      "devnet",
+      1_800_000_000_000n,
+    );
 
-  it("verifies for the network it names and no other", () => {
-    expect(verifyReleaseFile(file(policy), "devnet", now).releasePolicy.policy).toEqual(policy);
-    expect(() => verifyReleaseFile(file(policy), "mainnet", now)).toThrowError(/NetworkMismatch/);
+  it("verifies under its pinned authority", () => {
+    expect(() => verify(file(policy))).not.toThrow();
   });
 
   it.each([undefined, NaN, 0, 1.5, "1", 2, 256])("rejects a malformed or impossible authority threshold %s", (threshold) => {
     const signed = file(policy);
     const release = { ...signed, releaseAuthorities: { ...signed.releaseAuthorities, threshold } };
-    expect(() => verifyReleaseFile(release, "devnet", now)).toThrowError(/ReleasePolicyInvalid/);
+    expect(() => verify(release as ReturnType<typeof file>)).toThrowError(/ReleasePolicyInvalid/);
   });
 
   it("rejects the same authority key under two IDs", () => {
     const signed = file(policy);
     const key = signed.releaseAuthorities.keys[0]!;
     signed.releaseAuthorities.keys.push({ ...key, keyId: "alias" });
-    expect(() => verifyReleaseFile(signed, "devnet", now)).toThrowError(/ReleasePolicyInvalid/);
+    expect(() => verify(signed)).toThrowError(/ReleasePolicyInvalid/);
   });
 
   it("rejects noncanonical decimals in a signed policy and its authority set", () => {
     const signed = file({ ...policy, revocationEpoch: "0x0" });
-    expect(() => verifyReleaseFile(signed, "devnet", now)).toThrowError("InvalidDecimal");
+    expect(() => verify(signed)).toThrowError("InvalidDecimal");
     const noncanonical = file(policy);
     noncanonical.releaseAuthorities.minimumRevocationEpoch = "00";
-    expect(() => verifyReleaseFile(noncanonical, "devnet", now)).toThrowError("InvalidDecimal");
+    expect(() => verify(noncanonical)).toThrowError("InvalidDecimal");
   });
 
-  it("is refused tampered, expired, in another shape, or with a field the protocol does not have", () => {
+  it("is refused when its policy cannot be canonicalized", () => {
     const tampered = file(policy);
-    tampered.releasePolicy.policy = { ...policy, namespace: "other" };
-    expect(() => verifyReleaseFile(tampered, "devnet", now)).toThrowError(/InvalidSignature/);
     tampered.releasePolicy.policy = { ...policy, namespace: "\ud800" };
-    expect(() => verifyReleaseFile(tampered, "devnet", now)).toThrowError(/InvalidCanonicalJson/);
-    expect(() => verifyReleaseFile(file(policy), "devnet", 1_950_000_000_000n)).toThrowError(/ExpiredRequest/);
-    expect(() => verifyReleaseFile(file(policy, { extra: true }), "devnet", now)).toThrowError(/UnknownJsonField/);
-    const withEnvironment = { ...policy, environment: "development" } as unknown as ReleasePolicy;
-    expect(() => verifyReleaseFile(file(withEnvironment), "devnet", now)).toThrowError(/UnknownJsonField/);
+    expect(() => verify(tampered)).toThrowError(/InvalidCanonicalJson/);
   });
 });

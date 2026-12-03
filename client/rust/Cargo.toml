@@ -38,7 +38,3 @@ spr-keypair.workspace = true
 spr-decryption-wire = { path = "../../wire" }
 x509-cert = { version = "=0.2.5", default-features = false, features = ["pem", "std"] }
 zeroize = { version = "=1.9.0", features = ["zeroize_derive"] }
-
-[[test]]
-name = "hosted_operations"
-path = "tests/hosted_operations.rs"

@@ -33,7 +33,13 @@ import {
   validateGrantForTarget,
   validateGrantIdentity,
 } from "./exchange.js";
-import { batched, checkHexList, ServiceKeys, type DecryptionServiceKeys } from "./keys.js";
+import {
+  batched,
+  checkHexList,
+  ServiceKeys,
+  type DecryptionServiceKeys,
+  type OpenedUtxos,
+} from "./keys.js";
 
 const addressEncoder = getAddressEncoder();
 
@@ -63,12 +69,6 @@ export type DecryptionServiceConfig = {
   readonly nowMs?: () => bigint;
   readonly transport?: DecryptionServiceTransport;
   readonly requestTimeoutMs?: number;
-};
-
-/** Plaintexts in item order, plus the address's nullifier secret. The caller owns `nullifierSecret` and wipes it. */
-type DecryptedUtxos = {
-  readonly plaintexts: readonly Uint8Array[];
-  readonly nullifierSecret: Bytes31;
 };
 
 export type DecryptionService = {
@@ -151,7 +151,7 @@ export function decryptionServiceFromSession(
     items: readonly DecryptItem[],
     signal: AbortSignal,
     grant: ViewGrant | undefined,
-  ): Promise<DecryptedUtxos> {
+  ): Promise<OpenedUtxos> {
     let secret: Bytes31 | undefined;
     try {
       const take = async (batch: readonly DecryptItem[]): Promise<readonly Uint8Array[]> => {
@@ -236,14 +236,13 @@ export function createDecryptionService(
   const network = requireNetwork(config.network);
   const { nowMs, transport, requestTimeoutMs } = config;
   const policyUrl = resolvePolicyUrl(network, config.release, config.policyUrl);
-  const trust = connectionTrust(network, config.release, policyUrl !== undefined);
+  const trust = connectionTrust(network, config.release);
   const effectiveNowMs = network === "devnet" && nowMs !== undefined ? nowMs : undefined;
   const policyStore = createPolicyStore({
     network,
     initialPolicy: trust.initialPolicy,
     releaseAuthorities: trust.releaseAuthorities,
     mainnetTrust: trust.mainnetTrust,
-    requireMainnetTrust: true,
     ...(policyUrl ? { policyUrl } : {}),
     ...(config.policyCacheTtlMs !== undefined ? { cacheTtlMs: config.policyCacheTtlMs } : {}),
     ...(config.policyRefreshCooldownMs !== undefined

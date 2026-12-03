@@ -1,6 +1,3 @@
-//! High-level client (`OperationsClient`), encrypted request/reply exchange,
-//! and owner/grantee key handles (`ServiceKeys`, `Utxo`, `SignViewGrant`).
-
 pub(crate) mod exchange;
 mod keys;
 mod operations;

@@ -20,14 +20,13 @@ mod error;
 #[cfg(feature = "operator")]
 pub mod operator;
 
-pub use attestation::{
+pub use client::{OperationsClient, OperationsConfig, ServiceKeys, SignViewGrant, Utxo};
+pub use connection::{
     DynamicPolicyConfig, DEFAULT_POLICY_CACHE_TTL_MS, DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
 };
-pub use client::{OperationsClient, OperationsConfig, ServiceKeys, SignViewGrant, Utxo};
 pub use connection::{ReqwestTransport, Transport};
 pub use error::{ClientError, OwnerSigner};
 pub use spr_decryption_wire::constants::{
     default_policy_url, DEFAULT_DEVNET_POLICY_URL, DEFAULT_MAINNET_POLICY_URL,
-    DEFAULT_POLICY_CDN_ORIGIN,
 };
 pub use spr_decryption_wire::protocol::ViewGrant;

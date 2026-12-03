@@ -28,7 +28,7 @@ flowchart TB
 Core invariants:
 
 1. **CI is untrusted.** GitHub Actions holds no Turnkey write credentials, operator keys, Quorum shares, or Release Authority keys.
-2. **Operators verify locally before approving.** Each operator runs `cargo xtask` locally to check SLSA provenance (and optionally reproduce `/tvc_app`), verify `ManifestV2` invariants, and diff against the live deployment before approving.
+2. **Operators verify locally before approving.** Each operator runs `cargo xtask review` to check provenance, the `ManifestV2` invariants below, and the diff against the live deployment.
 3. **Turnkey-hosted threshold custody.** Operator identities (`tvc operator create --kind hosted`) and Shamir-split Quorum shares (`tvc keys create-quorum-key --threshold T`) live inside Turnkey HSM/enclave custody. Mainnet enforces `manifestSet.threshold >= 2` and `shareSet.threshold >= 2` across distinct Turnkey wallets with Turnkey consensus policies.
 4. **CDN and edge proxy are untrusted for identity.** The static CDN serves public signed `ReleasePolicy` JSON, and the edge proxy relays encrypted operations + Boot Proofs; wallets verify all signatures, PCRs, manifest approvals, and policy bounds offline against `MainnetTrust`.
 5. **One Turnkey app per network.** Static upstream origins for `devnet` and `mainnet` avoid edge-proxy URL cutovers during routine upgrades.
@@ -48,50 +48,62 @@ See [Lifecycle separation](spec.md#lifecycle-separation) for how image builds, e
 1. Create `N` hosted operators (2-of-3 recommended): `tvc operator create --kind hosted --name decryption-service-<network>-operator-<i> --wallet-name decryption-service-<network>-operator-<i>`. On mainnet, attach separate Turnkey organization consensus policies to each operator wallet.
 2. Create the hosted threshold Quorum key: `tvc keys create-quorum-key --threshold 2 --operator-ids <op1>,<op2>,<op3>`.
 3. Wire those `existingOperatorIds` into `manifestSetParams` and `shareSetParams` (`threshold: 2`, `enableEgress: false`, `dangerousEnableDebugModeDeployments: false`) in `decryption-service/deploy/<network>/decryption-service-<network>.app.json`, and run `tvc app create --config-file ...`.
-4. Record `appId`, `endpoint`, `securityDomainId`, `quorumKeyId`, `quorumThreshold`, and `hostedOperators` in `decryption-service/deploy/release.json`.
+4. Record `appId`, `endpoint`, `securityDomainId`, `quorumKeyId`, `quorumKeyEpoch`, `quorumThreshold`, and `hostedOperators` in `decryption-service/deploy/release.json`.
 
-### Production invariants enforced at stage, review, promote, and rollback
+### Invariants enforced by the release commands
 
-Every mainnet `ManifestV2` verified by `cargo xtask` must satisfy:
+`stage`, `review`, `promote`, and `rollback` each verify the deployment's `ManifestV2` as fetched from Turnkey:
 
-- `app_id`, `organization_id`, and `qos_version` match `decryption-service/deploy/release.json`,
+- `app_id` and `qos_version` match `decryption-service/deploy/release.json`, and `organization_id` is the operator's Turnkey organization,
 - `debug_mode == false`, `delete == false`, and `manifest.pivot.env.is_empty()`,
-- `manifest.pivot.args` matches declarative launch args verbatim,
-- `manifest.pivot.hash == expected_pivot_digest` (verified against SLSA provenance and optionally `--reproduce`),
-- `manifest.namespace.quorum_key == pinned_mainnet_quorum_public_key`,
-- `manifest.manifest_set.threshold >= 2` and `manifest.share_set.threshold >= 2`,
-- `manifest.namespace.nonce >= current_live_nonce` and `>= active_policy.minimum_manifest_nonce`.
+- `manifest.pivot.args` matches the declarative launch args verbatim,
+- the image is a `@sha256:` reference in the configured repository,
+- `manifest.namespace.quorum_key` equals the Quorum public key in the network's `.app.json` (on mainnet also pinned in `MainnetTrust`),
+- on mainnet, `manifest.manifest_set.threshold >= 2` and `manifest.share_set.threshold >= 2`.
 
-Live cutover (`promote` / `rollback`) confirms `READY` status and active-policy compatibility before calling `tvc app set-live-deploy`, then posts an encrypted `PublicKeys` check directly to `POST /v1/decryption/operations` and verifies the App Proof, decrypted response, self-served `ManifestV2`, and AWS Nitro Boot Proof matching the promoted manifest digest.
+`stage` and `review` also require the image tag to name the reviewed commit and `manifest.pivot.hash` to equal the `/tvc_app` SHA-256 measured from the published image (SLSA-verified on mainnet, optionally rebuilt with `--reproduce`). `review` requires `manifest.namespace.nonce >= current_live_nonce` and `>= active_policy.minimumManifestNonce`. `promote` and `rollback` require the active signed policy to accept the deployment's namespace, `manifestSet`, Quorum key, nonce, and QOS `PCR0–3`, then verify the live enclave after cutover.
 
-Devnet uses the same non-debug QOS attestation path in one command (`cargo xtask devnet`) followed by live verification and synthetic `PublicKeys` + `Decrypt` checks. Neither devnet nor mainnet upgrades open PRs or commit release files to git. See [xtask/README.md](../xtask/README.md) for all commands.
+Neither devnet nor mainnet upgrades open PRs or commit release files. The commands are in [xtask/README.md](../xtask/README.md).
+
+## Enclave HTTP server and ingress
+
+The enclave runs its own `hyper` HTTP/1 server (`decryption-service/src/http/mod.rs`), so these limits are ours to keep in step with the Turnkey ingress in front of it:
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Protocol | HTTP/1 only | Turnkey public ingress does not support HTTP/2. |
+| Keep-alive | off (`Connection: close`) | `hyper` closes a connection that sends no request headers for `30 s`, idle keep-alive connections included. Turnkey does not publish the ingress idle timeout, and an ingress that reuses a connection the enclave has just closed returns `502`. |
+| Header read timeout | `30 s` | Bounds connections that never send a request. |
+| Body read timeout | `60 s` | A stalled upload returns `400` and releases its in-flight permit. |
+| Connection lifetime | `120 s` | A peer that never reads its response cannot keep it in memory. |
+| Graceful drain | `10 s` | In-flight requests finish on `SIGTERM` before a replica stops. |
+
+Keep-alive can be turned back on once Turnkey confirms the ingress idle timeout: set the header read timeout above it, since the side that closes idle connections first must be the ingress.
 
 ## Dynamic signed release policy
 
-`MainnetTrust` (`client/sdk/trust/mainnet.json`, compiled into both SDKs) pins the immutable trust root (`network`, `securityDomainId`, `quorumPublicKey`, `turnkeyTrustRootId`, `releaseAuthorities`, and `maximumPolicyLifetimeMs` of 14–30 days). Each SDK also bundles a verified fallback `SignedReleasePolicy` (`client/sdk/releases/mainnet.json`).
+`MainnetTrust` (`client/sdk/trust/mainnet.json`, compiled into both SDKs) pins the immutable trust root: `securityDomainId`, `quorumPublicKey`, `releaseAuthorities` (with `minimumRevocationEpoch`), and `maximumPolicyLifetimeMs` (at most 30 days, enforced by both verifiers). Each SDK also bundles a verified fallback `SignedReleasePolicy` (`client/sdk/releases/mainnet.json`).
 
 Short-lived signed policies are hosted as public HTTPS JSON on the proving-keys CloudFront distribution (`s3://zolana-proving-keys/decryption-policy/` in `helius-labs/zolana-infra`), requiring zero Gatekeeper or router changes:
 
 - Devnet: `https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/devnet.json`
 - Mainnet: `https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/mainnet.json`
 
-Served with `Content-Type: application/json`, `ETag`, CORS `*`, `Cross-Origin-Resource-Policy: cross-origin`, `Cache-Control: public, max-age=300` (or `no-cache` for urgent revocations), and no API key (SDKs never send `x-api-key` to the policy CDN). See [Client verification](spec.md#client-verification) for exact offline verification, monotonicity, expiry, and reactive refresh rules.
+Served with `Content-Type: application/json`, `ETag`, CORS `*`, `Cross-Origin-Resource-Policy: cross-origin`, `Cache-Control: public, max-age=300` (or `no-cache` for urgent revocations; the CloudFront cache policy has `min_ttl = 0` and follows the origin header), and no API key (SDKs never send `x-api-key` to the policy CDN). See [Client verification](spec.md#client-verification) for exact offline verification, monotonicity, expiry, and reactive refresh rules.
 
 ### Threat model
 
 | Threat | Mitigation |
 | --- | --- |
 | Compromised CDN, bucket, or MITM serves forged policy | Rejected offline: requires `>= 2` valid low-S P-256 signatures from pinned `releaseAuthorities` in `MainnetTrust`. |
-| Adversarial CDN or MITM replays an old policy to bypass a `minimumManifestNonce` revocation | Bounded by `maximumPolicyLifetimeMs` (14–30 days), local monotonicity against bundled/seen policy, and shutting down the revoked Turnkey deployment. |
+| Adversarial CDN or MITM replays an old policy to bypass a `minimumManifestNonce` revocation | Bounded by `maximumPolicyLifetimeMs` (at most 30 days), local monotonicity against bundled/seen policy, and shutting down the revoked Turnkey deployment. |
 | Single compromised Release Authority key | Cannot mint a valid policy alone (`threshold >= 2` distinct keys required). |
 | Compromised CI builder or Turnkey deploy API key | Cannot approve a `ManifestV2`, forward Quorum shares, or sign a `ReleasePolicy`. |
 | Missed policy renewal | Monitoring alerts at `< 14d` and `< 7d`; renewal requires one ceremony (`cargo xtask policy`) and a static JSON upload with zero edge-proxy or SDK release. |
 
 ## Zero-downtime QOS runtime upgrade
 
-1. **Publish transition policy:** Sign and upload a `ReleasePolicy` with `allowedQosIdentityPcrs: [old_pcrs, new_pcrs]`. Wait at least one cache TTL (clients also reactively refresh on PCR mismatch).
-2. **Stage, review, and promote enclave:** Update `qosVersion` / `qosIdentityPcrs` in `release.json`, stage and approve the new QOS deployment, and run `promote`. Both old and new replicas verify during cutover.
-3. **Retire old PCRs:** Sign and upload the steady-state policy with `allowedQosIdentityPcrs: [new_pcrs]`.
+A QOS runtime upgrade publishes a transition policy with both the old and new `allowedQosIdentityPcrs`, promotes the new deployment, then retires the old PCRs. The steps are in the [operator runbook](../xtask/README.md#zero-downtime-qos-runtime-upgrade).
 
 ## Disaster recovery and rotation
 

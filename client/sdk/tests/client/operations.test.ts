@@ -1,19 +1,19 @@
 // Covers INV-18 (reply Boot Proof verification) and INV-28 (HTTPS origin enforcement).
 
 import { p256 } from "@noble/curves/p256";
-import { sha256 } from "@noble/hashes/sha256";
 import { address } from "@solana/kit";
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { policySigningDigest } from "../../src/attestation/release-policy.js";
 import { createDecryptionService } from "../../src/client/decryption.js";
 import { qosDecrypt } from "../../src/crypto/qos.js";
-import { MAX_ENCRYPTED_REQUEST_BYTES, TVC_APP_PROOF_SCHEME } from "../../src/wire/constants.js";
+import { TVC_APP_PROOF_SCHEME } from "../../src/wire/constants.js";
 import { canonicalizeJsonValue, decodeLowerHex, encodeLowerHex } from "../../src/wire/encoding.js";
 import type { ReleasePolicy } from "../../src/wire/protocol.js";
 import type { ReleaseTrust } from "../../src/wire/releases.js";
-import { signP256Message, signP256Prehash } from "../support/p256.js";
+import { qosPublic, secret, signP256Message, signP256Prehash } from "../support/p256.js";
 import { fixtureManifestSet } from "../support/manifest-set.js";
+import { MAX_ENCRYPTED_REQUEST_BYTES } from "../support/limits.js";
 
 const verifyBootProofMock = vi.hoisted(() => vi.fn());
 
@@ -23,17 +23,6 @@ vi.mock("../../src/attestation/boot-proof.js", async (importOriginal) => ({
 }));
 
 const owner = address("11111111111111111111111111111111");
-
-function secret(label: string): Uint8Array {
-  return sha256(new TextEncoder().encode(label));
-}
-
-function qosPublic(encryptionSecret: Uint8Array, signingSecret: Uint8Array): string {
-  return encodeLowerHex(Uint8Array.from([
-    ...p256.getPublicKey(encryptionSecret, false),
-    ...p256.getPublicKey(signingSecret, false),
-  ]));
-}
 
 function fixture() {
   const quorumEncryptionSecret = secret("operations-quorum-encryption");

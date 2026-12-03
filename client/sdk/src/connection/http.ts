@@ -1,3 +1,5 @@
+import { concatBytes } from "@noble/hashes/utils";
+
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   MAX_SAFE_INTEGER_BIGINT,
@@ -103,13 +105,7 @@ async function readBoundedBytes(
     // A custom stream may never settle its cancellation promise.
     void reader.cancel().catch(() => undefined);
   }
-  const body = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return body;
+  return concatBytes(...chunks);
 }
 
 /** Cancel a late custom-transport response as well as native fetch. */

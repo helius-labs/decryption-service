@@ -10,11 +10,11 @@ import { awaitWithSignal } from "../../src/connection/http.js";
 import type { DecryptionServiceSession, ServiceTarget } from "../../src/connection/session.js";
 import { qosDecrypt } from "../../src/crypto/qos.js";
 import { decodeLowerHex, encodeLowerHex } from "../../src/wire/encoding.js";
-import { MAX_ENCRYPTED_REQUEST_BYTES } from "../../src/wire/constants.js";
 import { DecryptionServiceError } from "../../src/wire/error.js";
 import * as exchange from "../../src/client/exchange.js";
 import { decryptionServiceFromSession, signViewGrant } from "../../src/client/decryption.js";
 import type { ServiceRequest, ViewGrant } from "../../src/wire/protocol.js";
+import { MAX_ENCRYPTED_REQUEST_BYTES } from "../support/limits.js";
 
 const ownerAddress = address("11111111111111111111111111111111");
 const granteeAddress = address("So11111111111111111111111111111111111111112");
@@ -27,6 +27,7 @@ function fixture() {
     quorumKeyId: "quorum",
     quorumKeyEpoch: "1",
     quorumPublicKey: publicKey + publicKey,
+    allowedOperations: ["ServicePublicKeys", "ServiceDecrypt"],
     maxEncryptedRequestBytes: BigInt(MAX_ENCRYPTED_REQUEST_BYTES),
     maxEncryptedResponseBytes: BigInt(MAX_ENCRYPTED_REQUEST_BYTES),
   };
@@ -75,6 +76,22 @@ it("asks for an address's keys with the Quorum key from the pin", async () => {
     quorum_key_epoch: target.quorumKeyEpoch,
     operation: { type: "PublicKeys", address: owner },
   });
+});
+
+it("refuses an operation the signed policy no longer allows before sending bytes", async () => {
+  const { session, target, fetch } = fixture();
+  const decryptOnly: DecryptionServiceSession = {
+    ...session,
+    currentTarget: async () => ({ ...target, allowedOperations: ["ServiceDecrypt"] }),
+  };
+  await expect(
+    exchange.executeServiceCall(
+      decryptOnly,
+      { type: "PublicKeys", address: ownerAddress },
+      new AbortController().signal,
+    ),
+  ).rejects.toMatchObject({ code: "ReleaseBindingMismatch" });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it("checks the serialized request ceiling before asking for a signature or sending bytes", async () => {

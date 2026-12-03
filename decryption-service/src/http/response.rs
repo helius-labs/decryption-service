@@ -6,7 +6,7 @@ use http::{Response, StatusCode};
 use http_body_util::Full;
 use serde_json::value::RawValue;
 
-use crate::error::{OperationError, PublicError};
+use crate::error::PublicError;
 
 pub(crate) type ResponseBody = Full<Bytes>;
 
@@ -33,10 +33,6 @@ pub(crate) fn error(error: PublicError) -> Response<ResponseBody> {
             .expect("static rate-limited response headers");
     }
     json(status_code(error), body)
-}
-
-pub(crate) fn operation_error(err: OperationError) -> Response<ResponseBody> {
-    error(PublicError::from(err))
 }
 
 /// `200 OK` with `body`, already serialized JSON.

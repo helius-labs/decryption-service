@@ -9,12 +9,13 @@ for (let i = 0; i < 10; i += 1) LOWER_HEX[48 + i] = i;
 for (let i = 0; i < 6; i += 1) LOWER_HEX[97 + i] = 10 + i;
 
 const CANONICAL_DECIMAL_RE = /^(?:0|[1-9]\d*)$/;
+/** Matches `serde_json`'s recursion limit, so both clients reject the same nesting. */
+const MAX_JSON_DEPTH = 128;
 
-export function encodeLowerHex(bytes: Uint8Array): string {
-  return bytesToHex(bytes);
-}
+export { equalBytes as bytesEqual } from "@noble/curves/abstract/utils";
+export { bytesToHex as encodeLowerHex };
 
-/** Single-pass lowercase-only hex decoder with no re-encoding copy. */
+/** Lowercase only: uppercase hex is not canonical on the wire. */
 export function decodeLowerHex(input: string): Uint8Array {
   if (typeof input !== "string" || (input.length & 1) !== 0) {
     throw new DecryptionServiceError("InvalidHex");
@@ -37,13 +38,6 @@ export function requireHex(input: string, length?: number): Uint8Array {
   const decoded = decodeLowerHex(input);
   if (length !== undefined && decoded.length !== length) throw new DecryptionServiceError("InvalidHex");
   return decoded;
-}
-
-export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
-  return diff === 0;
 }
 
 export function encodeDecimalU64(value: bigint): string {
@@ -90,18 +84,14 @@ export function canonicalizeJsonValue(value: unknown): string {
   throw new DecryptionServiceError("InvalidCanonicalJson");
 }
 
-export function isRfc8785(input: string): boolean {
-  try {
-    return canonicalizeJsonValue(JSON.parse(input) as unknown) === input;
-  } catch {
-    return false;
-  }
-}
-
-function assertNoDuplicateJsonKeys(text: string): void {
+function assertNoDuplicateJsonKeysOrDeepNesting(text: string): void {
   const ast = parseJsonAst(text, { mode: "json", ranges: false, tokens: false });
+  let depth = 0;
   traverse(ast, {
     enter(node) {
+      if (node.type !== "Object" && node.type !== "Array") return;
+      depth += 1;
+      if (depth >= MAX_JSON_DEPTH) throw new DecryptionServiceError("InvalidCanonicalJson");
       if (node.type !== "Object") return;
       const seen = new Set<string>();
       for (const member of (node as ObjectNode).members) {
@@ -110,11 +100,15 @@ function assertNoDuplicateJsonKeys(text: string): void {
         seen.add(key);
       }
     },
+    exit(node) {
+      if (node.type === "Object" || node.type === "Array") depth -= 1;
+    },
   });
 }
 
 /**
- * Parses JSON, rejecting duplicate keys and trailing data. When `exactKeys` is
+ * Parses JSON, rejecting duplicate keys, trailing data, and nesting deeper than
+ * `MAX_JSON_DEPTH` (including input deep enough to overflow the parser's stack). When `exactKeys` is
  * given, the top-level object must carry exactly those keys, mirroring serde's
  * `deny_unknown_fields` plus its required-field checks on the Rust side.
  */
@@ -122,7 +116,7 @@ export function parseStrictJson<T>(text: string, exactKeys?: readonly string[]):
   let value: unknown;
   try {
     value = JSON.parse(text) as unknown;
-    assertNoDuplicateJsonKeys(text);
+    assertNoDuplicateJsonKeysOrDeepNesting(text);
   } catch (error) {
     if (error instanceof DecryptionServiceError) throw error;
     throw new DecryptionServiceError("InvalidCanonicalJson");

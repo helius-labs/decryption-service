@@ -281,17 +281,6 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
         }),
     );
 
-    let health = r#"{"status":"Healthy"}"#;
-    insert(
-        "http-skeleton.json",
-        json!({
-            "id": "http-skeleton",
-            "health_status": 200,
-            "health_body": health,
-            "health_has_release_id": health.contains("fixture-devnet"),
-        }),
-    );
-
     insert(
         "digests.json",
         json!({
@@ -302,8 +291,9 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
 
     insert(
         "signed-release-policy.json",
-        signed_release_policy_fixture(quorum)?,
+        signed_release_policy_fixture(quorum.clone())?,
     );
+    insert("policy-store.json", policy_store_fixture(quorum)?);
 
     let page_inner = page_inner_json()?;
     insert(
@@ -324,37 +314,153 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
     Ok(files)
 }
 
-fn signed_release_policy_fixture(quorum: Vec<u8>) -> Result<Value, TvcError> {
-    let authority_sks = [
-        sha256_label("decryption-service-test-release-authority-1"),
-        sha256_label("decryption-service-test-release-authority-2"),
-        sha256_label("decryption-service-test-release-authority-3"),
-    ];
-    let policy = sample_policy(quorum);
-    let authorities = PinnedReleaseAuthorities {
+fn release_authority_secret(index: usize) -> [u8; 32] {
+    sha256_label(&format!(
+        "decryption-service-test-release-authority-{index}"
+    ))
+}
+
+fn fixture_authorities() -> PinnedReleaseAuthorities {
+    PinnedReleaseAuthorities {
         authority_set_id: "dev-release-1".to_owned(),
         threshold: 1,
         minimum_revocation_epoch: 0,
-        keys: authority_sks
-            .iter()
-            .enumerate()
-            .map(|(i, sk)| ReleaseAuthorityKey {
-                key_id: format!("release-{}", i + 1),
-                public_key: authority_public(sk),
+        keys: (1..=3)
+            .map(|i| ReleaseAuthorityKey {
+                key_id: format!("release-{i}"),
+                public_key: authority_public(&release_authority_secret(i)),
             })
             .collect(),
+    }
+}
+
+fn sign_fixture_policy(policy: ReleasePolicy) -> Result<SignedReleasePolicy, TvcError> {
+    let signature = sign_release_policy(&policy, &release_authority_secret(1))?.to_vec();
+    Ok(SignedReleasePolicy {
+        policy,
+        authority_set_id: "dev-release-1".to_owned(),
+        signatures: vec![ReleaseAuthoritySignature {
+            key_id: "release-1".to_owned(),
+            signature,
+        }],
+    })
+}
+
+/// Policy-store scenarios both clients replay: what the store serves, or the code it fails
+/// with, after each CDN response, and how many fetches it has made by then. A `cdn` of
+/// `null` is a step the store must answer from cache.
+fn policy_store_fixture(quorum: Vec<u8>) -> Result<Value, TvcError> {
+    const T0: u64 = 1_700_000_000_000;
+    const DAY: u64 = 86_400_000;
+    const TTL: u64 = 300_000;
+    const FRESH: u64 = T0 + 5_000;
+    const EXPIRED: u64 = T0 + DAY + 1;
+
+    let authorities = fixture_authorities();
+    let base = ReleasePolicy {
+        revocation_epoch: 2,
+        minimum_manifest_nonce: 5,
+        valid_from_ms: T0,
+        expires_at_ms: T0 + DAY,
+        ..sample_policy(quorum)
     };
-    let sign = |candidate: ReleasePolicy| -> Result<SignedReleasePolicy, TvcError> {
-        let sig = sign_release_policy(&candidate, &authority_sks[0])?;
-        Ok(SignedReleasePolicy {
-            policy: candidate,
-            authority_set_id: authorities.authority_set_id.clone(),
-            signatures: vec![ReleaseAuthoritySignature {
-                key_id: "release-1".to_owned(),
-                signature: sig.to_vec(),
-            }],
-        })
+    let renewed = ReleasePolicy {
+        valid_from_ms: T0 + 1_000,
+        expires_at_ms: T0 + DAY + 1_000,
+        ..base.clone()
     };
+    let lower_epoch = ReleasePolicy {
+        revocation_epoch: 1,
+        ..renewed.clone()
+    };
+    let lower_nonce = ReleasePolicy {
+        minimum_manifest_nonce: 4,
+        ..renewed.clone()
+    };
+    let older_valid_from = ReleasePolicy {
+        valid_from_ms: T0 - 1,
+        expires_at_ms: T0 + DAY - 1,
+        ..base.clone()
+    };
+    let mut forged = sign_fixture_policy(renewed.clone())?;
+    forged.signatures[0].signature[0] ^= 1;
+    assert_eq!(
+        verify_signed_release_policy(&forged, &authorities, Network::Devnet, FRESH)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSignature
+    );
+
+    let step = |now: u64, cdn: Value, expect: Value, fetches: u64| json!({"now_ms": now.to_string(), "cdn": cdn, "expect": expect, "fetches": fetches});
+    let policy = |name: &str| json!({ "policy": name });
+    let status = |code: u16| json!({ "status": code });
+    let error = |code: ErrorCode| json!({"error": code.as_str()});
+
+    Ok(json!({
+        "id": "policy-store",
+        "network": Network::Devnet,
+        "authorities": authorities,
+        "cache_ttl_ms": TTL,
+        "policies": {
+            "base": sign_fixture_policy(base)?,
+            "renewed": sign_fixture_policy(renewed)?,
+            "lower_epoch": sign_fixture_policy(lower_epoch)?,
+            "lower_nonce": sign_fixture_policy(lower_nonce)?,
+            "older_valid_from": sign_fixture_policy(older_valid_from)?,
+            "forged": forged,
+        },
+        "scenarios": [
+            {
+                "name": "adopts a renewed policy and serves it from cache for the TTL",
+                "initial": "base",
+                "steps": [
+                    step(FRESH, policy("renewed"), policy("renewed"), 1),
+                    step(FRESH + TTL - 1, Value::Null, policy("renewed"), 1),
+                    step(FRESH + TTL, policy("renewed"), policy("renewed"), 2),
+                ],
+            },
+            {
+                "name": "keeps the cached policy when a refresh is rejected or fails, retrying once per TTL",
+                "initial": "base",
+                "steps": [
+                    step(FRESH, policy("lower_epoch"), policy("base"), 1),
+                    step(FRESH, Value::Null, policy("base"), 1),
+                    step(FRESH + TTL, policy("lower_nonce"), policy("base"), 2),
+                    step(FRESH + 2 * TTL, policy("older_valid_from"), policy("base"), 3),
+                    step(FRESH + 3 * TTL, policy("forged"), policy("base"), 4),
+                    step(FRESH + 4 * TTL, status(404), policy("base"), 5),
+                    step(FRESH + 5 * TTL, status(503), policy("base"), 6),
+                    step(FRESH + 6 * TTL, status(429), policy("base"), 7),
+                ],
+            },
+            {
+                "name": "fails closed once the cached policy expires, until a valid refresh lands",
+                "initial": "base",
+                "steps": [
+                    step(EXPIRED, status(503), error(ErrorCode::ExpiredRequest), 1),
+                    step(EXPIRED, status(429), error(ErrorCode::ExpiredRequest), 2),
+                    step(EXPIRED, policy("lower_epoch"), error(ErrorCode::ReleasePolicyInvalid), 3),
+                    step(EXPIRED, status(404), error(ErrorCode::DiscoveryUntrusted), 4),
+                    step(EXPIRED, policy("renewed"), policy("renewed"), 5),
+                ],
+            },
+            {
+                "name": "pins the first verified policy when none is bundled",
+                "initial": null,
+                "steps": [
+                    step(FRESH, status(404), error(ErrorCode::DiscoveryUntrusted), 1),
+                    step(FRESH, policy("base"), policy("base"), 2),
+                    step(FRESH + 1, Value::Null, policy("base"), 2),
+                ],
+            },
+        ],
+    }))
+}
+
+fn signed_release_policy_fixture(quorum: Vec<u8>) -> Result<Value, TvcError> {
+    let policy = sample_policy(quorum);
+    let authorities = fixture_authorities();
+    let sign = sign_fixture_policy;
     let reject = |s: &SignedReleasePolicy, a: &PinnedReleaseAuthorities, net: Network, now: u64| {
         verify_signed_release_policy(s, a, net, now)
             .expect_err("the case is refused")

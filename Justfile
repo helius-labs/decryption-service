@@ -1,5 +1,4 @@
 set dotenv-load
-set positional-arguments
 
 pnpm := "npx --yes pnpm@9.15.0"
 

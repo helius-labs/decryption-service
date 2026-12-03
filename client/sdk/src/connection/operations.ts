@@ -6,16 +6,13 @@ import {
   QOS_ENVELOPE_OVERHEAD,
   QOS_P256_PUBLIC_LEN,
   RAW_P256_SIGNATURE_LEN,
-  SHA256_LEN,
   TVC_APP_PROOF_KEYS,
   TVC_APP_PROOF_SCHEME,
 } from "../wire/constants.js";
 import {
   assertExactObjectKeys,
-  bytesEqual,
   canonicalizeJsonValue,
   encodeLowerHex,
-  isRfc8785,
   parseCanonicalJson,
   parseStrictJson,
   requireHex,
@@ -58,7 +55,7 @@ const OPERATION_PROOF_KEYS = [
   "operation",
 ] as const;
 
-export type EncryptedRequestWire = {
+type EncryptedRequestWire = {
   readonly version: number;
   readonly quorum_key_id: string;
   readonly quorum_key_epoch: string;
@@ -107,19 +104,14 @@ export async function sendOperation(
     readonly endpoint: URL;
     readonly apiKey: string;
   },
-  request: EncryptedRequestWire | string,
+  body: string,
   transport: DecryptionServiceTransport,
   maxAnswerBytes: bigint,
   signal?: AbortSignal,
 ): Promise<{ response: EncryptedResponse; bootProof: BootProofWire }> {
-  const url = endpointUrl(target.endpoint, "/v1/decryption/operations");
-  const body = typeof request === "string" ? request : canonicalizeJsonValue(request);
-  if (!target.apiKey.trim()) {
-    throw new DecryptionServiceError("InvalidServiceConfig");
-  }
   const response = await fetchWithSignal(
     transport,
-    url,
+    endpointUrl(target.endpoint, "/v1/decryption/operations"),
     {
       method: "POST",
       redirect: "error",
@@ -177,14 +169,6 @@ export function checkSignedRequestByteSize(target: ServiceTarget, signedInnerByt
   checkRequestSize(target, wrapperBytes + 2 * (signedInnerBytes + QOS_ENVELOPE_OVERHEAD));
 }
 
-/**
- * Refuses a request too large to send before anyone signs it, so a caller can
- * split the batch. `signed` is the request with its signature at full width.
- */
-export function checkSignedRequestSize(target: ServiceTarget, signed: object): void {
-  checkSignedRequestByteSize(target, te.encode(canonicalizeJsonValue(signed)).length);
-}
-
 async function verifyOperationProof(
   session: DecryptionServiceSession,
   exchange: Exchange,
@@ -228,12 +212,18 @@ async function verifyOperationProof(
   }
 }
 
-async function sealedExchangePlaintext(
+/**
+ * Encrypts the request to the Quorum key, sends it, and opens the answer once
+ * its App Proof and Boot Proof authenticate this request and its result. The
+ * reply must be canonical JSON carrying exactly `exactKeys`.
+ */
+export async function sealedExchangeJson<T>(
   session: DecryptionServiceSession,
   target: ServiceTarget,
   exchange: Exchange,
+  exactKeys: readonly string[],
   signal?: AbortSignal,
-): Promise<string> {
+): Promise<T> {
   signal?.throwIfAborted();
   const quorum = parseQosP256Public(
     requireHex(target.quorumPublicKey, QOS_P256_PUBLIC_LEN),
@@ -254,13 +244,7 @@ async function sealedExchangePlaintext(
     maxResponseBytes * 2n + RESPONSE_ENVELOPE_SLACK,
     signal,
   );
-  if (
-    response.version !== API_VERSION ||
-    !bytesEqual(
-      requireHex(response.request_id, SHA256_LEN),
-      requireHex(exchange.request.request_id, SHA256_LEN),
-    )
-  ) {
+  if (response.version !== API_VERSION || response.request_id !== exchange.request.request_id) {
     throw new DecryptionServiceError("ReleaseBindingMismatch");
   }
   if (
@@ -270,42 +254,12 @@ async function sealedExchangePlaintext(
     throw new DecryptionServiceError("ResponseTooLarge");
   }
   const encryptedResult = requireHex(response.encrypted_result);
-  if (BigInt(encryptedResult.length) > maxResponseBytes) {
-    throw new DecryptionServiceError("ResponseTooLarge");
-  }
   await verifyOperationProof(session, exchange, response, encryptedResult, bootProof, signal);
+  let plaintext: string;
   try {
-    return td.decode(qosDecrypt(exchange.responseSecret, encryptedResult));
+    plaintext = td.decode(qosDecrypt(exchange.responseSecret, encryptedResult));
   } catch {
     throw new DecryptionServiceError("InvalidEncryptedEnvelope");
   }
-}
-
-/**
- * Encrypts the request to the Quorum key, sends it, and opens the answer once
- * its App Proof and Boot Proof authenticate this request and its result.
- */
-export async function sealedExchange(
-  session: DecryptionServiceSession,
-  target: ServiceTarget,
-  exchange: Exchange,
-  signal?: AbortSignal,
-): Promise<string> {
-  const plaintext = await sealedExchangePlaintext(session, target, exchange, signal);
-  if (!isRfc8785(plaintext)) throw new DecryptionServiceError("InvalidCanonicalJson");
-  return plaintext;
-}
-
-/**
- * Same as {@link sealedExchange}, parsing and validating the canonical JSON reply in one pass.
- */
-export async function sealedExchangeJson<T>(
-  session: DecryptionServiceSession,
-  target: ServiceTarget,
-  exchange: Exchange,
-  exactKeys: readonly string[],
-  signal?: AbortSignal,
-): Promise<T> {
-  const plaintext = await sealedExchangePlaintext(session, target, exchange, signal);
   return parseCanonicalJson<T>(plaintext, exactKeys);
 }

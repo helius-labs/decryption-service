@@ -28,6 +28,10 @@ use crate::http::response::ResponseBody;
 use crate::ops;
 
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounds how long a request may hold its in-flight permit while its body trickles in.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounds a whole connection, so a peer that never reads its response cannot pin it in memory.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_JSON: &[u8] = br#"{"status":"Healthy"}"#;
@@ -73,10 +77,10 @@ where
     B: HttpBody,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
-    match Limited::new(body, limit).collect().await {
-        Ok(collected) => Ok(collected.to_bytes()),
-        Err(err) if err.is::<LengthLimitError>() => Err(PublicError::RequestTooLarge),
-        Err(_) => Err(PublicError::InvalidRequest),
+    match tokio::time::timeout(BODY_READ_TIMEOUT, Limited::new(body, limit).collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(err)) if err.is::<LengthLimitError>() => Err(PublicError::RequestTooLarge),
+        Ok(Err(_)) | Err(_) => Err(PublicError::InvalidRequest),
     }
 }
 
@@ -89,22 +93,19 @@ where
     B: HttpBody,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
-    if !has_json_content_type(headers) {
-        return response::error(PublicError::InvalidRequest);
-    }
     let Some(boot_proof) = service.boot_proof.clone() else {
         return response::error(PublicError::Unavailable);
     };
+    if !has_json_content_type(headers) {
+        return response::error(PublicError::InvalidRequest);
+    }
     let Ok(project_id) = extract_project_id(headers) else {
         return response::error(PublicError::InvalidRequest);
     };
     let Some(permit) = service.limits.try_acquire(project_id) else {
         return response::error(PublicError::RateLimited);
     };
-    let Ok(body_limit) = usize::try_from(MAX_ENCRYPTED_REQUEST_BYTES) else {
-        return response::error(PublicError::Unavailable);
-    };
-    let body = match read_body_limited(body, body_limit).await {
+    let body = match read_body_limited(body, MAX_ENCRYPTED_REQUEST_BYTES as usize).await {
         Ok(bytes) => bytes,
         Err(err) => return response::error(err),
     };
@@ -117,7 +118,7 @@ where
             Ok(encrypted) => {
                 response::ok_no_store(response::compose_operated(&encrypted, &boot_proof))
             }
-            Err(error) => response::operation_error(error),
+            Err(error) => response::error(error.into()),
         }
     })
     .await
@@ -129,7 +130,7 @@ fn has_json_content_type(headers: &HeaderMap) -> bool {
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim() == "application/json")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
 }
 
 /// Serves HTTP/1 until SIGINT or SIGTERM, refreshing the NSM clock anchor
@@ -150,9 +151,13 @@ pub async fn serve(listener: tokio::net::TcpListener, service: Service) -> io::R
     });
 
     let mut http1 = http1::Builder::new();
+    // hyper also applies the header timeout to idle keep-alive connections, and closing a
+    // connection the ingress is about to reuse costs that request a 502. One connection per
+    // request avoids the race whatever the ingress idle window is.
     http1
         .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_READ_TIMEOUT);
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .keep_alive(false);
     let graceful = GracefulShutdown::new();
 
     let mut shutdown = std::pin::pin!(shutdown_signal());
@@ -180,9 +185,7 @@ pub async fn serve(listener: tokio::net::TcpListener, service: Service) -> io::R
                     }),
                 );
                 let conn = graceful.watch(conn);
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
+                tokio::spawn(tokio::time::timeout(CONNECTION_TIMEOUT, conn));
             }
         }
     }

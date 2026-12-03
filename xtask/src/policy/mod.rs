@@ -1,5 +1,3 @@
-//! Dynamic signed release-policy loading, compatibility gates, and offline signing ceremony.
-
 mod ceremony;
 mod commands;
 mod store;

@@ -1,5 +1,3 @@
-//! Turnkey `tvc` CLI deployment descriptors, status parsing, approvals, and share provisioning.
-
 use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -63,7 +61,7 @@ pub(crate) fn expected_pivot_args(release: &ReleaseContext<'_>, release_id: &str
         "--port",
         &port,
         "--network",
-        release.network().as_str(),
+        release.network.as_str(),
         "--security-domain-id",
         &spr_decryption_wire::encoding::encode_lower_hex(&release.app.security_domain_id),
         "--release-id",

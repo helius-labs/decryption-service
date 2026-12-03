@@ -12,8 +12,8 @@ Senders can encrypt Solana Privacy Rings (SPR) UTXOs to any on-curve Solana addr
 | `spr-decryption-wire` | `wire/` | Shared wire structs, JCS/hex codecs, QOS P-256 envelope helpers, release-policy verification, and test vectors. |
 | `spr-decryption-client` | `client/rust/` | Rust client (`attestation/` Nitro, manifest, & dynamic policy store, `connection/` HTTP & session transport, `client/` `OperationsClient` & `ServiceKeys`, `error.rs`). |
 | `@heliuslabs/spr-decryption-service` | `client/sdk/` | TypeScript client matching the Rust client's verification and wire contracts. |
-| `xtask` | `xtask/` | Operator release CLI (`cli.rs`, `config.rs`, `deploy/`, `policy/`, `tools.rs`) and fixture tooling. |
-| Examples | `examples/{rust,typescript,turnkey}/` | Loopback and localnet send/claim/sweep examples. |
+| `xtask` | `xtask/` | Operator release and policy-ceremony CLI. |
+| Examples | `examples/{rust,typescript,turnkey}/` | Hosted-devnet address, open and nullifier-secret examples. |
 
 ## Glossary
 
@@ -42,11 +42,7 @@ Senders can encrypt Solana Privacy Rings (SPR) UTXOs to any on-curve Solana addr
 2. **Encrypt UTXO.** The sender encrypts the SPR UTXO (`asset_id`, `amount`, `blinding`, and optional ring/app data) using an ephemeral X25519 secret and the returned `viewing_public_key`.
 3. **Publish transfer.** The sender submits the SPP transfer on chain with `owner_tag = address`, binding `address` and `nullifier_public_key` into the UTXO commitment (`owner_hash`), alongside the ciphertext, ephemeral X25519 public key, salt, and slot index.
 
-#### Properties
-
-1. **Deterministic and cacheable.** `PublicKeys(address)` depends only on `(Quorum seed, address)`. Senders can cache the returned public keys across transfers.
-2. **On-curve Ed25519 only.** The enclave rejects off-curve addresses (including PDAs) and small-order keys.
-3. **Viewing secret isolation.** `PublicKeys` returns only public keys; the viewing private key never leaves the enclave.
+`PublicKeys(address)` depends only on `(Quorum seed, address)`, so senders can cache the returned public keys across transfers.
 
 ### Claim and sweep
 
@@ -61,7 +57,6 @@ Senders can encrypt Solana Privacy Rings (SPR) UTXOs to any on-curve Solana addr
 1. **Atomic batch.** If any item or check fails, the enclave returns `400 InvalidRequest` with no partial plaintext.
 2. **Nullifier-only fetch.** An empty `items` array uses the same authorization and returns `nullifier_secret` with empty `plaintexts`.
 3. **One signature per page.** The SDK splits batches on the policy body cap (typically `UTXOS_PER_SIGNATURE = 1,000` UTXOs per indexer page) before signing.
-4. **Owner-gated spend.** Replaying a sealed `Decrypt` request re-seals only to the original signed response key; spending on chain still requires the owner's Solana transaction signature.
 
 ### View grant
 
@@ -69,17 +64,7 @@ Senders can encrypt Solana Privacy Rings (SPR) UTXOs to any on-curve Solana addr
 2. **Delegate decrypt.** The grantee attaches `grant` to a `Decrypt` request with `signer = grantee` and signs the request digest (which covers `grant`, including the owner's signature).
 3. **Enclave check.** The enclave verifies the grantee signature, checks `now` against its NSM-anchored monotonic clock, verifies the owner's grant signature and bindings, and opens the owner's UTXOs.
 
-#### Properties
-
-1. **Stateless.** The enclave stores no grants; window expiry (`<= 30 min`) is the only revocation mechanism.
-2. **Whole-address scope.** A grant names no specific UTXOs; the grantee may decrypt any UTXO of `owner` and may pass empty `items` to read `nullifier_secret`.
-3. **Post-expiry secret retention.** `Decrypt` returns `nullifier_secret`; the grantee retains it after the window closes and can link spends of known UTXOs, but cannot sign Solana spend transactions for `owner`.
-
-### Upgrade and policy rotation
-
-1. **Enclave code upgrade.** Operators verify a reproducible image and `ManifestV2`, approve the manifest and forward Quorum shares onto the existing Turnkey app, and promote it live. Clients require no policy ceremony or SDK update.
-2. **Policy ceremony.** Release authorities sign a new `ReleasePolicy` (`>= 2` signatures) and upload it to the static CDN to renew `expiresAtMs`, raise `minimumManifestNonce`, rotate `manifestSet`, or roll out a QOS runtime upgrade via 2 `allowedQosIdentityPcrs` entries.
-3. **Trust-root rotation.** Changing the Quorum key, security domain, AWS Nitro root CA, or release authority set requires an SDK release.
+A grant names no specific UTXOs: the grantee may decrypt any UTXO of `owner` and may pass empty `items` to read `nullifier_secret`. Grants cannot be revoked, and the grantee keeps `nullifier_secret` after expiry (see [Limitations](#limitations) 3 and 4).
 
 ## Service Specification
 
@@ -95,25 +80,6 @@ flowchart LR
 ```
 
 Public hosts are `https://devnet.helius-rpc.com` and `https://mainnet.helius-rpc.com`. Callers authenticate to the edge proxy with `x-api-key` (or `api-key` query parameter). The edge proxy authenticates, meters, rate-limits, strips any client-supplied `x-helius-project-id`, and injects the caller's project ID (`forwardProjectId: true`). The enclave is firewalled behind Turnkey ingress.
-
-### Constants and Limits
-
-| Constant | Value | Scope |
-| --- | --- | --- |
-| `API_VERSION` | `1` | Wire envelope, request, response, policy |
-| `MAX_ENCRYPTED_REQUEST_BYTES` | `10 MiB` (`10,485,760 B`) | HTTP body cap on `/v1/decryption/operations` |
-| `MAX_ENCRYPTED_RESPONSE_BYTES` | `10 MiB` (`10,485,760 B`) | Max `encrypted_result` binary size |
-| `MAX_RELEASE_POLICY_BYTES` | `64 KiB` (`65,536 B`) | Max CDN policy response size |
-| `MAX_VIEW_GRANT_MS` | `30 min` (`1,800,000 ms`) | Max `expiry_ms - not_before_ms` span |
-| `DEFAULT_MAX_IN_FLIGHT` | `256` | Global concurrent POST requests per replica |
-| `DEFAULT_MAX_IN_FLIGHT_PER_PROJECT` | `16` | Concurrent POST requests per `x-helius-project-id` per replica |
-| `NSM_REFRESH_INTERVAL` | `60 s` | Background `/dev/nsm` clock anchor refresh period |
-| `NSM_MAX_STALENESS` | `5 min` (`300 s`) | Max elapsed time since last NSM anchor before `ViewGrant` returns `503` |
-| `MAX_CLOCK_SKEW_MS` | `60 s` (`60,000 ms`) | Max forward skew tolerated on Nitro attestation `timestamp` |
-| `MAX_ALLOWED_QOS_IDENTITY_PCRS` | `2` | Max `PCR0–3` tuples allowed simultaneously in one `ReleasePolicy` |
-| `MIN_MAINNET_THRESHOLD` | `2` | Minimum threshold for mainnet `releaseAuthorities`, `manifestSet`, `shareSet` |
-| `DEFAULT_POLICY_CACHE_TTL_MS` | `5 min` (`300,000 ms`) | Client policy cache TTL (matches CDN `max-age=300`) |
-| `DEFAULT_POLICY_REFRESH_COOLDOWN_MS` | `10 s` (`10,000 ms`) | Minimum interval between client reactive refreshes on Boot Proof mismatch |
 
 ### Types
 
@@ -256,16 +222,16 @@ All `GET` routes reject non-empty bodies (`413`). Unknown paths return `404`; wr
 1. A self-attested Boot Proof MUST be loaded (`503` if absent on any unattested `Service::new` instance).
 2. `Content-Type` media type MUST be `application/json` (`400`).
 3. If `x-helius-project-id` is present, there MUST be at most one header value of length `1..=64` containing only ASCII alphanumeric characters or `-` (`400`).
-4. Acquire a permit from `InFlightLimiter` (`global < 256`, and `by_project[id] < 16` when project ID is present) before reading the body (`429` with `Retry-After: 1` and `Cache-Control: no-store`). The permit MUST be held inside `spawn_blocking` until execution finishes, even if the caller disconnects.
-5. Body size MUST be `<= MAX_ENCRYPTED_REQUEST_BYTES` (`413`).
+4. Acquire a permit from `InFlightLimiter` (per replica: `global < 256`, and `by_project[id] < 16` when project ID is present) before reading the body (`429` with `Retry-After: 1` and `Cache-Control: no-store`). The permit MUST be held inside `spawn_blocking` until execution finishes, even if the caller disconnects.
+5. Body size MUST be `<= MAX_ENCRYPTED_REQUEST_BYTES` (`10 MiB`, else `413`) and the body MUST arrive within `60 s` (`400`), so a stalled upload cannot hold its permit. The whole connection is closed after `120 s`.
 6. Body MUST be valid UTF-8 strict JSON decoding to `EncryptedRequest` with `version == 1`, `quorum_key_id == release.quorum_key_id`, and `quorum_key_epoch == release.quorum_key_epoch` (`400`).
-7. Decrypt `ciphertext` with the enclave's Quorum encryption private key, validate UTF-8 and RFC 8785 canonical JSON in one pass, compute `request_digest` (with `operation.signature` and null `grant` removed), and parse `ServiceRequest` (`400`).
+7. Decrypt `ciphertext` with the enclave's Quorum encryption private key, validate UTF-8 and RFC 8785 canonical JSON in one pass, compute `request_digest` (with `operation.signature` removed; an absent `grant` MUST be omitted, since `"grant":null` is not canonical), and parse `ServiceRequest` (`400`).
 8. Inner `ServiceRequest` MUST match `version == 1`, `quorum_key_id`, and `quorum_key_epoch`, and `client_response_public_key` MUST parse as an uncompressed SEC1 P-256 point (`400`).
 
 **Operation 1a: `PublicKeys`**
 
 - *Checks:* `address` MUST decode as a valid on-curve Ed25519 public key and MUST NOT be a weak/small-order point (`400`).
-- *Processing:* Derive `(viewing, nullifier)` from `(master_seed, address)` and return `viewing_public_key` (`33 B`) and `nullifier_public_key` (`32 B`).
+- *Processing:* Derive `(viewing, nullifier)` from `(service_seed, address)` and return `viewing_public_key` (`33 B`) and `nullifier_public_key` (`32 B`).
 
 **Operation 1b: `Decrypt`**
 
@@ -273,20 +239,20 @@ All `GET` routes reject non-empty bodies (`413`). Unknown paths return `404`; wr
   1. `signer` MUST be a valid non-weak on-curve Ed25519 key, and `signature` MUST verify strictly (`verify_strict`, canonical S) over the Solana off-chain message v0 (`domain = SHA256("TSPP/decryption-service/decrypt/v1")`, `payload = "TSPP/decryption-service/decrypt/v1/<network>/<hex request_digest>"`) (`400`).
   2. If `grant` is absent, target owner is `signer`.
   3. If `grant` is present:
-     - Read `now_ms` from the enclave's NSM-anchored clock (`503` if stale `> 5 min` or unreadable).
+     - Read `now_ms` from the enclave's NSM-anchored clock (`503` if stale or unreadable; see [Boot invariants](#boot-invariants)).
      - `grant.owner` and `grant.grantee` MUST be valid non-weak on-curve Ed25519 keys, with `grant.grantee == signer` and `grant.owner != grant.grantee` (`400`).
      - `grant.network`, `grant.quorum_key_id`, and `grant.quorum_key_epoch` MUST match this replica (`400`).
-     - `0 < expiry_ms - not_before_ms <= MAX_VIEW_GRANT_MS` and `not_before_ms <= now_ms < expiry_ms` (`400`).
+     - `0 < expiry_ms - not_before_ms <= MAX_VIEW_GRANT_MS` (`30 min`) and `not_before_ms <= now_ms < expiry_ms` (`400`).
      - `grant.signature` MUST verify strictly under `grant.owner` over the off-chain message v0 (`domain = SHA256("TSPP/decryption-service/view-grant/v1")`, `payload = "TSPP/decryption-service/view-grant/v1/<hex view_grant_digest>"`) (`400`).
      - Target owner is `grant.owner`.
   4. For every item in `items`: `ephemeral_viewing_public_key` MUST be a valid 33-byte tagged X25519 key (rejecting all-zero shared secrets), `salt` MUST be 16 bytes, `kdf == HkdfSha256Ctr`, `slot_index` MUST fit in `u32` (and MUST be `0` for `RingDeposit`) (`400`).
-- *Processing:* Derive `(viewing, nullifier)` from `(master_seed, target_owner)`, open all `items` in order (wiping already-opened plaintexts if a later item fails), and assemble `ServiceResult::Decrypt { nullifier_secret, plaintexts }`.
+- *Processing:* Derive `(viewing, nullifier)` from `(service_seed, target_owner)`, open all `items` in order (wiping already-opened plaintexts if a later item fails), and assemble `ServiceResult::Decrypt { nullifier_secret, plaintexts }`.
 
 **Response sealing (both operations)**
 
 1. JCS-serialize `ServiceResult` into a zeroizing buffer and seal to `client_response_public_key` as a QOS P-256 AES-256-GCM frame.
-2. Require `encrypted_result.len() <= MAX_ENCRYPTED_RESPONSE_BYTES` (`503`).
-3. Build `OperationProofPayload` (`request_id`, `request_digest`, `result_digest`, `operation`), sign its JCS bytes with the replica's Ephemeral signing key (normalized to low-S P-256), and return `{"response": <EncryptedResponse>, "bootProof": <BootProof>}`.
+2. Require `encrypted_result.len() <= MAX_ENCRYPTED_RESPONSE_BYTES` (`10 MiB`, else `503`).
+3. Build `OperationProofPayload` (`request_id`, `request_digest`, `result_digest`, `operation`), sign its JCS bytes with the replica's Ephemeral signing key (normalized to low-S P-256), and return the response body above.
 
 **Error mapping (`PublicError`)**
 
@@ -297,9 +263,9 @@ Errors are intentionally generic and MUST NOT reveal key or wallet existence.
 | `400` | `InvalidRequest` | Bad content type, malformed JSON/JCS, unknown fields, invalid signature/grant/item, bad `x-helius-project-id`. |
 | `404` | `NotFound` | Unknown path. |
 | `405` | `MethodNotAllowed` | Unsupported HTTP method on a known path. |
-| `413` | `RequestTooLarge` | Body exceeds route limit (`10 MiB` ops, `0 B` GET). |
-| `429` | `RateLimited` | Global (`256`) or per-project (`16`) in-flight limit reached. Sets `Retry-After: 1`, `Cache-Control: no-store`. |
-| `503` | `Unavailable` | Missing Boot Proof on hosted route, stale NSM clock (`> 5 min`), response `> 10 MiB`, or internal crypto failure. |
+| `413` | `RequestTooLarge` | Body exceeds the route limit (any body on `GET`). |
+| `429` | `RateLimited` | Global or per-project in-flight limit reached (admission check 4). |
+| `503` | `Unavailable` | Missing Boot Proof, stale NSM clock, oversized response, or internal crypto failure. |
 
 ### Key Derivation and UTXO Cipher
 
@@ -329,11 +295,12 @@ Clients MUST complete all three verification stages before decrypting `encrypted
 
 #### 1. Release policy and monotonicity
 
-1. Fetch `SignedReleasePolicy` from the static HTTPS policy URL (no redirects, `<= 64 KiB`, strict timeout, MUST NOT send `x-api-key`). On transient fetch failure, reuse `best` only while `now <= best.expiresAtMs`; fail closed once expired.
+1. Fetch `SignedReleasePolicy` from the static HTTPS policy URL (no redirects, `<= 64 KiB`, strict timeout, MUST NOT send `x-api-key`). If the fetch fails or the fetched policy is rejected, reuse `best` only while `now <= best.expiresAtMs`, and retry after the cache TTL (default `5 min`, matching the CDN `max-age=300`); fail closed once expired.
 2. Verify offline against pinned `MainnetTrust`:
-   - `version == 1`, `network == "mainnet"`, `securityDomainId`, `quorumPublicKey`, and `turnkeyTrustRootId == "aws-nitro-root-g1"` match `MainnetTrust`.
+   - `version == 1`, `network == "mainnet"`, `turnkeyTrustRootId == "aws-nitro-root-g1"`, and `securityDomainId` and `quorumPublicKey` match `MainnetTrust`.
    - `allowedQosIdentityPcrs` contains `1..=2` distinct well-formed 48-byte `PCR0–3` tuples.
-   - `validFromMs > 0`, `validFromMs <= now <= expiresAtMs`, and `0 < expiresAtMs - validFromMs <= maximumPolicyLifetimeMs`.
+   - `manifestSet.threshold >= 2`.
+   - `validFromMs > 0`, `validFromMs <= now <= expiresAtMs`, and `0 < expiresAtMs - validFromMs <= maximumPolicyLifetimeMs`, where `maximumPolicyLifetimeMs` is at most 30 days.
    - `revocationEpoch >= releaseAuthorities.minimumRevocationEpoch`.
    - At least `releaseAuthorities.threshold` (`>= 2`) distinct valid low-S P-256 signatures from `releaseAuthorities.keys` over `H("SPR_DECRYPTION_SERVICE_RELEASE_POLICY_V1", JCS(policy))`.
 3. Enforce monotonicity against `best` (initialized from the bundled fallback policy): reject any policy with `revocationEpoch < best.revocationEpoch` or `minimumManifestNonce < best.minimumManifestNonce`. Equal tuples with a later `expiresAtMs` replace `best`.
@@ -345,9 +312,9 @@ Clients MUST complete all three verification stages before decrypting `encrypted
 3. Find a single entry `matched_pcrs` in `policy.allowedQosIdentityPcrs` matching `manifest.enclave.pcr0..3`. If `manifestSet` or `PCR0–3` fails against a cached policy, perform at most one rate-limited refresh (cooldown `10 s`) from the policy CDN and re-verify before failing.
 4. Compute `manifest_digest = canonical_json_hash(manifest)`.
 5. Decode `awsAttestationDocB64` as a COSE_Sign1 structure (`alg = ES384`) carrying a Nitro CBOR document (`digest == "SHA384"`, non-empty `module_id`, `nonce` absent/null, `timestamp > 0`, 32 PCRs of 48 bytes each).
-6. Require `attestation.timestamp <= now + MAX_CLOCK_SKEW_MS`.
+6. Require `attestation.timestamp <= now + MAX_CLOCK_SKEW_MS` (`60 s`).
 7. Verify `attestation.user_data == manifest_digest`, `attestation.public_key == boot.ephemeralPublicKey == tvc_app_proof.public_key` (`130 B`), `attestation.pcrs[0..3] == matched_pcrs` (the same tuple matched in step 3), and `attestation.pcrs[17] == live_manifest_pcr(manifest_digest, ephemeral_public_key)` (`qos-live-manifest-pcr-commitment-v1`).
-8. Verify the COSE_Sign1 ES384 signature under the leaf certificate and validate the X.509 certificate chain up to the compiled-in AWS Nitro root CA (`SHA-256: 641a0321...79bb5b`) at both `attestation.timestamp` and `now`.
+8. Verify the COSE_Sign1 ES384 signature under the leaf certificate and validate the X.509 certificate chain up to the compiled-in AWS Nitro root CA (`SHA-256: 641a0321...79bb5b`) with the leaf and intermediates checked at `attestation.timestamp` and the root at `now`.
 
 #### 3. App Proof and decryption
 
@@ -363,7 +330,7 @@ QuorumOS extracts `/tvc_app` from an OCI image, verifies operator approvals, ext
 
 1. `/qos.manifest` decodes as `ManifestV2` and meets its `manifest_set` approval threshold.
 2. `manifest.namespace.quorum_key` equals the loaded Quorum public key.
-3. `manifest.pivot.debug_mode == false`, `manifest.pivot.env` is empty, and `argv` (`--network`, `--security-domain-id`, `--release-id`, `--quorum-key-id`, `--quorum-key-epoch`) equals `manifest.pivot.args` verbatim.
+3. `manifest.pivot.debug_mode == false`, `manifest.pivot.env` is empty, and `argv` (`--host`, `--port`, `--network`, `--security-domain-id`, `--release-id`, `--quorum-key-id`, `--quorum-key-epoch`) equals `manifest.pivot.args` verbatim.
 4. `/dev/nsm` returns a valid Boot Proof attestation document whose `user_data == canonical_json_hash(manifest)`, `public_key == ephemeral_public_key`, `nonce` is absent, and `timestamp > 0`.
 
 The enclave pre-serializes that Boot Proof once for the lifetime of the replica, derives and caches `service_seed` once, and anchors its monotonic clock (`Instant`) to the NSM attestation timestamp, refreshing every `60 s` (3 samples, keeping shortest RTT `<= 1 s`) and failing closed (`503`) for `ViewGrant` requests if refreshes stall past `5 min`.
@@ -411,13 +378,13 @@ See [docs/deployment.md](deployment.md) for the full deployment design and [xtas
 
 1. **Quorum seed custody.** Compromise of the Quorum seed (or an operator-approved malicious enclave image) exposes all historical and future UTXOs encrypted under that Quorum key. Loss of the Quorum seed permanently locks all unswept UTXOs.
 2. **Quorum key rotation.** Rotating the Quorum key changes derived viewing and nullifier keys for every Solana address; the prior enclave must remain available until recipients sweep existing UTXOs.
-3. **No view-grant revocation.** Grants are stateless and expire solely by wall time (`<= 30 min`); an issued grant cannot be revoked early.
+3. **No view-grant revocation.** The enclave stores no grants. They expire solely by wall time, and an issued grant cannot be revoked early.
 4. **Permanent `nullifier_secret` disclosure to grantees.** `Decrypt` returns `nullifier_secret`, so a grantee keeps it after the grant expires and can link spends of known UTXOs for that address. Spending on chain still requires the owner's Solana signature.
 5. **Prover trust at sweep.** Sweeping a service UTXO reveals `nullifier_secret` to the prover inside the transaction witness.
 6. **Ed25519 owners only.** Only on-curve, non-small-order Ed25519 keys are supported; PDAs cannot authorize `Decrypt`.
 7. **Non-expiring direct owner signatures.** A direct owner `Decrypt` signature has no expiry field; replaying the sealed request hits the enclave and re-seals only to the response key committed in the signed request.
 8. **Unauthenticated UTXO cipher.** SPR UTXO encryption uses AES-256-CTR without an authentication tag. Wallets MUST recompute the UTXO commitment after decryption; encrypted memos outside the commitment are unauthenticated.
-9. **No server-side item cap.** Batch size is bounded only by `MAX_ENCRYPTED_REQUEST_BYTES` (`10 MiB`), not item count; Gatekeeper cannot inspect inner operation type or item count inside the encrypted request envelope (only outer `Content-Length`), though `OperationKind` is visible in `tvc_app_proof.proof_payload` on the response.
-10. **NSM clock dependency.** `ViewGrant` authorization fails closed (`503`) if background `/dev/nsm` clock refreshes stall for more than `5 min`.
-11. **CDN policy freeze window.** An adversarial CDN or MITM can replay an unexpired signed policy up to `maximumPolicyLifetimeMs` (14–30 days); emergency binary revocation therefore requires shutting down or replacing the revoked Turnkey deployment in addition to raising `minimumManifestNonce`.
-12. **TVC public ingress constraints.** Turnkey public ingress supports HTTP/1 only (no HTTP/2) and enforces per-source-IP ingress rate limits unless Gatekeeper egress IPs are allowlisted.
+9. **No server-side item cap.** Batch size is bounded only by `MAX_ENCRYPTED_REQUEST_BYTES`, not item count; Gatekeeper cannot inspect inner operation type or item count inside the encrypted request envelope (only outer `Content-Length`), though `OperationKind` is visible in `tvc_app_proof.proof_payload` on the response.
+10. **NSM clock dependency.** `ViewGrant` authorization fails closed (`503`) while the `/dev/nsm` clock anchor is stale (see [Boot invariants](#boot-invariants)).
+11. **CDN policy freeze window.** An adversarial CDN or MITM can replay an unexpired signed policy up to `maximumPolicyLifetimeMs` (at most 30 days); emergency binary revocation therefore requires shutting down or replacing the revoked Turnkey deployment in addition to raising `minimumManifestNonce`.
+12. **TVC public ingress constraints.** Turnkey public ingress supports HTTP/1 only (no HTTP/2), so the enclave serves HTTP/1 with one request per connection (see [Enclave HTTP server and ingress](deployment.md#enclave-http-server-and-ingress)), and enforces per-source-IP ingress rate limits unless Gatekeeper egress IPs are allowlisted.

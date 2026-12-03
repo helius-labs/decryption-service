@@ -18,7 +18,6 @@ async function main(): Promise<void> {
   }
   const serviceKeys = await service.keys(recipient);
   let keys: Awaited<ReturnType<typeof localWalletKeys>> | undefined;
-  let ownKeys: typeof keys;
   let spendKeys: Awaited<ReturnType<typeof serviceSpendKeys>> | undefined;
   try {
     keys = await localWalletKeys(sender, zolana.proofService);
@@ -54,25 +53,21 @@ async function main(): Promise<void> {
     });
     expectBalance("receive", received.balance(SOL_MINT), AMOUNT, 1);
 
-    ownKeys = sender.address === recipient.address
-      ? keys
-      : await localWalletKeys(recipient, zolana.proofService);
     spendKeys = await serviceSpendKeys(serviceKeys, zolana.proofService);
     const sweep = await buildTransferTransaction({
       client: zolana,
       wallet: received,
       keys: spendKeys,
       feePayer: sender.address,
-      recipient: ownKeys.address(),
+      recipient: keys.address(),
       amount: AMOUNT,
     });
-    const sweepSend = sender.address === recipient.address ? send : sendAndConfirmFactory(zolana, sender, recipient);
-    const sweepTx = await sweepSend(sweep);
-    const own = new Wallet({ identity: ownKeys.address() });
+    const sweepTx = await send(sweep);
+    const own = new Wallet({ identity: keys.address() });
     await syncWallet({
       client: zolana,
       wallet: own,
-      keys: ownKeys,
+      keys,
       config: { requireSlot: sweepTx.slot },
     });
     expectBalance("sweep", own.balance(SOL_MINT), AMOUNT, 1);
@@ -80,7 +75,6 @@ async function main(): Promise<void> {
   } finally {
     spendKeys?.destroy();
     serviceKeys.destroy();
-    if (ownKeys !== keys) ownKeys?.destroy();
     keys?.destroy();
   }
 }

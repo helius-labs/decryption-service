@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::constants::{
     API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_ALLOWED_QOS_IDENTITY_PCRS, MAX_IDENTIFIER_LEN,
-    MAX_SAFE_INTEGER, MIN_MAINNET_THRESHOLD, QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN,
-    RELEASE_POLICY_DOMAIN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN, SHA384_LEN,
+    MAX_MAINNET_POLICY_LIFETIME_MS, MAX_SAFE_INTEGER, MIN_MAINNET_THRESHOLD, QOS_P256_PUBLIC_LEN,
+    RAW_P256_SIGNATURE_LEN, RELEASE_POLICY_DOMAIN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN, SHA384_LEN,
 };
 use crate::crypto::{parse_uncompressed_sec1, sign_p256_prehash, verify_p256_prehash};
 use crate::encoding::{decimal_u64, hex, jcs_domain_hash, to_canonical_value};
@@ -154,7 +154,7 @@ impl MainnetTrust {
         }
         if !is_valid_quorum_public_key(&self.quorum_public_key)
             || self.maximum_policy_lifetime_ms == 0
-            || self.maximum_policy_lifetime_ms > MAX_SAFE_INTEGER
+            || self.maximum_policy_lifetime_ms > MAX_MAINNET_POLICY_LIFETIME_MS
         {
             return Err(TvcError::new(ErrorCode::ReleasePolicyInvalid));
         }
@@ -171,6 +171,7 @@ impl MainnetTrust {
         if policy.security_domain_id != self.security_domain_id
             || policy.quorum_public_key != self.quorum_public_key
             || !allowed_pcrs_are_valid(&policy.allowed_qos_identity_pcrs)
+            || policy.manifest_set.threshold < u32::from(MIN_MAINNET_THRESHOLD)
             || policy.valid_from_ms == 0
             || policy.expires_at_ms > MAX_SAFE_INTEGER
         {
@@ -267,10 +268,6 @@ fn verify_signed_release_policy_inner(
             return Err(TvcError::new(ErrorCode::ExpiredRequest));
         }
     }
-    if signed.signatures.is_empty() {
-        return Err(TvcError::new(ErrorCode::ReleasePolicyInvalid));
-    }
-
     let mut by_id = HashMap::new();
     let mut public_keys = HashSet::new();
     for key in &authorities.keys {
@@ -357,7 +354,6 @@ fn manifest_set_is_pinned(set: &ManifestSetPolicy, namespace: &str) -> bool {
     if namespace.is_empty()
         || namespace.len() > MAX_IDENTIFIER_LEN
         || set.threshold == 0
-        || set.members.is_empty()
         || set.threshold as usize > set.members.len()
     {
         return false;

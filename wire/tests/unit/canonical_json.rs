@@ -1,8 +1,6 @@
 //! Canonical hex JSON encoding tests for wire requests and decrypted results (INV-11).
 
-use crate::encoding::{
-    jcs_serialize, parse_canonical_json, parse_strict_json, parse_strict_struct,
-};
+use crate::encoding::{jcs_serialize, parse_strict_json, parse_strict_struct};
 use crate::error::ErrorCode;
 use crate::protocol::{
     parse_canonical_operation_proof_payload, parse_canonical_service_request,
@@ -189,10 +187,6 @@ fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
         let streamed = String::from_utf8(buf).unwrap();
         assert_eq!(streamed, jcs_serialize(&result).unwrap());
         assert_eq!(parse_canonical_service_result(&streamed).unwrap(), result);
-        assert_eq!(
-            parse_canonical_json::<ServiceResult>(&streamed).unwrap(),
-            result
-        );
     }
 }
 

@@ -4,9 +4,9 @@ use sha2::{Digest, Sha256};
 
 use crate::encoding::{encode_lower_hex, jcs_serialize};
 use crate::protocol::{
-    accept_view_grant_window, decrypt_message, parse_service_request, service_request_digest,
-    DecryptItem, DecryptLabel, KdfMode, Network, ServiceOperation, ServiceRequest,
-    MAX_VIEW_GRANT_MS,
+    accept_view_grant_window, decrypt_message, parse_canonical_service_request,
+    service_request_digest, DecryptItem, DecryptLabel, KdfMode, Network, ServiceOperation,
+    ServiceRequest, MAX_VIEW_GRANT_MS,
 };
 
 fn request(operation: ServiceOperation) -> ServiceRequest {
@@ -97,8 +97,8 @@ fn a_request_parses_strictly() {
         address: "11111111111111111111111111111111".to_owned(),
     });
     let json = jcs_serialize(&request).unwrap();
-    assert_eq!(parse_service_request(&json).unwrap(), request);
-    assert!(parse_service_request(&json.replacen('{', r#"{"extra":1,"#, 1)).is_err());
+    assert_eq!(parse_canonical_service_request(&json).unwrap().0, request);
+    assert!(parse_canonical_service_request(&json.replacen('{', r#"{"extra":1,"#, 1)).is_err());
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn decrypt_items_reject_prerelease_fields() {
     let request = request(decrypt([0; 64], 0));
     let mut wire = serde_json::to_value(&request).unwrap();
     wire["operation"]["items"][0]["viewing_public_key"] = serde_json::json!("04".repeat(33));
-    assert!(parse_service_request(&wire.to_string()).is_err());
+    assert!(parse_canonical_service_request(&wire.to_string()).is_err());
 }
 
 #[test]
@@ -130,8 +130,8 @@ fn a_decrypt_item_names_its_kdf() {
         .as_object_mut()
         .unwrap()
         .remove("kdf");
-    assert!(parse_service_request(&missing.to_string()).is_err());
+    assert!(parse_canonical_service_request(&missing.to_string()).is_err());
     let mut unknown = serde_json::to_value(&request).unwrap();
     unknown["operation"]["items"][0]["kdf"] = serde_json::json!("PoseidonCtr");
-    assert!(parse_service_request(&unknown.to_string()).is_err());
+    assert!(parse_canonical_service_request(&unknown.to_string()).is_err());
 }

@@ -2,6 +2,7 @@ import { gcm } from "@noble/ciphers/aes";
 import { p256 } from "@noble/curves/p256";
 import { hmac } from "@noble/hashes/hmac";
 import { sha512 } from "@noble/hashes/sha512";
+import { concatBytes } from "@noble/hashes/utils";
 import {
   AES_GCM_NONCE_LEN,
   AES_GCM_TAG_LEN,
@@ -46,12 +47,7 @@ function cipherKey(
   receiverPublic: Uint8Array,
   sharedSecret: Uint8Array,
 ): Uint8Array {
-  const preImage = new Uint8Array(
-    ephemeralPublic.length + receiverPublic.length + sharedSecret.length,
-  );
-  preImage.set(ephemeralPublic, 0);
-  preImage.set(receiverPublic, ephemeralPublic.length);
-  preImage.set(sharedSecret, ephemeralPublic.length + receiverPublic.length);
+  const preImage = concatBytes(ephemeralPublic, receiverPublic, sharedSecret);
   try {
     const mac = hmac(sha512, preImage, QOS_ENCRYPTION_HMAC_BYTES);
     try {
@@ -65,12 +61,12 @@ function cipherKey(
 }
 
 function aad(ephemeralPublic: Uint8Array, receiverPublic: Uint8Array): Uint8Array {
-  const out = new Uint8Array(ephemeralPublic.length + receiverPublic.length + 2);
-  out.set(ephemeralPublic, 0);
-  out[ephemeralPublic.length] = ephemeralPublic.length;
-  out.set(receiverPublic, ephemeralPublic.length + 1);
-  out[out.length - 1] = receiverPublic.length;
-  return out;
+  return concatBytes(
+    ephemeralPublic,
+    Uint8Array.of(ephemeralPublic.length),
+    receiverPublic,
+    Uint8Array.of(receiverPublic.length),
+  );
 }
 
 function encodeQosEnvelope(

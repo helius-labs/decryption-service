@@ -4,6 +4,7 @@ import {
   DEFAULT_POLICY_CACHE_TTL_MS,
   DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
   MAX_RELEASE_POLICY_BYTES,
+  POLICY_FETCH_TIMEOUT_MS,
 } from "../wire/constants.js";
 import {
   assertExactObjectKeys,
@@ -24,7 +25,6 @@ import {
   checkPolicyMonotonicity,
   policySigningDigest,
   verifySignedReleasePolicy,
-  verifySignedReleasePolicyIgnoringExpiry,
 } from "../attestation/release-policy.js";
 import {
   awaitWithSignal,
@@ -59,12 +59,12 @@ const MANIFEST_SET_KEYS = ["threshold", "members"] as const;
 const MANIFEST_SET_MEMBER_KEYS = ["alias", "publicKey"] as const;
 const SIGNATURE_KEYS = ["keyId", "signature"] as const;
 
-export type PolicyStoreConfig = {
+type PolicyStoreConfig = {
   readonly network: Network;
   readonly initialPolicy: SignedReleasePolicy | null;
   readonly releaseAuthorities: PinnedReleaseAuthorities;
   readonly mainnetTrust: MainnetTrust | null;
-  readonly requireMainnetTrust?: boolean;
+  /** Already checked by `requireHttpsPolicyUrl`. */
   readonly policyUrl?: URL;
   readonly cacheTtlMs?: number;
   readonly refreshCooldownMs?: number;
@@ -78,17 +78,11 @@ export function defaultPolicyUrl(network: Network): URL {
   return new URL(valid === "devnet" ? DEFAULT_DEVNET_POLICY_URL : DEFAULT_MAINNET_POLICY_URL);
 }
 
-/** Validates a static CDN policy URL: HTTPS only, non-empty host, no credentials or fragment. */
+/** Validates a static CDN policy URL: HTTPS only, no credentials or fragment. */
 export function requireHttpsPolicyUrl(input: URL): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(input);
-  } catch {
-    throw new DecryptionServiceError("InvalidServiceConfig");
-  }
+  const parsed = new URL(input);
   if (
     parsed.protocol !== "https:" ||
-    parsed.host === "" ||
     parsed.username !== "" ||
     parsed.password !== "" ||
     parsed.hash !== ""
@@ -99,7 +93,7 @@ export function requireHttpsPolicyUrl(input: URL): URL {
 }
 
 /** Parses an untrusted CDN policy body with strict object-key checks at every nested level. */
-export function parseSignedReleasePolicy(text: string): SignedReleasePolicy {
+function parseSignedReleasePolicy(text: string): SignedReleasePolicy {
   const signed = parseStrictJson<SignedReleasePolicy>(text, SIGNED_RELEASE_POLICY_KEYS);
   assertExactObjectKeys(signed.policy, RELEASE_POLICY_KEYS, "ReleasePolicyInvalid");
   assertExactObjectKeys(signed.policy.manifestSet, MANIFEST_SET_KEYS, "ReleasePolicyInvalid");
@@ -146,10 +140,9 @@ export type VerifiedPolicyEntry = {
  */
 export type PolicyStore = {
   readonly nowMs: () => bigint;
-  requireCurrent(now?: bigint): SignedReleasePolicy;
-  requireCurrentWithDigest(now?: bigint): VerifiedPolicyEntry;
+  /** The verified policy, or `ExpiredRequest` when `now` is outside its window. */
+  requireCurrentWithDigest(now: bigint): VerifiedPolicyEntry;
   getCurrentPolicy(signal?: AbortSignal): Promise<SignedReleasePolicy>;
-  tryReactiveRefresh(signal?: AbortSignal): Promise<SignedReleasePolicy | null>;
   tryReactiveRefreshWithDigest(signal?: AbortSignal): Promise<VerifiedPolicyEntry | null>;
 };
 
@@ -157,7 +150,7 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
   const { network, releaseAuthorities, mainnetTrust } = config;
   const nowMs = config.nowMs ?? (() => BigInt(Date.now()));
   const transport = config.transport ?? createDefaultTransport();
-  const policyUrl = config.policyUrl ? requireHttpsPolicyUrl(config.policyUrl) : undefined;
+  const { policyUrl } = config;
   const rawCacheTtlMs = config.cacheTtlMs ?? DEFAULT_POLICY_CACHE_TTL_MS;
   const rawRefreshCooldownMs = config.refreshCooldownMs ?? DEFAULT_POLICY_REFRESH_COOLDOWN_MS;
 
@@ -171,9 +164,6 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
   }
   const cacheTtlMs = BigInt(rawCacheTtlMs);
   const refreshCooldownMs = BigInt(rawRefreshCooldownMs);
-  if (config.requireMainnetTrust && network === "mainnet" && !mainnetTrust) {
-    throw new DecryptionServiceError("ReleaseNotPinned", "mainnet trust anchors are unavailable");
-  }
   if (!config.initialPolicy && !policyUrl) {
     throw new DecryptionServiceError("ReleaseNotPinned", `no policy or policyUrl configured for ${network}`);
   }
@@ -187,13 +177,9 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
     if (mainnetTrust) {
       bindMainnetRelease(initial, mainnetTrust);
     }
-    if (policyUrl) {
-      // Authenticate the bundled fallback as the monotonicity baseline even if its
-      // validity window has elapsed, so the first CDN fetch can replace it cleanly.
-      verifySignedReleasePolicyIgnoringExpiry(initial, releaseAuthorities, network);
-    } else {
-      verifySignedReleasePolicy(initial, releaseAuthorities, network, nowMs());
-    }
+    // With a policy URL, authenticate the bundled fallback as the monotonicity baseline even
+    // if its validity window has elapsed, so the first CDN fetch can replace it cleanly.
+    verifySignedReleasePolicy(initial, releaseAuthorities, network, policyUrl ? null : nowMs());
     best = { signed: initial, digestHex: encodeLowerHex(policySigningDigest(initial.policy)) };
   }
 
@@ -227,11 +213,10 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
     }
     const text = await readBoundedText(response, MAX_RELEASE_POLICY_BYTES, signal);
     const fetched = parseSignedReleasePolicy(text);
-    const now = nowMs();
     if (mainnetTrust) {
       bindMainnetRelease(fetched, mainnetTrust);
     }
-    verifySignedReleasePolicy(fetched, releaseAuthorities, network, now);
+    verifySignedReleasePolicy(fetched, releaseAuthorities, network, nowMs());
     if (best) {
       checkPolicyMonotonicity(best.signed.policy, fetched.policy);
     }
@@ -244,6 +229,10 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
     try {
       if (!pendingFetch) {
         const controller = new AbortController();
+        const timer = setTimeout(
+          () => controller.abort(new DOMException("policy fetch timed out", "TimeoutError")),
+          POLICY_FETCH_TIMEOUT_MS,
+        );
         const current: Flight = {
           controller,
           users: 0,
@@ -252,19 +241,15 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
               controller.signal.throwIfAborted();
               const fetched = await fetchAndVerifyPolicy(controller.signal);
               controller.signal.throwIfAborted();
-              // Re-check monotonicity against any concurrent update before committing.
-              if (best) {
-                checkPolicyMonotonicity(best.signed.policy, fetched.policy);
-              }
-              const cloned = structuredClone(fetched);
               best = {
-                signed: cloned,
-                digestHex: encodeLowerHex(policySigningDigest(cloned.policy)),
+                signed: fetched,
+                digestHex: encodeLowerHex(policySigningDigest(fetched.policy)),
               };
               lastFetchMs = nowMs();
               return best;
             })
             .finally(() => {
+              clearTimeout(timer);
               if (pendingFetch === current) pendingFetch = null;
             }),
         };
@@ -281,14 +266,14 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
     }
   }
 
-  function isStale(now = nowMs()): boolean {
+  function isStale(now: bigint): boolean {
     if (!policyUrl) return false;
     if (!best || !isWithinWindow(best.signed.policy, now)) return true;
     if (lastFetchMs === null) return true;
     return now - lastFetchMs >= cacheTtlMs;
   }
 
-  function requireCurrentWithDigest(now = nowMs()): VerifiedPolicyEntry {
+  function requireCurrentWithDigest(now: bigint): VerifiedPolicyEntry {
     if (!best) {
       throw new DecryptionServiceError("ReleaseNotPinned");
     }
@@ -323,9 +308,6 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
   return {
     nowMs,
     requireCurrentWithDigest,
-    requireCurrent(now = nowMs()): SignedReleasePolicy {
-      return requireCurrentWithDigest(now).signed;
-    },
 
     async getCurrentPolicy(signal?: AbortSignal): Promise<SignedReleasePolicy> {
       signal?.throwIfAborted();
@@ -334,14 +316,17 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
         try {
           return (await runSingleFlightFetch(signal)).signed;
         } catch (error) {
-          if (isTransientFetchError(error, signal)) {
-            const checkNow = nowMs();
-            if (best && isWithinWindow(best.signed.policy, checkNow)) {
-              return best.signed;
-            }
-            if (best) {
-              throw new DecryptionServiceError("ExpiredRequest");
-            }
+          if (signal?.aborted) throw error;
+          // A rejected or unreachable refresh never displaces a verified policy: keep
+          // serving `best` until it expires, then fail closed. Recording the attempt
+          // retries a broken CDN once per TTL, not per call.
+          const checkNow = nowMs();
+          if (best && isWithinWindow(best.signed.policy, checkNow)) {
+            lastFetchMs = checkNow;
+            return best.signed;
+          }
+          if (best && isTransientFetchError(error, signal)) {
+            throw new DecryptionServiceError("ExpiredRequest");
           }
           throw error;
         }
@@ -350,9 +335,5 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
     },
 
     tryReactiveRefreshWithDigest,
-    async tryReactiveRefresh(signal?: AbortSignal): Promise<SignedReleasePolicy | null> {
-      const updated = await tryReactiveRefreshWithDigest(signal);
-      return updated ? updated.signed : null;
-    },
   };
 }

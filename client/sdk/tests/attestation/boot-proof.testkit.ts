@@ -1,21 +1,15 @@
 // Synthetic AWS Nitro attestation builders shared by the Boot Proof tests.
 // Excluded from the published build; imported only by *.test.ts.
 import { p256 } from "@noble/curves/p256";
-import { sha256 } from "@noble/hashes/sha256";
 import { encode as encodeCbor } from "cborg";
-import { TVC_APP_PROOF_SCHEME } from "../../src/wire/constants.js";
-import { canonicalizeJsonValue, encodeLowerHex } from "../../src/wire/encoding.js";
+import { encodeLowerHex } from "../../src/wire/encoding.js";
 import type { CborValue } from "../../src/attestation/cbor.js";
 import type { BootProofWire } from "../../src/attestation/turnkey.js";
 import { computeQosLiveManifestCommitmentPcr } from "../../src/attestation/boot-proof.js";
-import { signP256Message } from "../support/p256.js";
+import { secret } from "../support/p256.js";
 
 export const NOW_MS = 1_750_000_000_000n;
 const ATTESTATION_TIMESTAMP = 1_749_999_990_000;
-
-export function label(text: string): Uint8Array {
-  return sha256(new TextEncoder().encode(text));
-}
 
 export function pcr(fill: number): Uint8Array {
   return new Uint8Array(48).fill(fill);
@@ -28,9 +22,9 @@ export const EXPECTED_PCRS = {
   3: encodeLowerHex(pcr(0x77)),
 } as const;
 
-export const MANIFEST_DIGEST = label("boot-proof-manifest");
-const ENCRYPTION_SECRET = label("boot-proof-encryption");
-const SIGNING_SECRET = label("boot-proof-signing");
+export const MANIFEST_DIGEST = secret("boot-proof-manifest");
+const ENCRYPTION_SECRET = secret("boot-proof-encryption");
+const SIGNING_SECRET = secret("boot-proof-signing");
 const EPHEMERAL_PUBLIC_KEY = Uint8Array.from([
   ...p256.getPublicKey(ENCRYPTION_SECRET, false),
   ...p256.getPublicKey(SIGNING_SECRET, false),
@@ -60,8 +54,8 @@ export function bootProof(overrides: AttestationOverrides = {}): BootProofWire {
     ["digest", "SHA384"],
     ["timestamp", ATTESTATION_TIMESTAMP],
     ["pcrs", attestationPcrs(overrides)],
-    ["certificate", label("leaf-certificate")],
-    ["cabundle", [label("root-certificate")]],
+    ["certificate", secret("leaf-certificate")],
+    ["cabundle", [secret("root-certificate")]],
     ["public_key", EPHEMERAL_PUBLIC_KEY],
     ["user_data", MANIFEST_DIGEST],
     ["nonce", null],
@@ -83,23 +77,4 @@ export function bootProof(overrides: AttestationOverrides = {}): BootProofWire {
   };
 }
 
-export function appProof(): {
-  readonly scheme: string;
-  readonly publicKey: string;
-  readonly proofPayload: string;
-  readonly signature: string;
-} {
-  const proofPayload = canonicalizeJsonValue({
-    type: "spr.decryption_service.v1",
-    version: 1,
-    challenge: encodeLowerHex(label("challenge")),
-  });
-  return {
-    scheme: TVC_APP_PROOF_SCHEME,
-    publicKey: encodeLowerHex(EPHEMERAL_PUBLIC_KEY),
-    proofPayload,
-    signature: encodeLowerHex(
-      signP256Message(SIGNING_SECRET, new TextEncoder().encode(proofPayload)),
-    ),
-  };
-}
+export const EPHEMERAL_PUBLIC_KEY_HEX = encodeLowerHex(EPHEMERAL_PUBLIC_KEY);

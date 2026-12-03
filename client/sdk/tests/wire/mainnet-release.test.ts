@@ -4,12 +4,12 @@ import { p256 } from "@noble/curves/p256";
 import { describe, expect, it } from "vitest";
 
 import { policySigningDigest, verifySignedReleasePolicy } from "../../src/attestation/release-policy.js";
-import { MAX_ENCRYPTED_REQUEST_BYTES } from "../../src/wire/constants.js";
 import { encodeLowerHex } from "../../src/wire/encoding.js";
 import type { ReleasePolicy, SignedReleasePolicy } from "../../src/wire/protocol.js";
 import { bindMainnetRelease, connectionTrust, type MainnetTrust } from "../../src/wire/releases.js";
 import { fixtureManifestSet } from "../support/manifest-set.js";
 import { signP256Prehash } from "../support/p256.js";
+import { MAX_ENCRYPTED_REQUEST_BYTES } from "../support/limits.js";
 
 const now = 1_800_000_000_000n;
 const secrets = [new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)];
@@ -50,8 +50,8 @@ function signed(value = policy): SignedReleasePolicy {
 }
 
 function verify(signedPolicy: SignedReleasePolicy, anchors = trust, time = now) {
-  const pinned = bindMainnetRelease(signedPolicy, anchors);
-  verifySignedReleasePolicy(pinned.releasePolicy, pinned.releaseAuthorities, "mainnet", time);
+  bindMainnetRelease(signedPolicy, anchors);
+  verifySignedReleasePolicy(signedPolicy, anchors.releaseAuthorities, "mainnet", time);
 }
 
 describe("mainnet pins", () => {
@@ -69,6 +69,7 @@ describe("mainnet pins", () => {
       { ...policy, securityDomainId: "00".repeat(32) },
       { ...policy, expiresAtMs: String(now + 1n) },
       { ...policy, validFromMs: "0", expiresAtMs: "60000" },
+      { ...policy, manifestSet: { ...policy.manifestSet, threshold: 1 } },
       {
         ...policy,
         validFromMs: String(BigInt(Number.MAX_SAFE_INTEGER)),
@@ -78,6 +79,8 @@ describe("mainnet pins", () => {
     expect(() => verify(signed(), {
       ...trust, releaseAuthorities: { ...trust.releaseAuthorities, threshold: 1 },
     })).toThrow(/ReleasePolicyInvalid/);
+    expect(() => verify(signed(), { ...trust, maximumPolicyLifetimeMs: 31 * 86_400_000 }))
+      .toThrow(/ReleasePolicyInvalid/);
   });
 
   it("does not use caller-supplied trust anchors when no mainnet anchors ship", () => {

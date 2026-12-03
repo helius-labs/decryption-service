@@ -1,4 +1,5 @@
 import { sha256 } from "@noble/hashes/sha256";
+import { concatBytes } from "@noble/hashes/utils";
 
 import {
   type API_VERSION,
@@ -36,7 +37,7 @@ export function requireNetwork(value: unknown): Network {
 export type OperationKind = "ServicePublicKeys" | "ServiceDecrypt";
 
 /** One manifest-set member. `publicKey` is the QOS key, encrypt key then signing key. */
-export type ManifestSetMember = {
+type ManifestSetMember = {
   alias: string;
   publicKey: string;
 };
@@ -78,7 +79,7 @@ export type ReleasePolicy = {
 };
 
 /** A release authority's 64-byte raw low-S P-256 signature, hex. */
-export type ReleaseAuthoritySignature = {
+type ReleaseAuthoritySignature = {
   keyId: string;
   signature: string;
 };
@@ -89,7 +90,7 @@ export type SignedReleasePolicy = {
   signatures: readonly ReleaseAuthoritySignature[];
 };
 
-export type ReleaseAuthorityKey = {
+type ReleaseAuthorityKey = {
   keyId: string;
   publicKey: string;
 };
@@ -167,13 +168,8 @@ export type ServiceResult =
       readonly plaintexts: readonly string[];
     };
 
-export function domainSeparatedHash(domain: string, payload: Uint8Array): Uint8Array {
-  const domainBytes = te.encode(domain);
-  const input = new Uint8Array(domainBytes.length + 1 + payload.length);
-  input.set(domainBytes, 0);
-  input[domainBytes.length] = 0;
-  input.set(payload, domainBytes.length + 1);
-  return sha256(input);
+function domainSeparatedHash(domain: string, payload: Uint8Array): Uint8Array {
+  return sha256(concatBytes(te.encode(domain), Uint8Array.of(0), payload));
 }
 
 export function resultDigest(encryptedResult: Uint8Array): Uint8Array {
@@ -251,7 +247,6 @@ export function viewGrantWire(input: {
   readonly quorumKeyEpoch: bigint;
   readonly notBeforeMs: bigint;
   readonly expiryMs: bigint;
-  readonly signature?: Uint8Array;
 }): ViewGrant {
   return {
     owner: input.owner,
@@ -261,29 +256,20 @@ export function viewGrantWire(input: {
     quorum_key_epoch: encodeDecimalU64(input.quorumKeyEpoch),
     not_before_ms: encodeDecimalU64(input.notBeforeMs),
     expiry_ms: encodeDecimalU64(input.expiryMs),
-    signature: encodeLowerHex(input.signature ?? new Uint8Array(ED25519_SIGNATURE_LEN)),
+    signature: encodeLowerHex(new Uint8Array(ED25519_SIGNATURE_LEN)),
   };
 }
 
 function offchainMessage(label: string, signer: Uint8Array, payload: Uint8Array): Uint8Array {
   // Solana off-chain message v0, UTF-8 format, 1 signer.
-  const domain = sha256(te.encode(label));
-  const out = new Uint8Array(
-    1 + SOLANA_OFFCHAIN_PREFIX.length + 1 + domain.length + 2 + signer.length + 2 + payload.length,
+  return concatBytes(
+    Uint8Array.of(0xff),
+    SOLANA_OFFCHAIN_PREFIX,
+    Uint8Array.of(0),
+    sha256(te.encode(label)),
+    Uint8Array.of(0, 1),
+    signer,
+    Uint8Array.of(payload.length & 0xff, payload.length >> 8),
+    payload,
   );
-  let offset = 0;
-  out[offset++] = 0xff;
-  out.set(SOLANA_OFFCHAIN_PREFIX, offset);
-  offset += SOLANA_OFFCHAIN_PREFIX.length;
-  out[offset++] = 0;
-  out.set(domain, offset);
-  offset += domain.length;
-  out[offset++] = 0;
-  out[offset++] = 1;
-  out.set(signer, offset);
-  offset += signer.length;
-  out[offset++] = payload.length & 0xff;
-  out[offset++] = payload.length >> 8;
-  out.set(payload, offset);
-  return out;
 }

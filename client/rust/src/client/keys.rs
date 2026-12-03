@@ -1,5 +1,3 @@
-//! Owner/grantee key handle (`ServiceKeys`), UTXO input (`Utxo`), and view grants (`SignViewGrant`).
-//!
 //! `keys` fetches the public keys only. The first `Decrypt` returns both the
 //! plaintexts and the nullifier secret; requesting the secret before opening
 //! any UTXO sends one empty `Decrypt`.
@@ -80,6 +78,10 @@ impl ServiceKeys<'_> {
             })
             .collect();
         let mut outputs = self.open(&items)?;
+        if outputs.plaintexts.len() != items.len() {
+            outputs.nullifier_secret.zeroize();
+            return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
+        }
         self.store_secret(outputs.nullifier_secret);
         Ok(std::mem::take(&mut outputs.plaintexts))
     }

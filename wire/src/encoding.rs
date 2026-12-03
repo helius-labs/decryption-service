@@ -128,7 +128,7 @@ impl<'de, T, F: FnOnce(&str) -> Result<T, TvcError>> Visitor<'de> for StrFnVisit
 
 /// `#[serde(with = "hex")]`: binary fields as lowercase hex strings.
 pub mod hex {
-    use serde::de::{self, Deserialize, Deserializer, SeqAccess, Visitor};
+    use serde::de::{Deserialize, Deserializer, SeqAccess, Visitor};
     use serde::ser::Serializer;
 
     use super::{decode_lower_hex, decode_lower_hex_array, encode_lower_hex, StrFnVisitor};
@@ -203,16 +203,6 @@ pub mod hex {
             deserializer.deserialize_seq(SeqVisitor)
         }
     }
-
-    impl Hex for &[u8] {
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_str(&encode_lower_hex(self))
-        }
-
-        fn deserialize<'de, D: Deserializer<'de>>(_deserializer: D) -> Result<Self, D::Error> {
-            Err(de::Error::custom("cannot deserialize borrowed hex slice"))
-        }
-    }
 }
 
 /// `#[serde(with = "decimal_u64")]`: a `u64` as a canonical decimal string.
@@ -223,19 +213,7 @@ pub mod decimal_u64 {
     use super::{decode_decimal_u64, StrFnVisitor};
 
     pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut buf = [0u8; 20];
-        let mut n = *value;
-        let mut i = buf.len();
-        loop {
-            i -= 1;
-            buf[i] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        let s = std::str::from_utf8(&buf[i..]).expect("ASCII digits");
-        serializer.serialize_str(s)
+        serializer.collect_str(value)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
@@ -355,22 +333,8 @@ pub fn parse_strict_json<T: DeserializeOwned>(input: &str) -> Result<T, TvcError
         .map_err(|error| TvcError::new(classify_json_error(&error)))
 }
 
-/// Parses JSON once, verifies it is exact RFC 8785 canonical JSON without allocating
-/// a canonical string copy, and deserializes `T` from the same parsed value.
-pub fn parse_canonical_json<T: DeserializeOwned>(input: &str) -> Result<T, TvcError> {
-    let value = parse_strict_value(input)?;
-    if !is_rfc8785_value(&value, input) {
-        return Err(TvcError::new(ErrorCode::InvalidCanonicalJson));
-    }
-    serde_json::from_value(value).map_err(|error| TvcError::new(classify_json_error(&error)))
-}
-
 pub fn to_canonical_value<T: Serialize>(value: &T) -> Result<Value, TvcError> {
     serde_json::to_value(value).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))
-}
-
-fn write_json_string(out: &mut impl Write, value: &str) -> Result<(), TvcError> {
-    serde_json::to_writer(out, value).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))
 }
 
 pub(crate) fn write_jcs(out: &mut impl Write, value: &Value) -> Result<(), TvcError> {
@@ -384,7 +348,7 @@ pub(crate) fn write_jcs(out: &mut impl Write, value: &Value) -> Result<(), TvcEr
             }
             write!(out, "{n}")
         }
-        Value::String(s) => return write_json_string(out, s),
+        Value::String(s) => return write_json_str_to(out, s),
         Value::Array(items) => {
             out.write_all(b"[")
                 .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
@@ -409,7 +373,7 @@ pub(crate) fn write_jcs(out: &mut impl Write, value: &Value) -> Result<(), TvcEr
                         out.write_all(b",")
                             .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
                     }
-                    write_json_string(out, key)?;
+                    write_json_str_to(out, key)?;
                     out.write_all(b":")
                         .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
                     write_jcs(out, value)?;
@@ -422,7 +386,7 @@ pub(crate) fn write_jcs(out: &mut impl Write, value: &Value) -> Result<(), TvcEr
                         out.write_all(b",")
                             .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
                     }
-                    write_json_string(out, key)?;
+                    write_json_str_to(out, key)?;
                     out.write_all(b":")
                         .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
                     write_jcs(out, value)?;
@@ -495,11 +459,6 @@ impl Write for HashWriter {
     }
 }
 
-pub(crate) fn is_rfc8785_value(value: &Value, expected: &str) -> bool {
-    let mut matcher = MatchWriter::new(expected);
-    write_jcs(&mut matcher, value).is_ok() && matcher.is_complete()
-}
-
 /// Streams `SHA-256(domain || 0x00 || JCS(value))` with zero intermediate string allocation.
 pub(crate) fn jcs_domain_hash(domain: &[u8], value: &Value) -> Result<[u8; SHA256_LEN], TvcError> {
     let mut writer = HashWriter::new(domain);
@@ -516,8 +475,4 @@ pub fn canonicalize_json_value(value: &Value) -> Result<String, TvcError> {
 
 pub fn jcs_serialize<T: Serialize>(value: &T) -> Result<String, TvcError> {
     canonicalize_json_value(&to_canonical_value(value)?)
-}
-
-pub fn is_rfc8785(input: &str) -> bool {
-    parse_strict_value(input).is_ok_and(|value| is_rfc8785_value(&value, input))
 }

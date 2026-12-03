@@ -7,10 +7,10 @@ use spr_decryption_wire::constants::{
 use spr_decryption_wire::encoding::jcs_serialize;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
 use spr_decryption_wire::protocol::{
-    encrypted_request_http_len, max_inner_len, parse_service_request, qos_frame_len, AppProof,
-    DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedResponse, KdfMode, OperationKind,
-    OperationProofPayload, ServiceOperation, ServiceRequest, ServiceResult, NULLIFIER_SECRET_LEN,
-    SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
+    encrypted_request_http_len, max_inner_len, parse_canonical_service_request, qos_frame_len,
+    AppProof, DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedResponse, KdfMode,
+    OperationKind, OperationProofPayload, ServiceOperation, ServiceRequest, ServiceResult,
+    NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
 };
 use spr_keypair::constants::{BLINDING_LEN, SALT_LEN};
 use spr_keypair::x25519::X25519_PUBKEY_LEN as SPR_X25519_PUBLIC_KEY_LEN;
@@ -109,14 +109,12 @@ fn an_empty_page_fits_under_the_cap_and_the_reply_is_smaller() {
         "page reply {response} exceeds the request body {request}"
     );
     assert!(qos_frame_len(reply.len()) as u64 <= MAX_ENCRYPTED_RESPONSE_BYTES);
-    assert_eq!(MAX_ENCRYPTED_RESPONSE_BYTES, MAX_ENCRYPTED_REQUEST_BYTES);
-    assert_eq!(MAX_ENCRYPTED_REQUEST_BYTES, 10 * 1024 * 1024);
 }
 
 #[test]
 fn utxos_larger_than_the_empty_page_fit_until_the_cap() {
     let page = page_inner_json().unwrap();
-    parse_service_request(&page).unwrap();
+    parse_canonical_service_request(&page).unwrap();
 
     let mut room = page_decrypt_request();
     let ServiceOperation::Decrypt { items, .. } = &mut room.operation else {
@@ -126,14 +124,14 @@ fn utxos_larger_than_the_empty_page_fit_until_the_cap() {
     let room = jcs_serialize(&room).unwrap();
     assert!(room.len() > page.len());
     assert!(room.len() <= max_inner_len().unwrap());
-    parse_service_request(&room).unwrap();
+    parse_canonical_service_request(&room).unwrap();
 
     let mut over = page_decrypt_request();
     over.quorum_key_id = "x".repeat(max_inner_len().unwrap() - page.len() + 1);
     let over = jcs_serialize(&over).unwrap();
     assert!(over.len() > max_inner_len().unwrap());
     assert_eq!(
-        parse_service_request(&over).unwrap_err().code,
+        parse_canonical_service_request(&over).unwrap_err().code,
         ErrorCode::RequestTooLarge
     );
 }

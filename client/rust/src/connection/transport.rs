@@ -1,5 +1,3 @@
-//! HTTP transport to the enclave and policy CDN. Mobile callers may supply their own [`Transport`].
-
 use std::io::Read;
 use std::time::Duration;
 
@@ -8,7 +6,10 @@ use spr_decryption_wire::error::{ErrorCode, TvcError};
 use crate::ClientError;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// The policy document is at most 64 KiB on a static CDN; a slow fetch falls back to the cached policy.
+const POLICY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// HTTP transport to the enclave and policy CDN. Mobile callers may supply their own.
 pub trait Transport {
     fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError>;
     fn post(&self, url: &str, body: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError>;
@@ -38,36 +39,7 @@ impl ReqwestTransport {
             .map_err(|_| ClientError::Transport)?;
         Ok(Self { client })
     }
-}
 
-impl Transport for ReqwestTransport {
-    fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
-        read(
-            self.client
-                .get(url)
-                .send()
-                .map_err(|_| ClientError::Transport)?,
-            max_bytes,
-            ErrorCode::DiscoveryUntrusted,
-        )
-    }
-
-    fn post(&self, url: &str, body: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
-        self.send(url, body, None, max_bytes)
-    }
-
-    fn post_with_api_key(
-        &self,
-        url: &str,
-        api_key: &str,
-        body: &str,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, ClientError> {
-        self.send(url, body, Some(api_key), max_bytes)
-    }
-}
-
-impl ReqwestTransport {
     fn send(
         &self,
         url: &str,
@@ -94,6 +66,34 @@ impl ReqwestTransport {
     }
 }
 
+impl Transport for ReqwestTransport {
+    fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
+        read(
+            self.client
+                .get(url)
+                .timeout(POLICY_FETCH_TIMEOUT)
+                .send()
+                .map_err(|_| ClientError::Transport)?,
+            max_bytes,
+            ErrorCode::DiscoveryUntrusted,
+        )
+    }
+
+    fn post(&self, url: &str, body: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
+        self.send(url, body, None, max_bytes)
+    }
+
+    fn post_with_api_key(
+        &self,
+        url: &str,
+        api_key: &str,
+        body: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ClientError> {
+        self.send(url, body, Some(api_key), max_bytes)
+    }
+}
+
 fn read(
     response: reqwest::blocking::Response,
     max_bytes: usize,
@@ -109,10 +109,9 @@ fn read(
         }
         return Err(TvcError::new(failure).into());
     }
-    let limit = u64::try_from(max_bytes).map_err(|_| ClientError::ResponseTooLarge)?;
     let mut bytes = Vec::new();
     response
-        .take(limit.saturating_add(1))
+        .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| ClientError::Transport)?;
     if bytes.len() > max_bytes {
@@ -122,12 +121,13 @@ fn read(
 }
 
 fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    trimmed.parse::<u64>().ok()
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let value = value.trim();
+    // `u64::from_str` alone would accept a leading `+`.
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse().ok())?
 }
 
 pub(crate) fn require_https_origin(endpoint: &str) -> Result<(), ClientError> {

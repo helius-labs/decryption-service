@@ -1,6 +1,3 @@
-//! Declarative deploy configuration (`release.json`, `<app>.app.json`),
-//! [`ReleaseContext`], and JSON/hex helpers.
-
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
@@ -15,7 +12,6 @@ use spr_decryption_wire::policy::IdentityPcrs;
 use spr_decryption_wire::protocol::Network;
 
 const DEPLOY_DIR: &str = "decryption-service/deploy";
-pub(crate) const GIT_SHA_HEX_LEN: usize = 40;
 pub(crate) const SHA256_HEX_LEN: usize = SHA256_LEN * 2;
 pub(crate) const SHORT_SHA_HEX_LEN: usize = 12;
 
@@ -62,7 +58,6 @@ pub(crate) struct NetworkConfig {
 impl NetworkConfig {
     pub(crate) fn resolve_operator_id(&self, selector: &str) -> Result<String> {
         let trimmed = selector.trim();
-        ensure!(!trimmed.is_empty(), "--operator-id must not be empty");
         if let Some(op) = self
             .hosted_operators
             .iter()
@@ -83,18 +78,10 @@ impl NetworkConfig {
 
     pub(crate) fn resolve_operator_ids(&self, selectors: &[String]) -> Result<Vec<String>> {
         if selectors.is_empty() {
-            let count =
-                usize::try_from(self.quorum_threshold).context("quorumThreshold out of range")?;
-            ensure!(
-                count > 0 && count <= self.hosted_operators.len(),
-                "invalid quorumThreshold {} for {} hosted operators",
-                self.quorum_threshold,
-                self.hosted_operators.len()
-            );
             return Ok(self
                 .hosted_operators
                 .iter()
-                .take(count)
+                .take(self.quorum_threshold as usize)
                 .map(|op| op.operator_id.clone())
                 .collect());
         }
@@ -126,10 +113,6 @@ pub(crate) struct ReleaseContext<'a> {
 }
 
 impl ReleaseContext<'_> {
-    pub(crate) fn network(&self) -> Network {
-        self.network
-    }
-
     pub(crate) fn qos_version(&self) -> &str {
         self.app
             .qos_version
@@ -146,7 +129,7 @@ pub(crate) fn with_release_context<T>(
     network: Network,
     f: impl FnOnce(&ReleaseContext<'_>) -> Result<T>,
 ) -> Result<T> {
-    let config = load_release_config()?;
+    let config: ReleaseConfig = read_json(&Path::new(DEPLOY_DIR).join("release.json"))?;
     let app = network_config(&config, network)?;
     let ctx = ReleaseContext {
         network,
@@ -154,10 +137,6 @@ pub(crate) fn with_release_context<T>(
         app,
     };
     f(&ctx)
-}
-
-pub(crate) fn load_release_config() -> Result<ReleaseConfig> {
-    read_json(Path::new(DEPLOY_DIR).join("release.json").as_path())
 }
 
 pub(crate) fn network_config(config: &ReleaseConfig, network: Network) -> Result<&NetworkConfig> {
@@ -216,7 +195,7 @@ pub(crate) fn app_config(network: Network) -> Result<AppConfig> {
 
 pub(crate) fn validate_commit(commit: &str) -> Result<()> {
     ensure!(
-        lower_hex(commit, GIT_SHA_HEX_LEN),
+        lower_hex(commit, 40),
         "--commit must be a 40-character lowercase git SHA"
     );
     Ok(())

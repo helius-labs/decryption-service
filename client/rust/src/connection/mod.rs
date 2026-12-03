@@ -1,8 +1,10 @@
-//! Enclave session and bounded HTTPS transport.
-
+pub(crate) mod policy;
 pub(crate) mod session;
 pub(crate) mod transport;
 
+pub use policy::{
+    DynamicPolicyConfig, DEFAULT_POLICY_CACHE_TTL_MS, DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
+};
 pub use transport::{ReqwestTransport, Transport};
 
 #[cfg(any(feature = "operator", test))]

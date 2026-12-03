@@ -99,9 +99,6 @@ impl InFlightLimiter {
                     .expect("project key just found") = count + 1;
                 Some(shared)
             } else {
-                if self.limits.max_in_flight_per_project == 0 {
-                    return None;
-                }
                 let shared: Arc<str> = Arc::from(project_id);
                 state.by_project.insert(Arc::clone(&shared), 1);
                 Some(shared)

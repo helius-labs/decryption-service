@@ -5,7 +5,7 @@ use std::fs;
 use clap::Parser;
 
 use crate::cli::Cli;
-use crate::config::{network_config, HostedOperator, NetworkConfig, ReleaseConfig};
+use crate::config::{network_config, HostedOperator, ReleaseConfig};
 use crate::tools::Credentials;
 use spr_decryption_wire::protocol::Network;
 
@@ -160,25 +160,6 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
             "   ",
         ],
         vec!["xtask", "devnet", "--commit", &short_sha],
-        vec!["xtask", "devnet", "--commit", &sha, "--operator-id", " "],
-        vec![
-            "xtask",
-            "devnet",
-            "--commit",
-            &sha,
-            "--operator-id",
-            "op-1",
-            "--operator-id",
-            "op-1",
-        ],
-        vec![
-            "xtask",
-            "devnet",
-            "--commit",
-            &sha,
-            "--ready-timeout-secs",
-            "0",
-        ],
         vec![
             "xtask",
             "policy",
@@ -400,8 +381,10 @@ fn tvc_uses_the_active_profile_and_ignores_nested_operator_ids() {
 
 #[test]
 fn hosted_operator_config_validates_thresholds_and_resolves_selectors() {
-    let config: ReleaseConfig =
-        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
+    let load = || -> ReleaseConfig {
+        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap()
+    };
+    let config = load();
     let devnet = network_config(&config, Network::Devnet).unwrap();
     assert_eq!(devnet.quorum_threshold, 2);
     assert_eq!(devnet.hosted_operators.len(), 3);
@@ -436,8 +419,13 @@ fn hosted_operator_config_validates_thresholds_and_resolves_selectors() {
         ]
     );
 
-    // Unknown selectors and name+UUID duplicates fail closed.
+    // Unknown, blank, repeated, and name+UUID duplicate selectors fail closed.
     assert!(devnet.resolve_operator_id("unknown-operator").is_err());
+    assert!(devnet.resolve_operator_id(" ").is_err());
+    let first = devnet.hosted_operators[0].name.clone();
+    assert!(devnet
+        .resolve_operator_ids(&[first.clone(), first])
+        .is_err());
     assert!(devnet
         .resolve_operator_ids(&[
             devnet.hosted_operators[0].name.clone(),
@@ -446,13 +434,11 @@ fn hosted_operator_config_validates_thresholds_and_resolves_selectors() {
         .is_err());
 
     // Invalid hosted-operator configs fail closed in `network_config`.
-    let mut bad_threshold: ReleaseConfig =
-        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
+    let mut bad_threshold = load();
     bad_threshold.networks.devnet.quorum_threshold = 4;
     assert!(network_config(&bad_threshold, Network::Devnet).is_err());
 
-    let mut dup_id: ReleaseConfig =
-        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
+    let mut dup_id = load();
     dup_id
         .networks
         .devnet
@@ -465,12 +451,8 @@ fn hosted_operator_config_validates_thresholds_and_resolves_selectors() {
         });
     assert!(network_config(&dup_id, Network::Devnet).is_err());
 
-    let mut mainnet_low_threshold: ReleaseConfig =
-        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
-    let mut mainnet_cfg: NetworkConfig =
-        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json"))
-            .map(|c: ReleaseConfig| c.networks.devnet)
-            .unwrap();
+    let mut mainnet_low_threshold = load();
+    let mut mainnet_cfg = load().networks.devnet;
     mainnet_cfg.quorum_threshold = 1;
     mainnet_low_threshold.networks.mainnet = Some(mainnet_cfg);
     assert!(network_config(&mainnet_low_threshold, Network::Mainnet).is_err());

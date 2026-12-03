@@ -14,10 +14,6 @@ pub use http::limits::{
 };
 pub use http::serve;
 
-/// Local bind port when QOS did not supply launch arguments.
-/// QOS launch arguments override it with port 3000.
-pub const DEFAULT_BIND_PORT: u16 = 44030;
-
 #[cfg(feature = "bench")]
 #[path = "../benches/support/timing.rs"]
 pub mod timing;

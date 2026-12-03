@@ -9,7 +9,7 @@ import { sha256 } from "@noble/hashes/sha256";
 import { approvedManifest } from "../../src/attestation/manifest.js";
 import { qosJsonHash } from "../../src/attestation/manifest.js";
 import type { BootProofWire } from "../../src/attestation/turnkey.js";
-import type { QosIdentityPcrs } from "../../src/attestation/boot-proof.js";
+import type { QosIdentityPcrs } from "../../src/wire/protocol.js";
 import { encodeLowerHex } from "../../src/wire/encoding.js";
 import type { ReleasePolicy } from "../../src/wire/protocol.js";
 

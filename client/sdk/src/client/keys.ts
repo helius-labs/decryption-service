@@ -23,7 +23,7 @@ import type { DecryptItem } from "../wire/protocol.js";
 const TRANSACTION_KEY_LABEL = new TextEncoder().encode("TSPP/decryption-service/tx_key/v1");
 
 /** One SDK decrypt request on the wire's terms. */
-export function decryptItem(request: DecryptRequest): DecryptItem {
+function decryptItem(request: DecryptRequest): DecryptItem {
   return {
     ciphertext: encodeLowerHex(request.ciphertext),
     ephemeral_viewing_public_key: encodeLowerHex(request.txViewingPublicKey.toBytes()),

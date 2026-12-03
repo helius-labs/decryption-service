@@ -1,5 +1,3 @@
-//! Encrypted request/reply exchange and App Proof binding for [`super::OperationsClient`].
-
 use base64::Engine;
 use qos_p256::encrypt::{P256EncryptPair, P256EncryptPublic};
 use serde::Deserialize;
@@ -42,25 +40,12 @@ pub(super) fn fetch_address(
     owner: &[u8; ADDRESS_LEN],
 ) -> Result<ShieldedAddress, ClientError> {
     let policy = client.session.current_policy(client.transport)?;
-    if !policy
-        .allowed_operations
-        .contains(&OperationKind::ServicePublicKeys)
-    {
-        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
-    }
     let address = bs58::encode(owner).into_string();
-    let result = Exchange {
-        policy: &policy,
-        operation: ServiceOperationRef::PublicKeys { address: &address },
-        signer: None,
-        owner,
-        client,
-    }
-    .run()?;
+    let operation = ServiceOperationRef::PublicKeys { address: &address };
     let ServiceResult::PublicKeys {
         viewing_public_key,
         nullifier_public_key,
-    } = result
+    } = exchange(client, &policy, operation, None)?
     else {
         return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
     };
@@ -79,31 +64,17 @@ pub(super) fn decrypt_items_with(
     grant: Option<&ViewGrant>,
 ) -> Result<DecryptedOutputs, ClientError> {
     let policy = client.session.current_policy(client.transport)?;
-    if !policy
-        .allowed_operations
-        .contains(&OperationKind::ServiceDecrypt)
-    {
-        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
-    }
     if let Some(grant) = grant {
         grant_owner(signer, grant, &policy, client.session.now_ms())?;
     }
-    let owner = signer.pubkey();
-    let signer_address = bs58::encode(owner).into_string();
-    let result = Exchange {
-        policy: &policy,
-        operation: ServiceOperationRef::Decrypt {
-            signer: &signer_address,
-            signature: None,
-            items,
-            grant,
-        },
-        signer: Some(signer),
-        owner: &owner,
-        client,
-    }
-    .run()?;
-    match result {
+    let signer_address = bs58::encode(signer.pubkey()).into_string();
+    let operation = ServiceOperationRef::Decrypt {
+        signer: &signer_address,
+        signature: None,
+        items,
+        grant,
+    };
+    match exchange(client, &policy, operation, Some(signer))? {
         ServiceResult::Decrypt(outputs) => Ok(outputs),
         ServiceResult::PublicKeys { .. } => {
             Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into())
@@ -241,126 +212,87 @@ pub(crate) fn parse_operation_answer(
     Ok((answer.response, decode_boot_proof(&wire)?))
 }
 
-struct Exchange<'a> {
-    policy: &'a ReleasePolicy,
-    operation: ServiceOperationRef<'a>,
-    signer: Option<&'a dyn OwnerSigner>,
-    owner: &'a [u8; ADDRESS_LEN],
-    client: ExchangeClient<'a>,
-}
+/// Sends one operation and returns its result once the reply's App Proof and Boot Proof bind it
+/// to this request. The caller matches the result variant.
+fn exchange(
+    client: ExchangeClient<'_>,
+    policy: &ReleasePolicy,
+    operation: ServiceOperationRef<'_>,
+    signer: Option<&dyn OwnerSigner>,
+) -> Result<ServiceResult, ClientError> {
+    let op_kind = operation.kind();
+    if !policy.allowed_operations.contains(&op_kind) {
+        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
+    }
+    let max_request = u64::from(policy.max_encrypted_request_bytes);
+    let max_response_bytes = u64::from(policy.max_encrypted_response_bytes);
+    let (pair, public) = response_keypair();
+    let request_id = random_32()?;
 
-impl Exchange<'_> {
-    fn run(self) -> Result<ServiceResult, ClientError> {
-        let Exchange {
-            policy,
-            mut operation,
-            signer,
-            owner,
-            client,
-        } = self;
-        client.session.require_current()?;
-        let max_request = u64::from(policy.max_encrypted_request_bytes);
-        let max_response_bytes = u64::from(policy.max_encrypted_response_bytes);
-        let (pair, public) = response_keypair();
-        let request_id = random_32()?;
-        let op_kind = operation.kind();
+    let signature_bytes;
+    let mut request = ServiceRequestRef {
+        version: API_VERSION,
+        request_id: &request_id,
+        quorum_key_id: &policy.quorum_key_id,
+        quorum_key_epoch: policy.quorum_key_epoch,
+        client_response_public_key: &public,
+        operation,
+    };
+    // The digest covers the request without its signature, which is still unset here.
+    let (digest, inner_len) = service_request_ref_digest_and_signed_len(&request)?;
+    let http_len =
+        encrypted_request_http_len(inner_len, &policy.quorum_key_id, policy.quorum_key_epoch)?;
+    if http_len as u64 > max_request {
+        return Err(TvcError::new(ErrorCode::RequestTooLarge).into());
+    }
 
-        let unsigned_ref = ServiceRequestRef {
-            version: API_VERSION,
-            request_id: &request_id,
-            quorum_key_id: &policy.quorum_key_id,
-            quorum_key_epoch: policy.quorum_key_epoch,
-            client_response_public_key: &public,
-            operation: match operation {
-                ServiceOperationRef::PublicKeys { address } => {
-                    ServiceOperationRef::PublicKeys { address }
-                }
-                ServiceOperationRef::Decrypt {
-                    signer,
-                    items,
-                    grant,
-                    ..
-                } => ServiceOperationRef::Decrypt {
-                    signer,
-                    signature: None,
-                    items,
-                    grant,
-                },
-            },
-        };
-        let (digest, inner_len) = service_request_ref_digest_and_signed_len(&unsigned_ref)?;
-        let http_len =
-            encrypted_request_http_len(inner_len, &policy.quorum_key_id, policy.quorum_key_epoch)?;
-        if http_len as u64 > max_request {
-            return Err(TvcError::new(ErrorCode::RequestTooLarge).into());
-        }
-
-        let signature_bytes;
-        if let Some(signer) = signer {
-            if signer.pubkey() != *owner {
-                return Err(TvcError::new(ErrorCode::InvalidSignature).into());
-            }
-            let message = decrypt_message(owner, policy.network, &digest);
-            signature_bytes = signer.sign_offchain(&message)?;
-            if let ServiceOperationRef::Decrypt {
-                signature: slot, ..
-            } = &mut operation
-            {
-                *slot = Some(&signature_bytes);
-            }
-        }
-        client.session.require_current()?;
-
-        let signed_ref = ServiceRequestRef {
-            version: API_VERSION,
-            request_id: &request_id,
-            quorum_key_id: &policy.quorum_key_id,
-            quorum_key_epoch: policy.quorum_key_epoch,
-            client_response_public_key: &public,
-            operation,
-        };
-        let mut inner = Vec::with_capacity(inner_len);
-        write_service_request_ref_jcs(&mut inner, &signed_ref)?;
-        let wire = seal_request_inner(
-            &inner,
-            &policy.quorum_key_id,
-            policy.quorum_key_epoch,
-            &policy.quorum_public_key,
-        )?;
-        if wire.len() as u64 > max_request {
-            return Err(TvcError::new(ErrorCode::RequestTooLarge).into());
-        }
-        let limit = response_http_limit(max_response_bytes)?;
-        let url = join(client.session.endpoint(), "/v1/decryption/operations");
-        let body = client
-            .transport
-            .post_with_api_key(&url, client.api_key, &wire, limit)?;
-        let (response, boot) = parse_operation_answer(&body)?;
-        if response.version != API_VERSION || response.request_id != request_id {
-            return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
-        }
-        if response.encrypted_result.len() as u64 > max_response_bytes {
-            return Err(ClientError::ResponseTooLarge);
-        }
-        client.session.verify_reply_boot_cached(
-            &response.tvc_app_proof,
-            &boot,
-            client.transport,
-        )?;
-        bind_operation_proof(
-            &response.tvc_app_proof,
-            &digest,
-            &response.encrypted_result,
-            &request_id,
-            op_kind,
-        )?;
-        let result = open_service_result(&pair, &response.encrypted_result)?;
-        match (op_kind, &result) {
-            (OperationKind::ServicePublicKeys, ServiceResult::PublicKeys { .. })
-            | (OperationKind::ServiceDecrypt, ServiceResult::Decrypt(_)) => Ok(result),
-            _ => Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into()),
+    if let Some(signer) = signer {
+        let message = decrypt_message(&signer.pubkey(), policy.network, &digest);
+        signature_bytes = signer.sign_offchain(&message)?;
+        if let ServiceOperationRef::Decrypt {
+            signature: slot, ..
+        } = &mut request.operation
+        {
+            *slot = Some(&signature_bytes);
         }
     }
+    // Signing can outlast the release: never send a request under an expired policy.
+    client.session.require_current()?;
+
+    let mut inner = Vec::with_capacity(inner_len);
+    write_service_request_ref_jcs(&mut inner, &request)?;
+    let wire = seal_request_inner(
+        &inner,
+        &policy.quorum_key_id,
+        policy.quorum_key_epoch,
+        &policy.quorum_public_key,
+    )?;
+    if wire.len() as u64 > max_request {
+        return Err(TvcError::new(ErrorCode::RequestTooLarge).into());
+    }
+    let limit = response_http_limit(max_response_bytes)?;
+    let url = join(client.session.endpoint(), "/v1/decryption/operations");
+    let body = client
+        .transport
+        .post_with_api_key(&url, client.api_key, &wire, limit)?;
+    let (response, boot) = parse_operation_answer(&body)?;
+    if response.version != API_VERSION || response.request_id != request_id {
+        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
+    }
+    if response.encrypted_result.len() as u64 > max_response_bytes {
+        return Err(ClientError::ResponseTooLarge);
+    }
+    client
+        .session
+        .verify_reply_boot_cached(&response.tvc_app_proof, &boot, client.transport)?;
+    bind_operation_proof(
+        &response.tvc_app_proof,
+        &digest,
+        &response.encrypted_result,
+        &request_id,
+        op_kind,
+    )?;
+    open_service_result(&pair, &response.encrypted_result)
 }
 
 pub(crate) fn random_32() -> Result<[u8; SHA256_LEN], ClientError> {

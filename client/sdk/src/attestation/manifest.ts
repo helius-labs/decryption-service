@@ -1,12 +1,12 @@
 import { p256 } from "@noble/curves/p256";
 import { sha256 } from "@noble/hashes/sha256";
 
-import { SEC1_UNCOMPRESSED_LEN, SHA384_LEN } from "../wire/constants.js";
+import { SEC1_UNCOMPRESSED_LEN } from "../wire/constants.js";
 import { decodeDecimalU64, decodeLowerHex, encodeLowerHex, parseStrictJson } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
-import type { ManifestSetPolicy, ReleasePolicy } from "../wire/protocol.js";
+import type { ManifestSetPolicy, QosIdentityPcrs, ReleasePolicy } from "../wire/protocol.js";
 import { parseUncompressedSec1 } from "../crypto/p256.js";
-import { decodeBase64, type QosIdentityPcrs } from "./boot-proof.js";
+import { decodeBase64 } from "./boot-proof.js";
 import type { BootProofWire } from "./turnkey.js";
 
 const td = new TextDecoder("utf-8", { fatal: true });
@@ -25,7 +25,7 @@ function qosJsonString(value: string): string {
  * QOS canonical JSON. Integer numbers become decimal strings, null object
  * fields are omitted, and object keys sort by UTF-16 code units.
  */
-export function canonicalizeQosJson(value: unknown): string {
+function canonicalizeQosJson(value: unknown): string {
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
@@ -46,7 +46,7 @@ export function canonicalizeQosJson(value: unknown): string {
   throw new DecryptionServiceError("BootProofUnverified");
 }
 
-export type ApprovedManifest = {
+type ApprovedManifest = {
   readonly manifestSha256: string;
   /** The exact PCR0–3 tuple from `policy.allowedQosIdentityPcrs` matched by the manifest. */
   readonly matchedPcrs: QosIdentityPcrs;
@@ -115,10 +115,8 @@ function approvedDigest(
     throw new DecryptionServiceError("BootProofUnverified");
   }
   const enclave = body.enclave as Record<string, unknown> | undefined;
-  if (!enclave || !Array.isArray(policy.allowedQosIdentityPcrs)) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  const matchedPcrs = policy.allowedQosIdentityPcrs.find(
+  // The policy's tuples were shape-checked when it was verified; `verifyBootProof` decodes the match.
+  const matchedPcrs = enclave && policy.allowedQosIdentityPcrs.find(
     (pcrs) =>
       enclave.pcr0 === pcrs[0] &&
       enclave.pcr1 === pcrs[1] &&
@@ -127,11 +125,6 @@ function approvedDigest(
   );
   if (!matchedPcrs) {
     throw new DecryptionServiceError("BootProofUnverified");
-  }
-  for (const index of [0, 1, 2, 3] as const) {
-    if (decodeLowerHex(matchedPcrs[index]).length !== SHA384_LEN) {
-      throw new DecryptionServiceError("BootProofUnverified");
-    }
   }
   return { digest, matchedPcrs };
 }

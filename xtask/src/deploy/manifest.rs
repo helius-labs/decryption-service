@@ -1,6 +1,3 @@
-//! Authenticated Turnkey deployment manifest verification, production trust binding,
-//! and live enclave attestation verification over `POST /v1/decryption/operations`.
-
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,25 +8,17 @@ use qos_p256::P256Public;
 use serde::Deserialize;
 use spr_decryption_client::operator::{verify_live_replica, LiveReplicaCheck};
 use spr_decryption_client::ReqwestTransport;
-use spr_decryption_wire::constants::{MIN_MAINNET_THRESHOLD, SHA256_LEN};
+use spr_decryption_wire::constants::MIN_MAINNET_THRESHOLD;
 use spr_decryption_wire::encoding::{decode_lower_hex_array, encode_lower_hex};
 use spr_decryption_wire::policy::{
     MainnetTrust, ManifestSetMember, ManifestSetPolicy, SignedReleasePolicy,
 };
-use spr_decryption_wire::protocol::{Network, OperationKind};
+use spr_decryption_wire::protocol::Network;
 
 use super::tvc::{expected_pivot_args, Descriptor, POLL_INTERVAL};
 use crate::config::{app_config, lower_hex, read_json, ReleaseContext, SHA256_HEX_LEN};
 use crate::policy::load_mainnet_trust_file;
 use crate::tools::Credentials;
-
-pub(crate) const OPERATIONS: [OperationKind; 2] = [
-    OperationKind::ServicePublicKeys,
-    OperationKind::ServiceDecrypt,
-];
-
-const CUTOVER_PROPAGATION_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_MANIFEST_B64_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,15 +95,6 @@ impl Approved {
     }
 }
 
-struct VerifyCommonArgs<'a> {
-    release: &'a ReleaseContext<'a>,
-    deploy_id: &'a str,
-    organization_id: &'a str,
-    expected_args: &'a [String],
-    quorum_public_key: &'a [u8],
-    container_url: String,
-}
-
 impl TurnkeyDeployment {
     pub(crate) fn container_url(&self) -> Option<&str> {
         self.pivot_container
@@ -125,7 +105,7 @@ impl TurnkeyDeployment {
     fn decode_manifest(&self) -> Result<ManifestV2> {
         let encoded = &self.manifest.manifest;
         ensure!(
-            !encoded.is_empty() && encoded.len() <= MAX_MANIFEST_B64_BYTES,
+            !encoded.is_empty() && encoded.len() <= 1024 * 1024,
             "deployment has no supported manifest"
         );
         serde_json::from_slice(&STANDARD.decode(encoded)?).context("decode ManifestV2")
@@ -150,14 +130,14 @@ impl TurnkeyDeployment {
             .filter(|url| *url == tagged_image || *url == canonical_image)
             .context("deployment does not match the reviewed image digest")?
             .to_owned();
-        let approved = self.verify_common(VerifyCommonArgs {
+        let approved = self.verify_common(
             release,
             deploy_id,
             organization_id,
-            expected_args: &descriptor.pivot_args,
+            &descriptor.pivot_args,
             quorum_public_key,
             container_url,
-        })?;
+        )?;
         ensure!(
             approved.executable_digest == descriptor.expected_pivot_digest,
             "approved manifest does not match the locally built executable"
@@ -190,38 +170,44 @@ impl TurnkeyDeployment {
         let manifest = self.decode_manifest()?;
         let release_id = extract_release_id(&manifest.pivot.args)
             .filter(|id| valid_release_id(id))
-            .context("deployment manifest is missing a valid --release-id launch argument")?
-            .to_owned();
+            .context("deployment manifest is missing a valid --release-id launch argument")?;
         let expected_args = expected_pivot_args(release, &release_id);
-        self.verify_common(VerifyCommonArgs {
+        self.verify_common(
             release,
             deploy_id,
             organization_id,
-            expected_args: &expected_args,
+            &expected_args,
             quorum_public_key,
             container_url,
-        })
+        )
     }
 
-    fn verify_common(&self, args: VerifyCommonArgs<'_>) -> Result<Approved> {
-        let mainnet = args.release.network() == Network::Mainnet;
+    fn verify_common(
+        &self,
+        release: &ReleaseContext<'_>,
+        deploy_id: &str,
+        organization_id: &str,
+        expected_args: &[String],
+        quorum_public_key: &[u8],
+        container_url: String,
+    ) -> Result<Approved> {
         ensure!(
             !self.debug_mode
                 && !self.delete
-                && self.id == args.deploy_id
-                && self.organization_id == args.organization_id
-                && self.app_id == args.release.app.app_id
-                && self.qos_version == args.release.qos_version(),
+                && self.id == deploy_id
+                && self.organization_id == organization_id
+                && self.app_id == release.app.app_id
+                && self.qos_version == release.qos_version(),
             "deployment does not match the approved app and QOS runtime"
         );
         let manifest = self.decode_manifest()?;
         ensure!(
-            manifest.pivot.args == args.expected_args
+            manifest.pivot.args == expected_args
                 && !manifest.pivot.debug_mode
                 && manifest.pivot.env.is_empty(),
             "measured launch arguments, environment, or debug mode differ from the declarative config"
         );
-        if mainnet {
+        if release.network == Network::Mainnet {
             let min_threshold = u32::from(MIN_MAINNET_THRESHOLD);
             ensure!(
                 manifest.manifest_set.threshold >= min_threshold
@@ -230,13 +216,13 @@ impl TurnkeyDeployment {
             );
         }
         ensure!(
-            manifest.namespace.quorum_key == args.quorum_public_key,
+            manifest.namespace.quorum_key == quorum_public_key,
             "approved manifest does not match the configured Quorum public key"
         );
         Ok(Approved {
             manifest_digest: encode_lower_hex(&canonical_json_hash(&manifest)),
             executable_digest: encode_lower_hex(&manifest.pivot.hash),
-            quorum_public_key: args.quorum_public_key.to_vec(),
+            quorum_public_key: quorum_public_key.to_vec(),
             namespace: manifest.namespace.name.clone(),
             manifest_set: ManifestSetPolicy {
                 threshold: manifest.manifest_set.threshold,
@@ -254,7 +240,7 @@ impl TurnkeyDeployment {
             share_set_threshold: manifest.share_set.threshold,
             qos_version: self.qos_version.clone(),
             pivot_args: manifest.pivot.args,
-            container_url: args.container_url,
+            container_url,
         })
     }
 
@@ -294,11 +280,6 @@ fn extract_release_id(args: &[String]) -> Option<String> {
         .map(|pair| pair[1].clone())
 }
 
-fn decode_sha256_hex(value: &str, label: &str) -> Result<[u8; SHA256_LEN]> {
-    decode_lower_hex_array(&value.to_ascii_lowercase())
-        .map_err(|_| anyhow::anyhow!("{label} must be {SHA256_LEN} bytes of hex"))
-}
-
 impl ReleaseContext<'_> {
     pub(crate) fn mainnet_trust(&self) -> Result<Option<MainnetTrust>> {
         (self.network == Network::Mainnet)
@@ -334,36 +315,11 @@ impl ReleaseContext<'_> {
         Ok(trust)
     }
 
-    pub(crate) fn fetch_deployment(
-        &self,
-        deploy_id: &str,
-        credentials: &Credentials,
-    ) -> Result<TurnkeyDeployment> {
-        credentials.get_tvc_deployment(deploy_id)
-    }
-
     pub(crate) fn quorum_public_key(&self) -> Result<Vec<u8>> {
-        let app = app_config(self.network())?;
+        let app = app_config(self.network)?;
         P256Public::from_bytes(&app.quorum_public_key)
             .map_err(|error| anyhow::anyhow!("invalid Turnkey app Quorum key ({error:?})"))?;
         Ok(app.quorum_public_key)
-    }
-
-    pub(crate) fn approved_deployment(
-        &self,
-        deploy_id: &str,
-        descriptor: &Descriptor,
-        credentials: &Credentials,
-    ) -> Result<Approved> {
-        let deployment = self.fetch_deployment(deploy_id, credentials)?;
-        let quorum_key = self.quorum_public_key()?;
-        deployment.approve(
-            self,
-            deploy_id,
-            &credentials.organization_id,
-            descriptor,
-            &quorum_key,
-        )
     }
 
     pub(crate) fn approved_live_deployment(
@@ -371,7 +327,7 @@ impl ReleaseContext<'_> {
         deploy_id: &str,
         credentials: &Credentials,
     ) -> Result<Approved> {
-        let deployment = self.fetch_deployment(deploy_id, credentials)?;
+        let deployment: TurnkeyDeployment = credentials.get_tvc_deployment(deploy_id)?;
         let quorum_key = self.quorum_public_key()?;
         deployment.approve_live(self, deploy_id, &credentials.organization_id, &quorum_key)
     }
@@ -383,8 +339,8 @@ impl ReleaseContext<'_> {
             quorum_key_id: &self.app.quorum_key_id,
             quorum_key_epoch: self.app.quorum_key_epoch,
             quorum_public_key: &approved.quorum_public_key,
-            manifest_digest: decode_sha256_hex(&approved.manifest_digest, "manifest_digest")?,
-            executable_digest: decode_sha256_hex(&approved.executable_digest, "executable_digest")?,
+            manifest_digest: decode_lower_hex_array(&approved.manifest_digest)?,
+            executable_digest: decode_lower_hex_array(&approved.executable_digest)?,
             qos_identity_pcrs: self.config.qos_identity_pcrs,
             turnkey_trust_root_id: &self.config.turnkey_trust_root_id,
         };
@@ -397,7 +353,7 @@ impl ReleaseContext<'_> {
     }
 
     pub(super) fn verify_live_cutover(&self, approved: &Approved) -> Result<()> {
-        let deadline = Instant::now() + CUTOVER_PROPAGATION_TIMEOUT;
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match self.verify_live_attestation(approved) {
                 Ok(()) => return Ok(()),

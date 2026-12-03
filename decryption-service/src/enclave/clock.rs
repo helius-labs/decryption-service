@@ -41,12 +41,6 @@ impl NsmClock {
         captured_at: Instant,
         max_staleness: Duration,
     ) -> io::Result<Self> {
-        if initial_nsm_ms == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "NSM returned a zero timestamp",
-            ));
-        }
         Ok(Self {
             anchor: RwLock::new(Anchor {
                 nsm_ms: initial_nsm_ms,

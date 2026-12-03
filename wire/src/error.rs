@@ -2,22 +2,16 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use serde::{Deserialize, Serialize};
-
 macro_rules! error_codes {
     ($($variant:ident),+ $(,)?) => {
         /// Protocol and verification error codes from the specification. The
         /// TypeScript client raises the same names.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum ErrorCode {
             $($variant,)+
         }
 
         impl ErrorCode {
-            #[cfg(test)]
-            pub const ALL: &[Self] = &[$(Self::$variant,)+];
-
             pub const fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => stringify!($variant),)+
@@ -89,9 +83,3 @@ impl Display for TvcError {
 }
 
 impl std::error::Error for TvcError {}
-
-impl From<ErrorCode> for TvcError {
-    fn from(code: ErrorCode) -> Self {
-        Self::new(code)
-    }
-}

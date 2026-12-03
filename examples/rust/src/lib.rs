@@ -10,7 +10,8 @@ use spr_decryption_client::{
 };
 use spr_decryption_wire::encoding::parse_strict_json;
 use spr_decryption_wire::policy::PinnedReleaseAuthorities;
-use spr_decryption_wire::{DecryptLabel, SignedReleasePolicy};
+use spr_decryption_wire::policy::SignedReleasePolicy;
+use spr_decryption_wire::protocol::DecryptLabel;
 use spr_keypair::{random_salt, ShieldedAddress, ViewingKey};
 
 const DEMO_OWNER_SEED_BYTE: u8 = 7;

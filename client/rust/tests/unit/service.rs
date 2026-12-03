@@ -22,8 +22,8 @@ use spr_decryption_wire::policy::{
     ReleaseAuthorityKey, ReleaseAuthoritySignature, ReleasePolicy, SignedReleasePolicy,
 };
 use spr_decryption_wire::protocol::{
-    parse_service_request, service_request_digest, view_grant_digest, view_grant_message, AppProof,
-    DecryptedOutputs, EncryptedRequest, EncryptedResponse, Network, OperationKind,
+    parse_canonical_service_request, service_request_digest, view_grant_digest, view_grant_message,
+    AppProof, DecryptedOutputs, EncryptedRequest, EncryptedResponse, Network, OperationKind,
     ServiceOperation, ServiceResult, MAX_VIEW_GRANT_MS, NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE,
     X25519_PUBLIC_KEY_LEN,
 };
@@ -67,7 +67,7 @@ fn target() -> ReleasePolicy {
             }],
         },
         minimum_manifest_nonce: 0,
-        allowed_qos_identity_pcrs: vec![spr_decryption_wire::IdentityPcrs {
+        allowed_qos_identity_pcrs: vec![spr_decryption_wire::policy::IdentityPcrs {
             pcr0: [1; 48],
             pcr1: [2; 48],
             pcr2: [3; 48],
@@ -343,13 +343,12 @@ impl StubServer {
 
     fn session(&self) -> Session {
         let (signed, authorities) = sign_test_policy(self.policy.clone());
-        let (session, ()) = Session::connect(ConnectConfig {
+        let session = Session::connect(ConnectConfig {
             network: Network::Devnet,
             endpoint: "https://example.test".into(),
             release: Some(signed),
             authorities,
             dynamic_policy: None,
-            transport: (),
             now_ms: Some(|| 1_000),
         })
         .expect("stub session");
@@ -366,7 +365,13 @@ impl StubServer {
     }
 
     fn sign_proof(&self, payload_json: &str) -> AppProof {
-        let sig = sign_p256_message(&self.replica_signing_secret, payload_json.as_bytes()).unwrap();
+        // The replica signs the bytes it sends, so only the canonical-form check can reject them.
+        let proof_payload = match self.mutation {
+            ReplyMutation::ProofNonCanonicalPayload => format!(" {payload_json}"),
+            _ => payload_json.to_owned(),
+        };
+        let sig =
+            sign_p256_message(&self.replica_signing_secret, proof_payload.as_bytes()).unwrap();
         let signature = match self.mutation {
             ReplyMutation::ProofBadSignature
             | ReplyMutation::ResponseWrongRequestId
@@ -378,36 +383,12 @@ impl StubServer {
             ReplyMutation::ProofWrongScheme => "SIGNATURE_SCHEME_TK_API_P256".into(),
             _ => TVC_APP_PROOF_SCHEME.into(),
         };
-        let proof_payload = match self.mutation {
-            ReplyMutation::ProofNonCanonicalPayload => format!(" {payload_json}"),
-            _ => payload_json.to_owned(),
-        };
         AppProof {
             scheme,
             public_key: self.replica_public.to_vec(),
             proof_payload,
             signature,
         }
-    }
-}
-
-impl Transport for () {
-    fn get(&self, _: &str, _: usize) -> Result<Vec<u8>, ClientError> {
-        unreachable!("unexpected GET on noop transport")
-    }
-
-    fn post(&self, _: &str, _: &str, _: usize) -> Result<Vec<u8>, ClientError> {
-        unreachable!("unexpected POST on noop transport")
-    }
-
-    fn post_with_api_key(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: usize,
-    ) -> Result<Vec<u8>, ClientError> {
-        unreachable!("unexpected POST on noop transport")
     }
 }
 
@@ -430,7 +411,9 @@ impl Transport for StubServer {
         self.posts.set(self.posts.get() + 1);
         let wire: EncryptedRequest = parse_strict_json(body).unwrap();
         let plain = self.quorum.decrypt(&wire.ciphertext).unwrap();
-        let req = parse_service_request(std::str::from_utf8(&plain).unwrap()).unwrap();
+        let req = parse_canonical_service_request(std::str::from_utf8(&plain).unwrap())
+            .unwrap()
+            .0;
         let req_digest = service_request_digest(&req).unwrap();
 
         let result_struct = match (&req.operation, self.mutation) {
@@ -655,7 +638,7 @@ fn utxo_with_payload(tag: u8, len: usize) -> Utxo {
         ephemeral_viewing_public_key: [2u8; X25519_PUBLIC_KEY_LEN],
         salt: vec![3u8; 16],
         slot_index: u64::from(tag),
-        label: spr_decryption_wire::DecryptLabel::Transfer,
+        label: spr_decryption_wire::protocol::DecryptLabel::Transfer,
     }
 }
 
@@ -719,13 +702,12 @@ fn exchange_refuses_to_send_when_release_expires_during_signing() {
 
     let server = StubServer::new(ReplyMutation::None, 1_000_000, 1_000_000);
     let (signed, authorities) = sign_test_policy(server.policy.clone());
-    let (session, server) = Session::connect(ConnectConfig {
+    let session = Session::connect(ConnectConfig {
         network: Network::Devnet,
         endpoint: "https://example.test".into(),
         release: Some(signed),
         authorities,
         dynamic_policy: None,
-        transport: server,
         now_ms: Some(|| CLOCK_MS.with(Cell::get)),
     })
     .unwrap();

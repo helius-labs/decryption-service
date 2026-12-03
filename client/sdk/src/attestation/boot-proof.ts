@@ -10,8 +10,8 @@ import {
 import {
   bytesEqual,
   canonicalizeJsonValue,
-  decodeLowerHex,
   encodeLowerHex,
+  requireHex,
 } from "../wire/encoding.js";
 import {
   type CborValue,
@@ -19,14 +19,13 @@ import {
   decodeCbor,
 } from "./cbor.js";
 import {
-  awsNitroRootValidityBoundsMs,
+  AWS_NITRO_ROOT_VALIDITY_MS,
   type BootProofWire,
   type CoseSign1,
   verifyTurnkeyAwsAttestation,
 } from "./turnkey.js";
 
 import type { QosIdentityPcrs } from "../wire/protocol.js";
-export type { QosIdentityPcrs };
 
 const QOS_LIVE_MANIFEST_PCR_COMMITMENT_DOMAIN = "qos-live-manifest-pcr-commitment-v1";
 const QOS_ATTESTABLE_PCR_COUNT = 32;
@@ -78,43 +77,36 @@ export function isVerifiedBootProofValidAt(
   );
 }
 
-/**
- * Verifies a replica's Boot Proof with Turnkey's AWS Nitro helpers plus
- * independently pinned QOS manifest/PCR checks.
- */
+/** Verifies a replica's Boot Proof: the AWS Nitro document and chain, then the pinned manifest digest and PCRs. */
 export async function verifyBootProof(input: VerifyBootProofInput): Promise<VerifiedBootProof> {
   let stage = "decode";
   try {
     const decoded = decodeBootProof(input.bootProof);
     stage = "shape";
     validateCoseProtectedHeader(decoded.coseSign1.protectedHeaders);
-    const attestationTimestampMs = validateAttestationShape(decoded.attestation);
+    const { timestampMs, pcrs } = validateAttestationShape(decoded.attestation);
     stage = "timestamp";
-    assertAttestationFreshness(attestationTimestampMs, input.nowMs);
+    assertAttestationFreshness(timestampMs, input.nowMs);
 
     stage = "bindings";
-    verifyProofBindings(input, decoded.attestation);
+    verifyProofBindings(input, decoded.attestation, pcrs);
 
-    // Check root validity on the verifier's clock and leaf/intermediate validity
-    // at the attestation timestamp.
     stage = "aws-chain";
     await verifyTurnkeyAwsAttestation(
       decoded.coseSign1,
       decoded.certificate,
       decoded.cabundle,
       Number(input.nowMs),
-      attestationTimestampMs,
+      timestampMs,
     );
-    const rootBounds = awsNitroRootValidityBoundsMs();
     return {
-      attestationTimestampMs: BigInt(attestationTimestampMs),
-      rootNotBeforeMs: rootBounds.notBeforeMs,
-      rootNotAfterMs: rootBounds.notAfterMs,
+      attestationTimestampMs: BigInt(timestampMs),
+      rootNotBeforeMs: AWS_NITRO_ROOT_VALIDITY_MS.notBefore,
+      rootNotAfterMs: AWS_NITRO_ROOT_VALIDITY_MS.notAfter,
     };
   } catch {
-    // Stage names contain no proof bytes or remote error text. They make a
-    // fail-closed deployment diagnosable without widening the public error
-    // code or leaking attestation material into application logs.
+    // The stage name carries no proof bytes or remote text, so a failure is
+    // diagnosable without leaking attestation material into logs.
     throw new DecryptionServiceError("BootProofUnverified", stage);
   }
 }
@@ -123,9 +115,6 @@ export function computeQosLiveManifestCommitmentPcr(
   manifestDigest: Uint8Array,
   ephemeralPublicKey: Uint8Array,
 ): Uint8Array {
-  if (manifestDigest.length !== SHA256_LEN || ephemeralPublicKey.length !== QOS_P256_PUBLIC_LEN) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
   const commitmentPreimage = te.encode(
     canonicalizeJsonValue({
       domain: QOS_LIVE_MANIFEST_PCR_COMMITMENT_DOMAIN,
@@ -161,16 +150,15 @@ function decodeBootProof(bootProof: BootProofWire): DecodedBootProof {
 }
 
 function validateCoseProtectedHeader(protectedHeaders: Uint8Array): void {
-  if (protectedHeaders.length === 0) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
   const header = decodeCbor(protectedHeaders);
   if (!(header instanceof Map) || header.get(COSE_HEADER_ALG) !== COSE_ALG_ES384) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
 }
 
-function validateAttestationShape(attestation: AwsNitroAttestationDocument): number {
+function validateAttestationShape(
+  attestation: AwsNitroAttestationDocument,
+): { timestampMs: number; pcrs: Map<unknown, unknown> } {
   const moduleId = attestation.get("module_id");
   if (typeof moduleId !== "string" || moduleId.length === 0) {
     throw new DecryptionServiceError("BootProofUnverified");
@@ -193,7 +181,7 @@ function validateAttestationShape(attestation: AwsNitroAttestationDocument): num
   for (let index = 0; index < QOS_ATTESTABLE_PCR_COUNT; index += 1) {
     getPcrFromMap(pcrs, index);
   }
-  return timestamp;
+  return { timestampMs: timestamp, pcrs };
 }
 
 function assertAttestationFreshness(timestampMs: number, nowMs: bigint): void {
@@ -202,7 +190,7 @@ function assertAttestationFreshness(timestampMs: number, nowMs: bigint): void {
   if (nowMs <= 0n || nowMs > MAX_SAFE_INTEGER_BIGINT) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
-  // The signed challenge or operation reply proves live possession of the key.
+  // The signed operation reply proves live possession of the key.
   if (BigInt(timestampMs) > nowMs + MAX_CLOCK_SKEW_MS) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
@@ -211,31 +199,27 @@ function assertAttestationFreshness(timestampMs: number, nowMs: bigint): void {
 function verifyProofBindings(
   input: VerifyBootProofInput,
   attestation: AwsNitroAttestationDocument,
+  pcrs: Map<unknown, unknown>,
 ): void {
-  const expected = decodeFixedLowerHex(input.expectedManifestSha256, SHA256_LEN);
+  const expected = requireHex(input.expectedManifestSha256, SHA256_LEN);
   // QOS puts the canonical JSON manifest digest in the attested user data.
   const manifestDigest = asBytes(attestation.get("user_data"));
   if (!bytesEqual(manifestDigest, expected)) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
 
+  // Lowercase hex is canonical, so the App Proof and Boot Proof keys are equal iff their strings are.
   const attestedPublicKey = asBytes(attestation.get("public_key"));
-  if (attestedPublicKey.length !== QOS_P256_PUBLIC_LEN) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  const appPublicKey = decodeFixedLowerHex(input.ephemeralPublicKey, QOS_P256_PUBLIC_LEN);
-  const bootPublicKey = decodeFixedLowerHex(
-    input.bootProof.ephemeralPublicKeyHex,
-    QOS_P256_PUBLIC_LEN,
-  );
-  if (!bytesEqual(appPublicKey, bootPublicKey) || !bytesEqual(bootPublicKey, attestedPublicKey)) {
+  const appPublicKey = requireHex(input.ephemeralPublicKey, QOS_P256_PUBLIC_LEN);
+  if (
+    input.bootProof.ephemeralPublicKeyHex !== input.ephemeralPublicKey ||
+    !bytesEqual(appPublicKey, attestedPublicKey)
+  ) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
 
-  const pcrs = attestation.get("pcrs");
-  if (!(pcrs instanceof Map)) throw new DecryptionServiceError("BootProofUnverified");
   for (const index of [0, 1, 2, 3] as const) {
-    const expectedPcr = decodeFixedLowerHex(input.expectedPcrs[index], SHA384_LEN);
+    const expectedPcr = requireHex(input.expectedPcrs[index], SHA384_LEN);
     if (!bytesEqual(expectedPcr, getPcrFromMap(pcrs, index))) {
       throw new DecryptionServiceError("BootProofUnverified");
     }
@@ -257,29 +241,11 @@ function getPcrFromMap(pcrs: Map<unknown, unknown>, index: number): Uint8Array {
   return bytes;
 }
 
-function decodeFixedLowerHex(value: string, length: number): Uint8Array {
-  const bytes = decodeLowerHex(value);
-  if (bytes.length !== length) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  return bytes;
-}
-
 export function decodeBase64(value: string): Uint8Array {
-  if (typeof value !== "string" || value.length === 0 || !STANDARD_BASE64_RE.test(value)) {
+  if (typeof value !== "string" || !STANDARD_BASE64_RE.test(value)) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
-  let binary: string;
-  try {
-    binary = atob(value);
-  } catch {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
+  return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
 }
 
 function asBytes(value: unknown): Uint8Array {

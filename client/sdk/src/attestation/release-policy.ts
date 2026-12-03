@@ -33,32 +33,11 @@ export function policySigningDigest(policy: unknown): Uint8Array {
  * Accepts `signed` only for `network`, at a threshold of `authorities`, while
  * `nowMs` is inside its validity window. Mirrors `verify_signed_release_policy`
  * in `wire/`, check for check.
+ *
+ * A `nowMs` of `null` skips only the validity window. It authenticates a bundled
+ * fallback policy as the monotonicity baseline when a `policyUrl` will replace it.
  */
 export function verifySignedReleasePolicy(
-  signed: SignedReleasePolicy,
-  authorities: PinnedReleaseAuthorities,
-  network: Network,
-  nowMs: bigint,
-): void {
-  verifySignedReleasePolicyInner(signed, authorities, network, nowMs);
-}
-
-/**
- * Verifies every structural, trust, and threshold-signature invariant on `signed`
- * without checking `nowMs` against `[validFromMs, expiresAtMs]`.
- *
- * Used only to authenticate a bundled fallback policy as a monotonicity baseline
- * when a dynamic `policyUrl` is configured to fetch a fresh replacement.
- */
-export function verifySignedReleasePolicyIgnoringExpiry(
-  signed: SignedReleasePolicy,
-  authorities: PinnedReleaseAuthorities,
-  network: Network,
-): void {
-  verifySignedReleasePolicyInner(signed, authorities, network, null);
-}
-
-function verifySignedReleasePolicyInner(
   signed: SignedReleasePolicy,
   authorities: PinnedReleaseAuthorities,
   network: Network,
@@ -174,12 +153,7 @@ export function checkPolicyMonotonicity(
 function isValidIdentityPcrs(entry: QosIdentityPcrs): boolean {
   try {
     assertExactObjectKeys(entry, ["0", "1", "2", "3"], "ReleasePolicyInvalid");
-    for (const index of [0, 1, 2, 3] as const) {
-      if (typeof entry[index] !== "string" || decodeLowerHex(entry[index]).length !== SHA384_LEN) {
-        return false;
-      }
-    }
-    return true;
+    return ([0, 1, 2, 3] as const).every((index) => decodeLowerHex(entry[index]).length === SHA384_LEN);
   } catch {
     return false;
   }
@@ -190,17 +164,9 @@ export function allowedPcrsAreValid(pcrs: readonly QosIdentityPcrs[] | undefined
   if (!Array.isArray(pcrs) || pcrs.length === 0 || pcrs.length > MAX_ALLOWED_QOS_IDENTITY_PCRS) {
     return false;
   }
-  for (const entry of pcrs) {
-    if (!isValidIdentityPcrs(entry)) return false;
-  }
-  if (pcrs.length === 2) {
-    const a = pcrs[0];
-    const b = pcrs[1];
-    if (a && b && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3]) {
-      return false;
-    }
-  }
-  return true;
+  const [a, b] = pcrs as readonly QosIdentityPcrs[];
+  return pcrs.every(isValidIdentityPcrs) &&
+    !(a && b && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3]);
 }
 
 /** Namespace, threshold, and member keys on the pin. */

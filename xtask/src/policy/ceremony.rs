@@ -1,14 +1,10 @@
-//! Offline release-policy proposal building, threshold P-256 signing,
-//! assembly, monotonicity verification, and expiry-tier assessment.
-
 use std::collections::HashSet;
 
 use anyhow::{ensure, Context, Result};
 use p256::ecdsa::SigningKey;
 use serde::{Deserialize, Serialize};
 use spr_decryption_wire::constants::{
-    API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_ALLOWED_QOS_IDENTITY_PCRS,
-    MAX_ENCRYPTED_POLICY_BYTES, MAX_SAFE_INTEGER,
+    API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_ENCRYPTED_POLICY_BYTES, MAX_SAFE_INTEGER,
 };
 use spr_decryption_wire::crypto::{public_key_uncompressed, verify_p256_prehash};
 use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex, hex as wire_hex};
@@ -17,10 +13,10 @@ use spr_decryption_wire::policy::{
     verify_signed_release_policy, IdentityPcrs, MainnetTrust, PinnedReleaseAuthorities,
     ReleaseAuthorityKey, ReleaseAuthoritySignature, ReleasePolicy, SignedReleasePolicy,
 };
-use spr_decryption_wire::protocol::Network;
+use spr_decryption_wire::protocol::{Network, OperationKind};
 use zeroize::Zeroizing;
 
-use crate::deploy::{Approved, OPERATIONS};
+use crate::deploy::Approved;
 
 pub(crate) const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -109,10 +105,6 @@ pub(crate) fn build_policy_proposal(input: PolicyProposalInput<'_>) -> Result<Po
         );
         allowed_qos_identity_pcrs.push(extra);
     }
-    ensure!(
-        (1..=MAX_ALLOWED_QOS_IDENTITY_PCRS).contains(&allowed_qos_identity_pcrs.len()),
-        "allowed_qos_identity_pcrs must contain 1 or 2 tuples"
-    );
 
     let (max_lifetime_ms, authority_set_id, min_epoch) = match input.trust {
         Some(trust) => {
@@ -150,7 +142,6 @@ pub(crate) fn build_policy_proposal(input: PolicyProposalInput<'_>) -> Result<Po
 
     let lifetime_ms = match input.valid_days {
         Some(days) => {
-            ensure!(days > 0, "policy validity days must be positive");
             let requested = days
                 .checked_mul(DAY_MS)
                 .context("policy validity days overflow")?;
@@ -207,7 +198,10 @@ pub(crate) fn build_policy_proposal(input: PolicyProposalInput<'_>) -> Result<Po
         quorum_key_id: input.quorum_key_id.to_owned(),
         quorum_key_epoch: input.quorum_key_epoch,
         quorum_public_key: input.approved.quorum_public_key.clone(),
-        allowed_operations: OPERATIONS.to_vec(),
+        allowed_operations: vec![
+            OperationKind::ServicePublicKeys,
+            OperationKind::ServiceDecrypt,
+        ],
         max_encrypted_request_bytes: MAX_ENCRYPTED_POLICY_BYTES,
         max_encrypted_response_bytes: MAX_ENCRYPTED_POLICY_BYTES,
         turnkey_trust_root_id: input.turnkey_trust_root_id.to_owned(),
@@ -278,10 +272,6 @@ pub(crate) fn assemble_signed_policy(input: AssembleInput<'_>) -> Result<SignedR
         input.proposal.digest == expected_hex,
         "proposal digest mismatch: expected {expected_hex}, got {}",
         input.proposal.digest
-    );
-    ensure!(
-        !input.fragments.is_empty(),
-        "at least one signature fragment is required"
     );
 
     let mut seen_keys = HashSet::new();
@@ -365,7 +355,7 @@ pub(crate) fn devnet_sign(
         "mainnet requires independent release authorities"
     );
     let (secret, signing_key) = loop {
-        let candidate = qos_p256::bytes_os_rng::<32>();
+        let candidate = Zeroizing::new(qos_p256::bytes_os_rng::<32>());
         if let Ok(key) = SigningKey::from_slice(candidate.as_ref()) {
             break (candidate, key);
         }

@@ -9,7 +9,7 @@ import { approvedManifest } from "../attestation/manifest.js";
 import type { BootProofWire } from "../attestation/turnkey.js";
 import { encodeLowerHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
-import type { Network, ReleasePolicy } from "../wire/protocol.js";
+import type { Network, OperationKind, ReleasePolicy } from "../wire/protocol.js";
 import {
   awaitWithSignal,
   createDefaultTransport,
@@ -26,6 +26,7 @@ export type ServiceTarget = {
   readonly quorumKeyId: string;
   readonly quorumKeyEpoch: string;
   readonly quorumPublicKey: string;
+  readonly allowedOperations: readonly OperationKind[];
   readonly maxEncryptedRequestBytes: bigint;
   readonly maxEncryptedResponseBytes: bigint;
 };
@@ -38,7 +39,7 @@ export type DecryptionServiceSession = {
   readonly transport: DecryptionServiceTransport;
   nowMs(): bigint;
   currentTarget(signal?: AbortSignal): Promise<ServiceTarget>;
-  requirePolicyWindow(now?: bigint): void;
+  requirePolicyWindow(): void;
   verifyReplyTrust(
     ephemeralPublicKey: string,
     bootProof: BootProofWire,
@@ -46,12 +47,13 @@ export type DecryptionServiceSession = {
   ): Promise<void>;
 };
 
-export function serviceTargetFromPolicy(policy: ReleasePolicy): ServiceTarget {
+function serviceTargetFromPolicy(policy: ReleasePolicy): ServiceTarget {
   return {
     network: policy.network,
     quorumKeyId: policy.quorumKeyId,
     quorumKeyEpoch: policy.quorumKeyEpoch,
     quorumPublicKey: policy.quorumPublicKey,
+    allowedOperations: policy.allowedOperations,
     maxEncryptedRequestBytes: BigInt(policy.maxEncryptedRequestBytes),
     maxEncryptedResponseBytes: BigInt(policy.maxEncryptedResponseBytes),
   };
@@ -61,36 +63,15 @@ function isPolicyMismatchBootError(error: unknown): boolean {
   return (
     error instanceof DecryptionServiceError &&
     error.code === "BootProofUnverified" &&
-    (error.message.endsWith(": manifest") || error.message.endsWith(": bindings"))
+    (error.detail === "manifest" || error.detail === "bindings")
   );
 }
 
+/** A non-string field is left uncached, so it can never alias a verified proof. */
 function bootProofCacheDigest(proof: BootProofWire): string | null {
-  if (
-    typeof proof.awsAttestationDocB64 !== "string" ||
-    typeof proof.ephemeralPublicKeyHex !== "string" ||
-    (proof.qosManifestEnvelopeB64 !== undefined && typeof proof.qosManifestEnvelopeB64 !== "string")
-  ) {
-    return null;
-  }
-  const hasher = sha256.create();
-  for (const field of [
-    proof.awsAttestationDocB64,
-    proof.ephemeralPublicKeyHex,
-    proof.qosManifestEnvelopeB64,
-  ]) {
-    if (field === undefined) {
-      hasher.update(Uint8Array.of(0));
-    } else {
-      const bytes = te.encode(field);
-      const len = new Uint8Array(4);
-      new DataView(len.buffer).setUint32(0, bytes.length, false);
-      hasher.update(Uint8Array.of(1));
-      hasher.update(len);
-      hasher.update(bytes);
-    }
-  }
-  return encodeLowerHex(hasher.digest());
+  const fields = [proof.awsAttestationDocB64, proof.ephemeralPublicKeyHex, proof.qosManifestEnvelopeB64];
+  if (!fields.every((field) => typeof field === "string")) return null;
+  return encodeLowerHex(sha256(te.encode(JSON.stringify(fields))));
 }
 
 /**
@@ -108,30 +89,6 @@ export function createAttestedSession(config: {
   const transport = config.transport ?? createDefaultTransport();
   const verifiedBootCache = new Map<string, VerifiedBootProof>();
 
-  const cacheKeyFor = (
-    policyDigestHex: string,
-    ephemeralPublicKey: string,
-    bootProof: BootProofWire,
-  ): string | null => {
-    const bDigest = bootProofCacheDigest(bootProof);
-    if (bDigest === null) return null;
-    return `${policyDigestHex}:${ephemeralPublicKey}:${bDigest}`;
-  };
-
-  const isCached = (key: string | null, now: bigint): boolean => {
-    const cached = key === null ? undefined : verifiedBootCache.get(key);
-    return cached !== undefined && isVerifiedBootProofValidAt(cached, now);
-  };
-
-  const rememberVerifiedBoot = (key: string | null, verified: VerifiedBootProof | undefined): void => {
-    if (key === null || !verified) return;
-    if (!verifiedBootCache.has(key) && verifiedBootCache.size >= MAX_VERIFIED_BOOT_CACHE_ENTRIES) {
-      const oldest = verifiedBootCache.keys().next().value;
-      if (oldest !== undefined) verifiedBootCache.delete(oldest);
-    }
-    verifiedBootCache.set(key, verified);
-  };
-
   const verifyOrCache = async (
     ephemeralPublicKey: string,
     proof: BootProofWire,
@@ -139,8 +96,10 @@ export function createAttestedSession(config: {
     verificationNow: bigint,
     signal?: AbortSignal,
   ): Promise<void> => {
-    const key = cacheKeyFor(entry.digestHex, ephemeralPublicKey, proof);
-    if (isCached(key, verificationNow)) return;
+    const proofDigest = bootProofCacheDigest(proof);
+    const key = proofDigest === null ? null : `${entry.digestHex}:${ephemeralPublicKey}:${proofDigest}`;
+    const cached = key === null ? undefined : verifiedBootCache.get(key);
+    if (cached && isVerifiedBootProofValidAt(cached, verificationNow)) return;
     const { manifestSha256, matchedPcrs } = approvedManifest(proof, entry.signed.policy);
     const verified = await awaitWithSignal(
       verifyBootProof({
@@ -152,7 +111,11 @@ export function createAttestedSession(config: {
       }),
       signal,
     );
-    rememberVerifiedBoot(key, verified);
+    if (key === null) return;
+    if (!verifiedBootCache.has(key) && verifiedBootCache.size >= MAX_VERIFIED_BOOT_CACHE_ENTRIES) {
+      verifiedBootCache.delete(verifiedBootCache.keys().next().value!);
+    }
+    verifiedBootCache.set(key, verified);
   };
 
   return {
@@ -166,8 +129,8 @@ export function createAttestedSession(config: {
       return serviceTargetFromPolicy(active.policy);
     },
 
-    requirePolicyWindow(now?: bigint): void {
-      policyStore.requireCurrent(now);
+    requirePolicyWindow(): void {
+      policyStore.requireCurrentWithDigest(policyStore.nowMs());
     },
 
     async verifyReplyTrust(

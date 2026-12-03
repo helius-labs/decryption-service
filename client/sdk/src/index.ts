@@ -10,7 +10,21 @@ export {
   DEFAULT_MAINNET_POLICY_URL,
   DEFAULT_POLICY_CDN_ORIGIN,
 } from "./wire/constants.js";
-export { MAX_VIEW_GRANT_MS, type Network, type ViewGrant } from "./wire/protocol.js";
+export {
+  MAX_VIEW_GRANT_MS,
+  type DecryptItem,
+  type DecryptLabel,
+  type KdfMode,
+  type Network,
+  type OperationKind,
+  type PinnedReleaseAuthorities,
+  type ReleasePolicy,
+  type ServiceRequest,
+  type ServiceResult,
+  type SignedReleasePolicy,
+  type ViewGrant,
+} from "./wire/protocol.js";
+export { decodeLowerHex, encodeLowerHex } from "./wire/encoding.js";
 export { DECRYPTION_SERVICE_RELEASES } from "./wire/releases.js";
 export type { DecryptionServiceKeys } from "./client/keys.js";
 export type {

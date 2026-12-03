@@ -11,5 +11,3 @@ The enclave is firewalled. Wallets call the public Helius edge proxy, which admi
 [Examples](examples/rust) open a UTXO against a hosted devnet enclave. [Turnkey example](examples/turnkey) deposits, sends, claims, and sweeps on devnet.
 
 `just ci` runs the full Rust and TypeScript test, lint, and build suites. Deployment requirements and design are in [docs/deployment.md](docs/deployment.md); operator release tooling is in [xtask/README.md](xtask/README.md).
-
-`publish-tvc-gateway-image.yml` still builds the legacy private-wallet gateway from the `private-wallet` branch.

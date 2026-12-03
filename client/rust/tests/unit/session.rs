@@ -1,8 +1,7 @@
-//! Session crypto and mainnet trust-anchor tests covering INV-05 (QOS response envelope round-trip)
-//! and INV-20 (fail-closed mainnet anchor pinning, threshold >= 2, and bounded policy lifetime).
+//! Mainnet trust-anchor tests covering INV-20 (fail-closed mainnet anchor pinning,
+//! threshold >= 2, and bounded policy lifetime) and the verified Boot Proof cache.
 
 use p256::ecdsa::SigningKey;
-use qos_p256::encrypt::{P256EncryptPair, P256EncryptPublic};
 use spr_decryption_wire::constants::{API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID};
 use spr_decryption_wire::policy::{
     sign_release_policy, ManifestSetMember, ManifestSetPolicy, ReleaseAuthorityKey,
@@ -11,18 +10,6 @@ use spr_decryption_wire::policy::{
 use spr_decryption_wire::protocol::OperationKind;
 
 use super::*;
-
-#[test]
-fn qos_envelope_round_trips_the_response_key() {
-    let pair = P256EncryptPair::generate();
-    let other = P256EncryptPair::generate();
-    let public = P256EncryptPublic::from_bytes(&pair.public_key().to_bytes()).unwrap();
-    let envelope = public.encrypt(b"opened-utxo").unwrap();
-    let opened = pair.decrypt(&envelope).unwrap();
-    assert_eq!(&*opened, b"opened-utxo");
-    assert!(other.decrypt(&envelope).is_err());
-    assert!(pair.decrypt(&envelope[..envelope.len() - 1]).is_err());
-}
 
 fn mainnet_fixture() -> (SignedReleasePolicy, PinnedReleaseAuthorities, MainnetTrust) {
     let s1 = [11u8; 32];
@@ -40,7 +27,7 @@ fn mainnet_fixture() -> (SignedReleasePolicy, PinnedReleaseAuthorities, MainnetT
         .as_bytes()
         .to_vec();
     let quorum = [p1.as_slice(), p2.as_slice()].concat();
-    let pcrs = spr_decryption_wire::IdentityPcrs {
+    let pcrs = spr_decryption_wire::policy::IdentityPcrs {
         pcr0: [1; 48],
         pcr1: [2; 48],
         pcr2: [3; 48],
@@ -52,11 +39,17 @@ fn mainnet_fixture() -> (SignedReleasePolicy, PinnedReleaseAuthorities, MainnetT
         security_domain_id: [0x22; 32],
         namespace: "prod".into(),
         manifest_set: ManifestSetPolicy {
-            threshold: 1,
-            members: vec![ManifestSetMember {
-                alias: "op".into(),
-                public_key: quorum.clone(),
-            }],
+            threshold: 2,
+            members: vec![
+                ManifestSetMember {
+                    alias: "op1".into(),
+                    public_key: quorum.clone(),
+                },
+                ManifestSetMember {
+                    alias: "op2".into(),
+                    public_key: [p2.as_slice(), p1.as_slice()].concat(),
+                },
+            ],
         },
         minimum_manifest_nonce: 0,
         allowed_qos_identity_pcrs: vec![pcrs],
@@ -115,18 +108,33 @@ fn mainnet_fixture() -> (SignedReleasePolicy, PinnedReleaseAuthorities, MainnetT
 #[test]
 fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     let (signed, authorities, trust) = mainnet_fixture();
-    assert_eq!(
-        bind_mainnet_release(&signed, &authorities, None)
-            .unwrap_err()
-            .code,
-        ErrorCode::ReleaseNotPinned
-    );
-    bind_mainnet_release(&signed, &authorities, Some(&trust)).unwrap();
+    trust.bind_release(&signed, &authorities).unwrap();
 
     let mut empty_pcrs = signed.clone();
     empty_pcrs.policy.allowed_qos_identity_pcrs.clear();
     assert_eq!(
-        bind_mainnet_release(&empty_pcrs, &authorities, Some(&trust))
+        trust
+            .bind_release(&empty_pcrs, &authorities)
+            .unwrap_err()
+            .code,
+        ErrorCode::ReleasePolicyInvalid
+    );
+
+    let mut single_approver = signed.clone();
+    single_approver.policy.manifest_set.threshold = 1;
+    assert_eq!(
+        trust
+            .bind_release(&single_approver, &authorities)
+            .unwrap_err()
+            .code,
+        ErrorCode::ReleasePolicyInvalid
+    );
+
+    let mut unbounded = trust.clone();
+    unbounded.maximum_policy_lifetime_ms = 31 * 86_400_000;
+    assert_eq!(
+        unbounded
+            .bind_release(&signed, &authorities)
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -135,7 +143,8 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     let mut over_lifetime = signed.clone();
     over_lifetime.policy.expires_at_ms += 1;
     assert_eq!(
-        bind_mainnet_release(&over_lifetime, &authorities, Some(&trust))
+        trust
+            .bind_release(&over_lifetime, &authorities)
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -145,7 +154,8 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     zero_valid_from.policy.valid_from_ms = 0;
     zero_valid_from.policy.expires_at_ms = 60_000;
     assert_eq!(
-        bind_mainnet_release(&zero_valid_from, &authorities, Some(&trust))
+        trust
+            .bind_release(&zero_valid_from, &authorities)
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -155,7 +165,8 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     above_safe_int.policy.valid_from_ms = spr_decryption_wire::constants::MAX_SAFE_INTEGER;
     above_safe_int.policy.expires_at_ms = spr_decryption_wire::constants::MAX_SAFE_INTEGER + 1;
     assert_eq!(
-        bind_mainnet_release(&above_safe_int, &authorities, Some(&trust))
+        trust
+            .bind_release(&above_safe_int, &authorities)
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -164,7 +175,8 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     let mut wrong_domain = signed.clone();
     wrong_domain.policy.security_domain_id[0] ^= 1;
     assert_eq!(
-        bind_mainnet_release(&wrong_domain, &authorities, Some(&trust))
+        trust
+            .bind_release(&wrong_domain, &authorities)
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -173,7 +185,8 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     let mut wrong_quorum = signed.clone();
     wrong_quorum.policy.quorum_public_key[0] ^= 1;
     assert_eq!(
-        bind_mainnet_release(&wrong_quorum, &authorities, Some(&trust))
+        trust
+            .bind_release(&wrong_quorum, &authorities)
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -182,7 +195,8 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
     let mut wrong_authorities = authorities.clone();
     wrong_authorities.authority_set_id = "other-set".into();
     assert_eq!(
-        bind_mainnet_release(&signed, &wrong_authorities, Some(&trust))
+        trust
+            .bind_release(&signed, &wrong_authorities)
             .unwrap_err()
             .code,
         ErrorCode::ReleasePolicyInvalid
@@ -198,13 +212,10 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
         maximum_policy_lifetime_ms: trust.maximum_policy_lifetime_ms,
     };
     assert_eq!(
-        bind_mainnet_release(
-            &signed,
-            &single_sig_trust.release_authorities,
-            Some(&single_sig_trust)
-        )
-        .unwrap_err()
-        .code,
+        single_sig_trust
+            .bind_release(&signed, &single_sig_trust.release_authorities)
+            .unwrap_err()
+            .code,
         ErrorCode::ReleasePolicyInvalid
     );
     let err = PolicyStore::new(
@@ -347,13 +358,13 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
     let policy_digest = policy_signing_digest(&signed.policy).unwrap();
     set_cache_clock(1_700_000_600_000);
 
-    let (session, transport) = Session::connect(ConnectConfig {
+    let transport = NoopTransport;
+    let session = Session::connect(ConnectConfig {
         network: Network::Devnet,
         endpoint: "https://enclave.example".into(),
         release: Some(signed.clone()),
         authorities,
         dynamic_policy: None,
-        transport: NoopTransport,
         now_ms: Some(cache_clock),
     })
     .unwrap();

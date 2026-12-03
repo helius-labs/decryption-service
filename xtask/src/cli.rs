@@ -1,6 +1,3 @@
-//! Command-line argument definitions, validation, and path normalization.
-
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use anyhow::{ensure, Result};
@@ -102,9 +99,6 @@ pub(crate) struct PromoteArgs {
     /// Allow promoting on Day-0 before any signed mainnet policy exists yet.
     #[arg(long)]
     pub(crate) allow_bootstrap: bool,
-    /// Skip `tvc app set-live-deploy` and only run preflight + live post-cutover verification.
-    #[arg(long)]
-    pub(crate) skip_set_live: bool,
 }
 
 #[derive(Args)]
@@ -139,15 +133,9 @@ pub(crate) struct DevnetArgs {
     /// Optional devnet policy pin JSON for policy compatibility and synthetic round-trip check.
     #[arg(long)]
     pub(crate) policy: Option<PathBuf>,
-    /// Optional devnet HTTPS origin for synthetic PublicKeys + Decrypt verification.
+    /// Devnet HTTPS origin for the synthetic PublicKeys + Decrypt check (defaults to `SPR_E2E_ENDPOINT`; needs `SPR_E2E_API_KEY`).
     #[arg(long)]
     pub(crate) endpoint: Option<String>,
-    /// Environment variable holding the devnet API key (defaults to `SPR_E2E_API_KEY`).
-    #[arg(long, default_value = "SPR_E2E_API_KEY")]
-    pub(crate) api_key_env: String,
-    /// Maximum seconds to wait for `tvc deploy get-status` to report READY.
-    #[arg(long, default_value_t = 300)]
-    pub(crate) ready_timeout_secs: u64,
 }
 
 #[derive(Subcommand)]
@@ -178,7 +166,7 @@ pub(crate) struct PolicyProposeArgs {
     /// Optional JSON file with a second QOS IdentityPcrs tuple for zero-downtime QOS transitions.
     #[arg(long)]
     pub(crate) extra_qos_pcrs: Option<PathBuf>,
-    /// Optional previous SignedReleasePolicy JSON to enforce strict monotonicity against.
+    /// Optional previous SignedReleasePolicy JSON to enforce monotonicity against.
     #[arg(long)]
     pub(crate) previous_policy: Option<PathBuf>,
     /// Output path (defaults to `policy-proposal.json`, or `client/sdk/releases/devnet.json` with `--devnet-sign`).
@@ -234,7 +222,7 @@ pub(crate) struct PolicyVerifyArgs {
     pub(crate) policy: PathBuf,
     #[arg(long)]
     pub(crate) network: Network,
-    /// Optional previous policy JSON to verify strict monotonicity against.
+    /// Optional previous policy JSON to verify monotonicity against.
     #[arg(long)]
     pub(crate) previous_policy: Option<PathBuf>,
     /// Also verify compatibility against the live enclave's deployment and Boot Proof.
@@ -291,18 +279,6 @@ impl Command {
                 if let Some(id) = &args.deploy_id {
                     validate_deploy_id(id)?;
                 }
-                let mut seen = HashSet::new();
-                for op in &args.operator_ids {
-                    ensure!(!op.trim().is_empty(), "--operator-id must not be empty");
-                    ensure!(
-                        seen.insert(op.as_str()),
-                        "duplicate --operator-id value '{op}'"
-                    );
-                }
-                ensure!(
-                    args.ready_timeout_secs > 0,
-                    "--ready-timeout-secs must be positive"
-                );
             }
             Self::Policy { action } => match action {
                 PolicyCommand::Propose(args) => {
@@ -326,13 +302,7 @@ impl Command {
                         "specify exactly one of --secret-key-env or --secret-key-file"
                     );
                 }
-                PolicyCommand::Assemble(args) => {
-                    ensure!(
-                        !args.signatures.is_empty(),
-                        "assemble requires at least one signature file"
-                    );
-                }
-                PolicyCommand::Verify(_) => {}
+                PolicyCommand::Assemble(_) | PolicyCommand::Verify(_) => {}
             },
         }
         Ok(())

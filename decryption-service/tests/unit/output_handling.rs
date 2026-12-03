@@ -96,7 +96,7 @@ fn a_signed_empty_batch_returns_the_nullifier_secret() {
 }
 
 #[test]
-fn a_batch_past_the_old_item_cap_still_opens() {
+fn a_batch_of_300_items_opens() {
     let service = service();
     let owner = recipient_signer();
     let (viewing, _) = service_keys(&service, &owner);
@@ -122,7 +122,7 @@ fn a_ring_deposit_uses_its_own_cipher_and_requires_slot_zero() {
         salt: salt.to_vec(),
         slot_index: 0,
         label: DecryptLabel::RingDeposit,
-        kdf: spr_decryption_wire::KdfMode::HkdfSha256Ctr,
+        kdf: spr_decryption_wire::protocol::KdfMode::HkdfSha256Ctr,
     };
     let transfer = DecryptItem {
         label: DecryptLabel::Transfer,
