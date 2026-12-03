@@ -10,9 +10,9 @@ Senders can encrypt Solana Privacy Rings (SPR) notes to any on-curve Solana addr
 | --- | --- | --- |
 | `spr-decryption-service` | `decryption-service/` | Nitro enclave server (`enclave/` QOS boot & NSM clock/attestation, `http/` HTTP/1 `hyper` routing & limits, `ops/` transport-free crypto/auth/cipher, `error.rs`). |
 | `spr-decryption-wire` | `wire/` | Shared wire structs, JCS/hex codecs, QOS P-256 envelope helpers, release-policy verification, and test vectors. |
-| `spr-decryption-client` | `client/rust/` | Rust client (`OperationsClient`, `DecryptionClient`), dynamic policy store, Boot Proof and App Proof verification. |
+| `spr-decryption-client` | `client/rust/` | Rust client (`attestation/` Nitro, manifest, & dynamic policy store, `connection/` HTTP & session transport, `client/` `OperationsClient` & `DecryptionClient`, `error.rs`). |
 | `@heliuslabs/spr-decryption-service` | `client/sdk/` | TypeScript client matching the Rust client's verification and wire contracts. |
-| `xtask` | `xtask/` | Operator release CLI (`stage`, `review`, `promote`, `rollback`, `policy`) and fixture tooling. |
+| `xtask` | `xtask/` | Operator release CLI (`cli.rs`, `config.rs`, `deploy/`, `policy/`, `tools.rs`) and fixture tooling. |
 | Examples | `examples/{rust,typescript,turnkey}/` | Loopback and localnet send/claim/sweep examples. |
 
 ## Glossary

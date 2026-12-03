@@ -235,3 +235,13 @@ Reports remaining lifetime and warning/critical status (`< 14d` warning,
   killed and reaped after 60 seconds.
 - Interactive `tvc deploy approve` and `--reproduce` local Docker builds inherit
   stdio without the 60-second check cap.
+
+---
+
+## Module layout
+
+- `src/main.rs` & `src/cli.rs` — Clap CLI definition, input validation, path resolution, and command dispatch.
+- `src/config.rs` — Declarative `release.json` / `*.app.json` loading, `ReleaseContext`, and JSON/hex helpers.
+- `src/deploy/` — OCI image & SLSA provenance (`image.rs`), Turnkey `tvc` CLI state machine (`tvc.rs`), `ManifestV2` + live enclave verification (`manifest.rs`), and `stage`/`review`/`promote`/`rollback`/`devnet` commands (`commands.rs`).
+- `src/policy/` — Policy file loading & compatibility gates (`store.rs`), offline proposal/signing/assembly/expiry (`ceremony.rs`), and `policy` commands (`commands.rs`).
+- `src/tools.rs` — Bounded, timeout-reaped subprocess runners and the `xtask/release-api.ts` bridge.
