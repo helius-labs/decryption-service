@@ -226,9 +226,8 @@ fn mainnet_binding_fails_closed_when_unpinned_and_validates_anchors() {
 #[test]
 fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use spr_decryption_wire::constants::MAX_CLOCK_SKEW_MS;
+    use spr_decryption_wire::constants::{MAX_CLOCK_SKEW_MS, SHA256_LEN};
     use spr_decryption_wire::crypto::sign_p256_message;
 
     thread_local! {
@@ -280,26 +279,16 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
         let mut digest = [0u8; SHA256_LEN];
         digest[0..8].copy_from_slice(&(i as u64).to_be_bytes());
         bounded.insert(
-            VerifiedBootKey::Direct {
+            VerifiedBootKey {
                 policy_digest: digest,
                 ephemeral_key: ephemeral_bytes,
+                boot_digest: boot_proof_digest(&boot_a),
             },
             bounds,
         );
     }
     assert_eq!(bounded.entries.lock().unwrap().len(), 1);
 
-    // Build a devnet Session with a counting BootProofs backend and a signed AppProof.
-    struct CountingBootProofs {
-        calls: AtomicUsize,
-        boot: BootProof,
-    }
-    impl BootProofs for CountingBootProofs {
-        fn boot_proof(&self, _: &[u8; QOS_P256_PUBLIC_LEN]) -> Result<BootProof, ClientError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(self.boot.clone())
-        }
-    }
     struct NoopTransport;
     impl Transport for NoopTransport {
         fn get(&self, _: &str, _: usize) -> Result<Vec<u8>, ClientError> {
@@ -345,10 +334,6 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
         authorities,
         dynamic_policy: None,
         transport: NoopTransport,
-        boot_proofs: CountingBootProofs {
-            calls: AtomicUsize::new(0),
-            boot: boot_a.clone(),
-        },
         now_ms: Some(cache_clock),
     })
     .unwrap();
@@ -362,52 +347,18 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
         signature: signature.to_vec(),
     };
 
-    // 1. Direct mode: pre-seeded verified entry skips BootProofs lookup & verification.
-    session.boot_cache.insert(
-        VerifiedBootKey::Direct {
-            policy_digest,
-            ephemeral_key: ephemeral_bytes,
-        },
-        bounds,
-    );
-    session
-        .verify_operation_key(&app_proof, &transport)
-        .expect("direct cache hit skips boot_proof lookup");
-    assert_eq!(session.boot_proofs.calls.load(Ordering::SeqCst), 0);
-
-    // Moving clock before attestation_ms - MAX_CLOCK_SKEW_MS misses cache and fails closed.
-    set_cache_clock(bounds.attestation_ms - MAX_CLOCK_SKEW_MS - 1);
-    let err = session
-        .verify_operation_key(&app_proof, &transport)
-        .unwrap_err();
+    // Missing Boot Proof always fails closed on attested sessions.
     assert!(matches!(
-        err,
-        ClientError::Protocol(TvcError {
+        session.verify_reply_boot_cached(&app_proof, None, &transport),
+        Err(ClientError::Protocol(TvcError {
             code: ErrorCode::BootProofUnverified,
-            ..
-        })
+            detail: Some("decode"),
+        }))
     ));
-    assert_eq!(session.boot_proofs.calls.load(Ordering::SeqCst), 1);
 
-    // Moving clock past root_not_after_ms (while policy is still valid) also misses cache.
-    set_cache_clock(bounds.root_not_after_ms + 1);
-    let err = session
-        .verify_operation_key(&app_proof, &transport)
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        ClientError::Protocol(TvcError {
-            code: ErrorCode::BootProofUnverified,
-            ..
-        })
-    ));
-    assert_eq!(session.boot_proofs.calls.load(Ordering::SeqCst), 2);
-
-    // 2. Bundled mode: pre-seeded entry for exact (policy, key, boot_digest) hits cache,
-    //    but tampering AppProof signature, BootProof bytes, or policy expiry still fails closed.
-    set_cache_clock(1_700_000_600_000);
+    // Pre-seeded entry for exact (policy, key, boot_digest) hits cache within bounds.
     session.boot_cache.insert(
-        VerifiedBootKey::Bundled {
+        VerifiedBootKey {
             policy_digest,
             ephemeral_key: ephemeral_bytes,
             boot_digest: boot_proof_digest(&boot_a),
@@ -415,14 +366,36 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
         bounds,
     );
     session
-        .verify_reply_boot_cached(&app_proof, &boot_a, &transport)
-        .expect("bundled cache hit accepts exact verified reply");
+        .verify_reply_boot_cached(&app_proof, Some(&boot_a), &transport)
+        .expect("cache hit accepts exact verified reply");
+
+    // Moving clock before attestation_ms - MAX_CLOCK_SKEW_MS misses cache and fails closed.
+    set_cache_clock(bounds.attestation_ms - MAX_CLOCK_SKEW_MS - 1);
+    assert!(matches!(
+        session.verify_reply_boot_cached(&app_proof, Some(&boot_a), &transport),
+        Err(ClientError::Protocol(TvcError {
+            code: ErrorCode::BootProofUnverified,
+            ..
+        }))
+    ));
+
+    // Moving clock past root_not_after_ms (while policy is still valid) also misses cache.
+    set_cache_clock(bounds.root_not_after_ms + 1);
+    assert!(matches!(
+        session.verify_reply_boot_cached(&app_proof, Some(&boot_a), &transport),
+        Err(ClientError::Protocol(TvcError {
+            code: ErrorCode::BootProofUnverified,
+            ..
+        }))
+    ));
+
+    set_cache_clock(1_700_000_600_000);
 
     // Tampered AppProof signature is ALWAYS rejected even on a Boot Proof cache hit.
     let mut bad_sig = app_proof.clone();
     bad_sig.signature[0] ^= 1;
     assert!(matches!(
-        session.verify_reply_boot_cached(&bad_sig, &boot_a, &transport),
+        session.verify_reply_boot_cached(&bad_sig, Some(&boot_a), &transport),
         Err(ClientError::Protocol(TvcError {
             code: ErrorCode::InvalidSignature,
             ..
@@ -433,7 +406,7 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
     let mut tampered_boot = boot_a.clone();
     tampered_boot.attestation[0] ^= 1;
     assert!(matches!(
-        session.verify_reply_boot_cached(&app_proof, &tampered_boot, &transport),
+        session.verify_reply_boot_cached(&app_proof, Some(&tampered_boot), &transport),
         Err(ClientError::Protocol(TvcError {
             code: ErrorCode::BootProofUnverified,
             ..
@@ -443,7 +416,7 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
     // Expired release policy fails closed even with a cached Boot Proof.
     set_cache_clock(signed.policy.expires_at_ms + 1);
     assert!(matches!(
-        session.verify_reply_boot_cached(&app_proof, &boot_a, &transport),
+        session.verify_reply_boot_cached(&app_proof, Some(&boot_a), &transport),
         Err(ClientError::Protocol(TvcError {
             code: ErrorCode::ExpiredRequest,
             ..

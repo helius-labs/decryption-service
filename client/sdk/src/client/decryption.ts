@@ -2,7 +2,7 @@ import { ShieldedAddress, ShieldedPublicKey, type Bytes32 } from "@heliuslabs/sp
 import { X25519PublicKey, type Bytes31 } from "@heliuslabs/spr/keypair";
 import { getAddressEncoder, type Address, type MessagePartialSigner } from "@solana/kit";
 
-import type { BootProofResolver, EnclaveBackend } from "../connection/backend.js";
+import type { EnclaveBackend } from "../connection/backend.js";
 import type { DecryptionServiceTransport } from "../connection/http.js";
 import { createPolicyStore, defaultPolicyUrl, requireHttpsPolicyUrl } from "../connection/policy.js";
 import { requestScope, type DecryptionServiceRequestOptions } from "../connection/request.js";
@@ -61,17 +61,10 @@ type ServiceOptions = {
   readonly requestTimeoutMs?: number;
 };
 
-/** Posts `/v1/decryption/operations`. The reply includes the Boot Proof. */
+/** Posts `/v1/decryption/operations`. Every reply carries that replica's Boot Proof. */
 export type DecryptionServiceConfig = ServiceOptions & {
   /** Sent as `x-api-key`. */
   readonly apiKey: string;
-  readonly resolveBootProof?: undefined;
-};
-
-/** Dials the enclave URL and fetches each Boot Proof. */
-export type EnclaveDecryptionServiceConfig = ServiceOptions & {
-  readonly resolveBootProof: BootProofResolver;
-  readonly apiKey?: undefined;
 };
 
 /** Plaintexts in item order, plus the address's nullifier secret. The caller owns `nullifierSecret` and wipes it. */
@@ -217,20 +210,13 @@ export function decryptionServiceFromSession(
 }
 
 /**
- * `keys` and `decrypt` against `config.endpoint`. The request names the Quorum
- * key in the signed pin. With `apiKey`, each call posts `/v1/decryption/operations`
- * and checks that reply's Boot Proof together with its App Proof. With
- * `resolveBootProof`, the client dials the enclave and fetches each proof.
+ * `keys` and `decrypt` against `config.endpoint`. Each request names the Quorum
+ * key in the signed pin, posts `POST /v1/decryption/operations`, and checks that
+ * reply's Boot Proof together with its App Proof before opening the result.
  */
 export function createDecryptionService(
-  config: DecryptionServiceConfig | EnclaveDecryptionServiceConfig,
+  config: DecryptionServiceConfig,
 ): DecryptionService {
-  if (config.resolveBootProof !== undefined) {
-    return createClient(config, {
-      endpoint: config.endpoint,
-      resolveBootProof: config.resolveBootProof,
-    });
-  }
   const endpoint = new URL(config.endpoint);
   if (
     endpoint.protocol !== "https:" ||

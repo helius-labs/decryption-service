@@ -1,26 +1,21 @@
-import { awaitWithSignal } from "./request.js";
 import { DecryptionServiceError } from "../wire/error.js";
 import { canonicalizeJsonValue } from "../wire/jcs.js";
 import { parseStrictJson } from "../wire/json.js";
-import type {
-  TurnkeyAppProofWire,
-  TurnkeyBootProofWire,
-} from "../attestation/turnkey.js";
-import { endpointUrl, fetchWithSignal, httpError, readBoundedText, type DecryptionServiceTransport } from "./http.js";
-
-export type ResolveBootProofInput = {
-  readonly appProof: TurnkeyAppProofWire;
-  readonly bootProofLookupKey: string;
-  readonly signal?: AbortSignal;
-};
-
-export type BootProofResolver = (input: ResolveBootProofInput) => Promise<TurnkeyBootProofWire>;
+import type { TurnkeyBootProofWire } from "../attestation/turnkey.js";
+import {
+  endpointUrl,
+  fetchWithSignal,
+  httpError,
+  readBoundedText,
+  type DecryptionServiceTransport,
+} from "./http.js";
 
 export type EnclaveBackend = {
   readonly endpoint: URL;
-  readonly resolveBootProof?: BootProofResolver;
-  /** Sent as `x-api-key`. The reply then includes the Boot Proof. */
+  /** Sent as `x-api-key`. Required for attested endpoints. */
   readonly apiKey?: string;
+  /** Loopback local-dev testkit mode (no `x-api-key`, accepts `bootProof: null`). */
+  readonly localUnattested?: true;
 };
 
 /** The enclave's request fields around the ciphertext. */
@@ -43,27 +38,37 @@ function operationHttpErrorCode(status: number): string {
   return "OperationRejected";
 }
 
-function postOperation(
-  backend: EnclaveBackend,
-  route: "operations",
+function postJson(
   transport: DecryptionServiceTransport,
+  url: URL,
   body: string,
   signal?: AbortSignal,
 ): Promise<Response> {
-  const apiKey = backend.apiKey;
-  if (apiKey === undefined || !apiKey.trim()) throw new DecryptionServiceError("InvalidServiceConfig");
-  return fetchWithSignal(transport, endpointUrl(backend.endpoint, `/v1/decryption/${route}`), {
+  return fetchWithSignal(transport, url, {
     method: "POST",
-    redirect: "error",
-    headers: { "content-type": "application/json", "x-api-key": apiKey },
+    headers: { "content-type": "application/json" },
     body,
   }, signal);
 }
 
-function postJson(transport: DecryptionServiceTransport, url: URL, body: string, signal?: AbortSignal): Promise<Response> {
+function postOperation(
+  backend: EnclaveBackend,
+  transport: DecryptionServiceTransport,
+  body: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const url = endpointUrl(backend.endpoint, "/v1/decryption/operations");
+  if (backend.localUnattested === true) {
+    return postJson(transport, url, body, signal);
+  }
+  const apiKey = backend.apiKey;
+  if (apiKey === undefined || !apiKey.trim()) {
+    throw new DecryptionServiceError("InvalidServiceConfig");
+  }
   return fetchWithSignal(transport, url, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    redirect: "error",
+    headers: { "content-type": "application/json", "x-api-key": apiKey },
     body,
   }, signal);
 }
@@ -94,41 +99,16 @@ export async function fetchDiscovery(
   transport: DecryptionServiceTransport,
   signal?: AbortSignal,
 ): Promise<string> {
-  const response = await fetchWithSignal(transport, endpointUrl(endpoint, "/v1/info"), undefined, signal);
+  const response = await fetchWithSignal(
+    transport,
+    endpointUrl(endpoint, "/v1/info"),
+    undefined,
+    signal,
+  );
   return readAnswer(response, "DiscoveryUntrusted", MAX_DISCOVERY_RESPONSE_BYTES, signal);
 }
 
-/** Looks up the Boot Proof for the replica that signed `appProof`. */
-export function lookupBootProof(
-  backend: EnclaveBackend,
-  appProof: TurnkeyAppProofWire,
-  signal?: AbortSignal,
-): Promise<TurnkeyBootProofWire> {
-  if (!backend.resolveBootProof) {
-    return Promise.reject(new DecryptionServiceError("BootProofUnverified"));
-  }
-  return awaitWithSignal(backend.resolveBootProof({
-    appProof,
-    bootProofLookupKey: appProof.publicKey,
-    ...(signal ? { signal } : {}),
-  }), signal);
-}
-
-/** Posts the encrypted request to the enclave and bounds the response. */
-export async function sendToEnclave(
-  endpoint: URL,
-  request: EncryptedRequestWire,
-  transport: DecryptionServiceTransport,
-  maxAnswerBytes: bigint,
-  signal?: AbortSignal,
-): Promise<string> {
-  const response = await postJson(
-    transport, endpointUrl(endpoint, "/v1/operations"), canonicalizeJsonValue(request), signal,
-  );
-  return readAnswer(response, operationHttpErrorCode(response.status), maxAnswerBytes, signal);
-}
-
-/** Posts one operation. With an API key, the answer is the enclave response plus that replica's Boot Proof. */
+/** Posts one operation to `POST /v1/decryption/operations`. */
 export async function sendOperation(
   backend: EnclaveBackend,
   request: EncryptedRequestWire,
@@ -136,11 +116,11 @@ export async function sendOperation(
   maxAnswerBytes: bigint,
   signal?: AbortSignal,
 ): Promise<{ responseText: string; bootProof?: TurnkeyBootProofWire }> {
-  if (backend.apiKey === undefined) {
-    return { responseText: await sendToEnclave(backend.endpoint, request, transport, maxAnswerBytes, signal) };
-  }
   const response = await postOperation(
-    backend, "operations", transport, canonicalizeJsonValue(request), signal,
+    backend,
+    transport,
+    canonicalizeJsonValue(request),
+    signal,
   );
   const text = await readAnswer(
     response,
@@ -148,12 +128,26 @@ export async function sendOperation(
     maxAnswerBytes + MAX_BOOT_PROOF_BYTES,
     signal,
   );
-  const answer = parseStrictJson<{ response: unknown; bootProof: TurnkeyBootProofWire }>(
-    text, ["response", "bootProof"],
+  const answer = parseStrictJson<{ response: unknown; bootProof: unknown }>(
+    text,
+    ["response", "bootProof"],
   );
   const responseText = JSON.stringify(answer.response);
   if (BigInt(new TextEncoder().encode(responseText).length) > maxAnswerBytes) {
     throw new DecryptionServiceError("ResponseTooLarge");
   }
-  return { responseText, bootProof: answer.bootProof };
+  if (backend.localUnattested === true) {
+    if (answer.bootProof !== null) {
+      throw new DecryptionServiceError("BootProofUnverified", "decode");
+    }
+    return { responseText };
+  }
+  if (
+    answer.bootProof === null ||
+    typeof answer.bootProof !== "object" ||
+    Array.isArray(answer.bootProof)
+  ) {
+    throw new DecryptionServiceError("BootProofUnverified", "decode");
+  }
+  return { responseText, bootProof: answer.bootProof as TurnkeyBootProofWire };
 }

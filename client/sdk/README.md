@@ -20,6 +20,6 @@ const keys = await service.keys(owner);
 
 Pass `recipient` to the SPR transfer builder. The transfer publishes the recipient's Solana address.
 
-Mainnet ignores a policy that tries to choose its own trust anchors. The pins are in [trust/mainnet.json](trust/mainnet.json). Pass `resolveBootProof` instead of `apiKey` to dial an enclave URL and fetch each Boot Proof.
+Mainnet ignores a policy that tries to choose its own trust anchors. The pins are in [trust/mainnet.json](trust/mainnet.json).
 
 [Examples](../../examples/typescript) · [Turnkey flow](../../examples/turnkey)

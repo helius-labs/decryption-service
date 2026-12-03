@@ -562,3 +562,42 @@ fn connect_dynamic_defaults_to_canonical_policy_cdn_url() {
         Some(spr_decryption_wire::DEFAULT_MAINNET_POLICY_URL)
     );
 }
+
+#[test]
+fn rejects_null_boot_proof_on_attested_client() {
+    let (transport, _) = gate();
+    let (release, authorities) = signed_policy(&transport);
+    let client = OperationsClient::connect(
+        Network::Devnet,
+        OperationsConfig::new("https://gate.example", "test-key"),
+        release,
+        authorities,
+        transport,
+    )
+    .expect("connect");
+
+    let body = serde_json::json!({
+        "response": {
+            "version": API_VERSION,
+            "request_id": "00".repeat(32),
+            "encrypted_result": "00",
+            "tvc_app_proof": {
+                "scheme": TVC_APP_PROOF_SCHEME,
+                "public_key": "00".repeat(130),
+                "proof_payload": "{}",
+                "signature": "00".repeat(64),
+            },
+        },
+        "bootProof": null,
+    });
+    let err = client
+        .open_http(jcs_serialize(&body).unwrap().as_bytes())
+        .expect_err("null bootProof must fail closed on attested client");
+    assert!(matches!(
+        err,
+        ClientError::Protocol(TvcError {
+            code: ErrorCode::BootProofUnverified,
+            detail: Some("decode"),
+        })
+    ));
+}

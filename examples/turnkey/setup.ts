@@ -97,13 +97,10 @@ export async function setup() {
     turnkeyClient(env("TURNKEY_ORGANIZATION_ID"), env("TURNKEY_API_PUBLIC_KEY"), env("TURNKEY_API_PRIVATE_KEY")),
     env("TURNKEY_SOLANA_ADDRESS"),
   );
-  const tvcOrganization = env("TVC_ORG_ID");
-  const tvc = turnkeyClient(tvcOrganization, env("TVC_API_KEY_PUBLIC"), env("TVC_API_KEY_PRIVATE"));
   const service = createDecryptionService({
     network,
     endpoint: new URL(env("DECRYPTION_SERVICE_URL")),
-    resolveBootProof: async ({ bootProofLookupKey }) =>
-      (await tvc.getBootProof({ organizationId: tvcOrganization, ephemeralKey: bootProofLookupKey })).bootProof,
+    apiKey: process.env["DECRYPTION_SERVICE_API_KEY"]?.trim() || env("API_KEY"),
   });
   return { zolana, sender: signer, recipient: signer, service };
 }

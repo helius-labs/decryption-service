@@ -1,5 +1,5 @@
 //! Bounded cache of cryptographically verified Boot Proofs keyed by policy,
-//! replica ephemeral key, and (for bundled replies) exact Boot Proof digest.
+//! replica ephemeral key, and exact Boot Proof digest.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -12,18 +12,10 @@ use crate::attestation::{BootProof, VerifiedBootBounds};
 pub(super) const MAX_VERIFIED_BOOT_CACHE_ENTRIES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum VerifiedBootKey {
-    /// Direct enclave mode: `BootProofs::boot_proof(&ephemeral_key)` verified for `(policy_digest, ephemeral_key)`.
-    Direct {
-        policy_digest: [u8; SHA256_LEN],
-        ephemeral_key: [u8; QOS_P256_PUBLIC_LEN],
-    },
-    /// Reply-carried Boot Proof mode: binds the exact Boot Proof payload alongside policy and key.
-    Bundled {
-        policy_digest: [u8; SHA256_LEN],
-        ephemeral_key: [u8; QOS_P256_PUBLIC_LEN],
-        boot_digest: [u8; SHA256_LEN],
-    },
+pub(super) struct VerifiedBootKey {
+    pub(super) policy_digest: [u8; SHA256_LEN],
+    pub(super) ephemeral_key: [u8; QOS_P256_PUBLIC_LEN],
+    pub(super) boot_digest: [u8; SHA256_LEN],
 }
 
 pub(super) struct VerifiedBootCache {

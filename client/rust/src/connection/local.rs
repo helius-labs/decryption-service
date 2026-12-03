@@ -43,7 +43,7 @@ struct Testkit {
 pub(crate) fn connect<T: Transport>(
     endpoint: String,
     transport: T,
-) -> Result<(Session<()>, T), ClientError> {
+) -> Result<(Session, T), ClientError> {
     require_loopback(&endpoint)?;
     let testkit: Testkit = parse_strict_json(TESTKIT_JSON)?;
     if testkit.version != 1 {

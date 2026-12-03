@@ -63,6 +63,19 @@ impl Service {
         }
     }
 
+    #[cfg(feature = "local-dev")]
+    pub(crate) fn new_local(info: ServiceInfo, ephemeral: P256Pair, quorum: P256Pair) -> Self {
+        let mut service = Self::new(info, ephemeral, quorum);
+        service.boot_proof = Some("null".to_owned());
+        service
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_boot_proof(mut self) -> Self {
+        self.boot_proof = Some("null".to_owned());
+        self
+    }
+
     /// Configures global and per-project in-flight admission limits.
     pub fn with_concurrency_limits(mut self, limits: ConcurrencyLimits) -> io::Result<Self> {
         if limits.max_in_flight == 0 || limits.max_in_flight_per_project == 0 {

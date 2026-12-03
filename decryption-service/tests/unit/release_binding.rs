@@ -39,7 +39,7 @@ fn a_request_is_bound_to_the_quorum_key() {
 
 #[tokio::test]
 async fn the_router_advertises_the_operations_and_serves_them() {
-    let service = std::sync::Arc::new(service());
+    let service = std::sync::Arc::new(service().with_test_boot_proof());
     let response = testing::send(
         &service,
         Request::get("/v1/info")
@@ -61,13 +61,15 @@ async fn the_router_advertises_the_operations_and_serves_them() {
     let body = jcs_serialize(&envelope(&service, &request)).unwrap();
     let response = testing::send(
         &service,
-        Request::post("/v1/operations")
+        Request::post("/v1/decryption/operations")
             .header(CONTENT_TYPE, "application/json")
             .body(testing::bytes_body(body))
             .unwrap(),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let result = open(&service, &request, &testing::body(response).await);
+    let parsed: serde_json::Value = parse_strict_json(&testing::body(response).await).unwrap();
+    let response_json = serde_json::to_string(&parsed["response"]).unwrap();
+    let result = open(&service, &request, &response_json);
     assert!(matches!(result, ServiceResult::PublicKeys { .. }));
 }

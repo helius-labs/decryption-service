@@ -50,9 +50,14 @@ async function fixture() {
     version: API_VERSION, request_id: requestId,
     encrypted_result: encodeLowerHex(ciphertext), tvc_app_proof: proof,
   };
+  const bootProof = {
+    awsAttestationDocB64: "AA==",
+    ephemeralPublicKeyHex: ephemeral,
+    qosManifestEnvelopeB64: "AA==",
+  };
   const verifyOperationAppProof = vi.fn(async () => {});
   const context: ConnectedTvcRuntime = {
-    backend: { endpoint: new URL("https://enclave.example") },
+    backend: { endpoint: new URL("https://enclave.example"), apiKey: "test-key" },
     target: {
       network: "devnet",
       quorumKeyId: "quorum",
@@ -61,7 +66,7 @@ async function fixture() {
       maxEncryptedRequestBytes: BigInt(MAX_ENCRYPTED_REQUEST_BYTES),
       maxEncryptedResponseBytes: BigInt(MAX_ENCRYPTED_REQUEST_BYTES),
     },
-    transport: { fetch: async () => Response.json(response) },
+    transport: { fetch: async () => Response.json({ response, bootProof }) },
     releasePolicyValidFromMs: 0n, releasePolicyExpiresAtMs: 2n, nowMs: () => 1n,
     trustVerifier: { verifyOperationAppProof },
   };
@@ -75,14 +80,14 @@ async function fixture() {
     response.encrypted_result = encodeLowerHex(ciphertext);
     sign({ ...payload, result_digest: encodeLowerHex(resultDigest(ciphertext)) });
   }
-  return { context, exchange, result, response, proof, payload, sign, receiver, replyWith, verifyOperationAppProof };
+  return { context, exchange, result, response, bootProof, proof, payload, sign, receiver, replyWith, verifyOperationAppProof };
 }
 
 describe("operation replies", () => {
   it("opens only a reply signed by the replica for this request and ciphertext", async () => {
     const f = await fixture();
     await expect(sealedExchange(f.context, f.exchange)).resolves.toBe(f.result);
-    expect(f.verifyOperationAppProof).toHaveBeenCalledWith(expect.objectContaining({ publicKey: ephemeral }), undefined);
+    expect(f.verifyOperationAppProof).toHaveBeenCalledWith(expect.objectContaining({ publicKey: ephemeral }), undefined, f.bootProof);
   });
 
   it.each([

@@ -203,11 +203,10 @@ describe("verification", () => {
   it("builds the request target from the pin and does not contact the enclave", async () => {
     const { signedPolicy, authorities } = connectFixture();
     const fetch = vi.fn();
-    const resolveBootProof = vi.fn();
     const verified = await verify({
       backend: {
-        endpoint: new URL("https://tvc.example.invalid/api/tvc/"),
-        resolveBootProof,
+        endpoint: new URL("https://tvc.example.invalid"),
+        apiKey: "test-key",
       },
       network: "devnet",
       release: { releasePolicy: signedPolicy, releaseAuthorities: authorities },
@@ -219,7 +218,6 @@ describe("verification", () => {
       quorumKeyId: "quorum-connect",
     });
     expect(fetch).not.toHaveBeenCalled();
-    expect(resolveBootProof).not.toHaveBeenCalled();
   });
 
   it("reads the clock per use instead of freezing one instant", async () => {
@@ -267,7 +265,7 @@ describe("the client's network", () => {
     const fetch = vi.fn();
     const verified = verify({
       network: "mainnet",
-      backend: { endpoint: new URL("https://tvc.example.invalid"), resolveBootProof: vi.fn() },
+      backend: { endpoint: new URL("https://tvc.example.invalid"), apiKey: "test-key" },
       release: { releasePolicy: signedPolicy, releaseAuthorities: authorities },
       nowMs: () => 1_750_000_000_000n,
       transport: { fetch },
@@ -548,42 +546,19 @@ describe("verified Boot Proof cache", () => {
     expect(verifyBootProofMock).toHaveBeenCalledTimes(4);
   });
 
-  it("caches verified direct Boot Proofs per (policy, key) to skip redundant lookups within bounds", async () => {
-    const { signedPolicy, authorities, bootProof, appProof } = await cacheFixture();
-    let now = 1_750_000_600_000n;
-    const bounds = {
-      attestationTimestampMs: 1_750_000_500_000n,
-      rootNotBeforeMs: 1_600_000_000_000n,
-      rootNotAfterMs: 1_760_000_000_000n,
-    };
-    verifyBootProofMock.mockResolvedValue(bounds);
-    const resolveBootProof = vi.fn().mockResolvedValue(bootProof);
-
+  it("rejects replies missing a bundled Boot Proof", async () => {
+    const { signedPolicy, authorities, appProof } = await cacheFixture();
     const runtime = await verify({
       network: "devnet",
-      backend: { endpoint: new URL("https://enclave.example"), resolveBootProof },
+      backend: { endpoint: new URL("https://gate.example"), apiKey: "test-key" },
       release: { releasePolicy: signedPolicy, releaseAuthorities: authorities },
-      nowMs: () => now,
+      nowMs: () => 1_750_000_600_000n,
       transport: { fetch: vi.fn() },
     });
 
-    // First reply fetches and verifies the Boot Proof once.
-    await runtime.trustVerifier.verifyOperationAppProof(appProof);
-    expect(resolveBootProof).toHaveBeenCalledTimes(1);
-    expect(verifyBootProofMock).toHaveBeenCalledTimes(1);
-
-    // Second reply from the same replica skips both Boot Proof lookup and verification.
-    await runtime.trustVerifier.verifyOperationAppProof(appProof);
-    expect(resolveBootProof).toHaveBeenCalledTimes(1);
-    expect(verifyBootProofMock).toHaveBeenCalledTimes(1);
-
-    // Past rootNotAfterMs: misses cache and re-fetches / re-verifies.
-    now = bounds.rootNotAfterMs + 1n;
-    verifyBootProofMock.mockRejectedValueOnce(new Error("BootProofUnverified: aws-chain"));
-    await expect(runtime.trustVerifier.verifyOperationAppProof(appProof)).rejects.toThrow(
-      "BootProofUnverified",
-    );
-    expect(resolveBootProof).toHaveBeenCalledTimes(2);
-    expect(verifyBootProofMock).toHaveBeenCalledTimes(2);
+    await expect(
+      runtime.trustVerifier.verifyOperationAppProof(appProof),
+    ).rejects.toMatchObject({ code: "BootProofUnverified" });
+    expect(verifyBootProofMock).not.toHaveBeenCalled();
   });
 });

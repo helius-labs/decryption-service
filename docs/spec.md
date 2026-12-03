@@ -10,7 +10,7 @@ Senders can encrypt Solana Privacy Rings (SPR) UTXOs to any on-curve Solana addr
 | --- | --- | --- |
 | `spr-decryption-service` | `decryption-service/` | Nitro enclave server (`enclave/` QOS boot & NSM clock/attestation, `http/` HTTP/1 `hyper` routing & limits, `ops/` transport-free crypto/auth/cipher, `error.rs`). |
 | `spr-decryption-wire` | `wire/` | Shared wire structs, JCS/hex codecs, QOS P-256 envelope helpers, release-policy verification, and test vectors. |
-| `spr-decryption-client` | `client/rust/` | Rust client (`attestation/` Nitro, manifest, & dynamic policy store, `connection/` HTTP & session transport, `client/` `OperationsClient` & `DecryptionClient`, `error.rs`). |
+| `spr-decryption-client` | `client/rust/` | Rust client (`attestation/` Nitro, manifest, & dynamic policy store, `connection/` HTTP & session transport, `client/` `OperationsClient` & `ServiceKeys`, `error.rs`). |
 | `@heliuslabs/spr-decryption-service` | `client/sdk/` | TypeScript client matching the Rust client's verification and wire contracts. |
 | `xtask` | `xtask/` | Operator release CLI (`cli.rs`, `config.rs`, `deploy/`, `policy/`, `tools.rs`) and fixture tooling. |
 | Examples | `examples/{rust,typescript,turnkey}/` | Loopback and localnet send/claim/sweep examples. |
@@ -101,7 +101,7 @@ Public hosts are `https://devnet.helius-rpc.com` and `https://mainnet.helius-rpc
 | Constant | Value | Scope |
 | --- | --- | --- |
 | `API_VERSION` | `1` | Wire envelope, request, response, policy |
-| `MAX_ENCRYPTED_REQUEST_BYTES` | `10 MiB` (`10,485,760 B`) | HTTP body cap on `/v1/operations` and `/v1/decryption/operations` |
+| `MAX_ENCRYPTED_REQUEST_BYTES` | `10 MiB` (`10,485,760 B`) | HTTP body cap on `/v1/decryption/operations` |
 | `MAX_ENCRYPTED_RESPONSE_BYTES` | `10 MiB` (`10,485,760 B`) | Max `encrypted_result` binary size |
 | `MAX_PING_BODY_BYTES` | `4 KiB` (`4,096 B`) | HTTP body cap on `/v1/ping` |
 | `MAX_RELEASE_POLICY_BYTES` | `64 KiB` (`65,536 B`) | Max CDN policy response size |
@@ -238,15 +238,13 @@ pub struct ReleasePolicy {
 | # | Route | Description | Access |
 | --- | --- | --- | --- |
 | 1 | `POST /v1/decryption/operations` | Executes `PublicKeys` or `Decrypt` and splices the replica's pre-serialized Boot Proof beside `EncryptedResponse`. | Public (via edge proxy) |
-| 2 | `POST /v1/operations` | Executes `PublicKeys` or `Decrypt` and returns bare `EncryptedResponse` without Boot Proof. | Operator / loopback test |
-| 3 | `GET /v1/boot-proof` | Returns the replica's pre-serialized Boot Proof JSON (`awsAttestationDocB64`, `ephemeralPublicKeyHex`, `qosManifestEnvelopeB64`). | Operator / verification |
-| 4 | `GET /v1/info` | Returns `ServiceInfo` (network, digests, Quorum key metadata, limits). Wallets do not read this route. | Operator / local testkit |
-| 5 | `POST /v1/ping` | Decrypts a `QosPingChallenge` (`<= 4 KiB`) with the Quorum key and signs the exact JCS payload with the Ephemeral key. | Operator / post-promote check |
-| 6 | `GET /health` | Returns `{"status":"Healthy"}`. | Health probes |
+| 2 | `GET /v1/info` | Returns `ServiceInfo` (network, digests, Quorum key metadata, limits). Wallets do not read this route. | Operator / local testkit |
+| 3 | `POST /v1/ping` | Decrypts a `QosPingChallenge` (`<= 4 KiB`) with the Quorum key and signs the exact JCS payload with the Ephemeral key. | Operator / post-promote check |
+| 4 | `GET /health` | Returns `{"status":"Healthy"}`. | Health probes |
 
 All `GET` routes reject non-empty bodies (`413`). Unknown paths return `404`; wrong methods on known paths return `405`.
 
-#### `POST /v1/decryption/operations` (and `POST /v1/operations`)
+#### `POST /v1/decryption/operations`
 
 **Request**
 
@@ -254,12 +252,11 @@ All `GET` routes reject non-empty bodies (`413`). Unknown paths return `404`; wr
 
 **Response**
 
-- `/v1/decryption/operations`: `{"response": <EncryptedResponse>, "bootProof": <BootProof>}` with `Cache-Control: no-store`.
-- `/v1/operations`: `<EncryptedResponse>` with `Cache-Control: no-store`.
+`{"response": <EncryptedResponse>, "bootProof": <BootProof>}` with `Cache-Control: no-store` (in the `local-dev` loopback binary only, `"bootProof": null`, which attested clients reject).
 
 **Admission and envelope checks (before operation dispatch)**
 
-1. For `/v1/decryption/operations`, a self-attested Boot Proof MUST be loaded (`503` if absent, e.g. unattested local-dev).
+1. A self-attested Boot Proof MUST be loaded (`503` if absent on any unattested `Service::new` instance).
 2. `Content-Type` media type MUST be `application/json` (`400`).
 3. If `x-helius-project-id` is present, there MUST be at most one header value of length `1..=64` containing only ASCII alphanumeric characters or `-` (`400`).
 4. Acquire a permit from `InFlightLimiter` (`global < 256`, and `by_project[id] < 16` when project ID is present) before reading the body (`429` with `Retry-After: 1` and `Cache-Control: no-store`). The permit MUST be held inside `spawn_blocking` until execution finishes, even if the caller disconnects.
@@ -292,7 +289,7 @@ All `GET` routes reject non-empty bodies (`413`). Unknown paths return `404`; wr
 
 1. JCS-serialize `ServiceResult` into a zeroizing buffer and seal to `client_response_public_key` as a QOS P-256 AES-256-GCM frame.
 2. Require `encrypted_result.len() <= MAX_ENCRYPTED_RESPONSE_BYTES` (`503`).
-3. Build `OperationProofPayload` (`request_id`, `request_digest`, `result_digest`, `operation`), sign its JCS bytes with the replica's Ephemeral signing key (normalized to low-S P-256), and return `EncryptedResponse` (plus pre-serialized `bootProof` on `/v1/decryption/operations`).
+3. Build `OperationProofPayload` (`request_id`, `request_digest`, `result_digest`, `operation`), sign its JCS bytes with the replica's Ephemeral signing key (normalized to low-S P-256), and return `{"response": <EncryptedResponse>, "bootProof": <BootProof>}`.
 
 **Error mapping (`PublicError`)**
 

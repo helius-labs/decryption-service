@@ -220,62 +220,26 @@ async fn decryption_operations_bundles_verified_self_attested_boot_proof() {
             .unwrap(),
         ENVELOPE
     );
-
-    // GET /v1/boot-proof serves the identical Boot Proof JSON.
-    let direct = testing::send(
-        &service,
-        Request::get("/v1/boot-proof")
-            .body(testing::empty_body())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(direct.status(), StatusCode::OK);
-    let direct_json: serde_json::Value = parse_strict_json(&testing::body(direct).await).unwrap();
-    assert_eq!(direct_json, object["bootProof"]);
 }
 
 #[tokio::test]
-async fn unattested_service_fails_closed_on_boot_proof_routes_and_serves_operations() {
+async fn unattested_service_fails_closed_on_decryption_operations() {
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
     let info = testing::release().service_info([0x22; 32], [0x33; 32], &quorum);
     let service = Arc::new(Service::new(info, ephemeral, quorum));
     let body = public_keys_body(&service, &[0x77; 32]);
 
-    let boot_proof = testing::send(
-        &service,
-        Request::get("/v1/boot-proof")
-            .body(testing::empty_body())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(boot_proof.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        testing::body(boot_proof).await,
-        r#"{"error":"Unavailable"}"#
-    );
-
     let hosted = testing::send(
         &service,
         Request::post("/v1/decryption/operations")
-            .header(CONTENT_TYPE, "application/json")
-            .body(testing::bytes_body(body.clone()))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(hosted.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(testing::body(hosted).await, r#"{"error":"Unavailable"}"#);
-
-    let direct = testing::send(
-        &service,
-        Request::post("/v1/operations")
             .header(CONTENT_TYPE, "application/json")
             .body(testing::bytes_body(body))
             .unwrap(),
     )
     .await;
-    assert_eq!(direct.status(), StatusCode::OK);
-    assert_eq!(direct.headers()[CACHE_CONTROL], "no-store");
+    assert_eq!(hosted.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(testing::body(hosted).await, r#"{"error":"Unavailable"}"#);
 }
 
 struct ControllableNsm {
@@ -325,7 +289,9 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
     let ephemeral = P256Pair::generate().unwrap();
     let info = testing::release().service_info([0x22; 32], [0x33; 32], &quorum);
     let service = Arc::new(
-        Service::new(info, ephemeral, quorum).with_clock(EnclaveClock::nsm(Arc::clone(&clock))),
+        Service::new(info, ephemeral, quorum)
+            .with_test_boot_proof()
+            .with_clock(EnclaveClock::nsm(Arc::clone(&clock))),
     );
     let owner = SigningKey::from_bytes(&[5; 32]);
     let grantee = SigningKey::from_bytes(&[9; 32]);
@@ -341,7 +307,7 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
     // Active within NSM time window (even though real wall time is years away).
     let ok = testing::send(
         &service,
-        Request::post("/v1/operations")
+        Request::post("/v1/decryption/operations")
             .header(CONTENT_TYPE, "application/json")
             .body(testing::bytes_body(grant_body.clone()))
             .unwrap(),
@@ -354,7 +320,7 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
     assert_eq!(clock.refresh_once().unwrap(), base_ms + 120_000);
     let expired = testing::send(
         &service,
-        Request::post("/v1/operations")
+        Request::post("/v1/decryption/operations")
             .header(CONTENT_TYPE, "application/json")
             .body(testing::bytes_body(grant_body))
             .unwrap(),
@@ -384,8 +350,11 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
     let info = testing::release().service_info([0x22; 32], [0x33; 32], &quorum);
-    let stale_service =
-        Arc::new(Service::new(info, ephemeral, quorum).with_clock(EnclaveClock::nsm(stale_clock)));
+    let stale_service = Arc::new(
+        Service::new(info, ephemeral, quorum)
+            .with_test_boot_proof()
+            .with_clock(EnclaveClock::nsm(stale_clock)),
+    );
     let stale_grant = signed_grant(
         &stale_service,
         &owner,
@@ -398,7 +367,7 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
 
     let failed_closed = testing::send(
         &stale_service,
-        Request::post("/v1/operations")
+        Request::post("/v1/decryption/operations")
             .header(CONTENT_TYPE, "application/json")
             .body(testing::bytes_body(stale_grant_body))
             .unwrap(),
@@ -412,7 +381,7 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
 
     let owner_ok = testing::send(
         &stale_service,
-        Request::post("/v1/operations")
+        Request::post("/v1/decryption/operations")
             .header(CONTENT_TYPE, "application/json")
             .body(testing::bytes_body(owner_body))
             .unwrap(),
@@ -485,7 +454,7 @@ async fn concurrency_limits_isolate_projects_and_enforce_global_cap() {
     let p_b1 = service.limits.try_acquire(Some("project-b")).unwrap();
     let limited_global = testing::send(
         &service,
-        Request::post("/v1/operations")
+        Request::post("/v1/decryption/operations")
             .header(CONTENT_TYPE, "application/json")
             .header(PROJECT_ID_HEADER, "project-c")
             .body(testing::bytes_body(body.clone()))
@@ -495,8 +464,8 @@ async fn concurrency_limits_isolate_projects_and_enforce_global_cap() {
     assert_eq!(limited_global.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited_global.headers()[RETRY_AFTER], "1");
 
-    // Health, info, and boot-proof stay responsive while operations are saturated.
-    for path in ["/health", "/v1/info", "/v1/boot-proof"] {
+    // Health and info stay responsive while operations are saturated.
+    for path in ["/health", "/v1/info"] {
         let probe = testing::send(
             &service,
             Request::get(path).body(testing::empty_body()).unwrap(),

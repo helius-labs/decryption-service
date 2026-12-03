@@ -1,4 +1,4 @@
-//! Hosted client posting to `POST /v1/decryption/operations`.
+//! Attested client posting to `POST /v1/decryption/operations`.
 //! Each reply carries the Boot Proof of the replica that signed it, checked with
 //! the App Proof before the result opens.
 
@@ -20,6 +20,8 @@ use super::exchange::{
 };
 use super::keys::ServiceKeys;
 use crate::attestation::{BootProof, DynamicPolicyConfig};
+#[cfg(feature = "local-dev")]
+use crate::connection::local;
 #[cfg(test)]
 use crate::connection::session::verify_reply_boot;
 use crate::connection::{join, ConnectConfig, Session, Transport};
@@ -56,11 +58,11 @@ impl OperationsConfig {
     }
 }
 
-/// `keys` and `decrypt` at an HTTPS origin. Each reply's Boot Proof is checked.
+/// `keys` and `decrypt` at `POST /v1/decryption/operations`. Each reply's Boot Proof is checked.
 pub struct OperationsClient<T> {
-    session: Session<()>,
+    session: Session,
     transport: T,
-    api_key: String,
+    api_key: Option<String>,
 }
 
 impl<T: Transport> OperationsClient<T> {
@@ -112,13 +114,24 @@ impl<T: Transport> OperationsClient<T> {
             authorities,
             dynamic_policy: config.policy,
             transport,
-            boot_proofs: (),
             now_ms: clock,
         })?;
         Ok(Self {
             session,
             transport,
-            api_key: config.api_key,
+            api_key: Some(config.api_key),
+        })
+    }
+
+    /// Connects to the unattested loopback testkit (`local-dev` only).
+    /// The endpoint must be loopback HTTP.
+    #[cfg(feature = "local-dev")]
+    pub fn connect_local(endpoint: impl Into<String>, transport: T) -> Result<Self, ClientError> {
+        let (session, transport) = local::connect(endpoint.into(), transport)?;
+        Ok(Self {
+            session,
+            transport,
+            api_key: None,
         })
     }
 
@@ -160,12 +173,11 @@ impl<T: Transport> ExchangeBackend for OperationsClient<T> {
     }
 
     fn post_operation(&self, body: &str, limit: usize) -> Result<Vec<u8>, ClientError> {
-        self.transport.post_with_api_key(
-            &join(self.session.endpoint(), "/v1/decryption/operations"),
-            &self.api_key,
-            body,
-            limit,
-        )
+        let url = join(self.session.endpoint(), "/v1/decryption/operations");
+        match &self.api_key {
+            Some(api_key) => self.transport.post_with_api_key(&url, api_key, body, limit),
+            None => self.transport.post(&url, body, limit),
+        }
     }
 
     fn open_http(
@@ -175,8 +187,12 @@ impl<T: Transport> ExchangeBackend for OperationsClient<T> {
         let text = std::str::from_utf8(body)
             .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
         let answer: OperationAnswer = parse_strict_json(text)?;
-        let boot = decode_boot_proof(&answer.boot_proof)?;
-        Ok((answer.response, Some(boot)))
+        let boot = match answer.boot_proof {
+            Some(wire) => Some(decode_boot_proof(&wire)?),
+            None if self.session.is_local_unattested() => None,
+            None => return Err(TvcError::boot("decode").into()),
+        };
+        Ok((answer.response, boot))
     }
 
     fn check_reply(
@@ -187,7 +203,6 @@ impl<T: Transport> ExchangeBackend for OperationsClient<T> {
         request: &ServiceRequest,
         boot: Option<&BootProof>,
     ) -> Result<(), ClientError> {
-        let boot = boot.ok_or_else(|| TvcError::boot("decode"))?;
         self.session
             .verify_reply_boot_cached(proof, boot, &self.transport)?;
         bind_operation_proof(proof, request_digest, encrypted_result, request)
@@ -207,7 +222,7 @@ struct WireBootProof {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OperationAnswer {
     response: EncryptedResponse,
-    boot_proof: WireBootProof,
+    boot_proof: Option<WireBootProof>,
 }
 
 fn decode_boot_proof(wire: &WireBootProof) -> Result<BootProof, TvcError> {

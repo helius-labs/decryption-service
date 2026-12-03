@@ -72,7 +72,7 @@ export async function connectLocalUnattestedTvc(
   }
   const nowMs = config.nowMs ?? (() => BigInt(Date.now()));
   return {
-    backend: config.backend,
+    backend: { ...config.backend, localUnattested: true },
     target: {
       network: info.network,
       quorumKeyId: info.quorum_key_id,

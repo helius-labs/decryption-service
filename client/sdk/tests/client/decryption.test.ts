@@ -33,7 +33,7 @@ function fixture() {
   };
   const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) => new Response("", { status: 503 }));
   const context: ConnectedTvcRuntime = {
-    backend: { endpoint: new URL("https://example.invalid") },
+    backend: { endpoint: new URL("https://example.invalid"), apiKey: "test-key" },
     target, transport: { fetch },
     releasePolicyValidFromMs: 0n, releasePolicyExpiresAtMs: 9999999n, nowMs: () => 1000n,
     trustVerifier: { verifyOperationAppProof: async () => {} },
@@ -49,7 +49,7 @@ it("asks for an address's keys with the Quorum key from the pin", async () => {
 
   await expect(service.address(owner)).rejects.toMatchObject({ code: "OperationUnavailable" });
 
-  expect(String(fetch.mock.calls[0]?.[0])).toBe("https://example.invalid/v1/operations");
+  expect(String(fetch.mock.calls[0]?.[0])).toBe("https://example.invalid/v1/decryption/operations");
   const body = JSON.parse(fetch.mock.calls[0]?.[1]?.body as string) as { ciphertext: string };
   expect(Object.keys(body).sort()).toEqual(["ciphertext", "quorum_key_epoch", "quorum_key_id", "version"]);
   const request = JSON.parse(new TextDecoder().decode(qosDecrypt(quorum, decodeLowerHex(body.ciphertext)))) as ServiceRequest;

@@ -17,7 +17,7 @@ it.skipIf(!endpoint)("opens one UTXO for its owner and keeps a replay sealed", a
   const transport: DecryptionServiceTransport = {
     async fetch(url, init) {
       const response = await fetch(url, init);
-      if (!url.pathname.endsWith("/v1/operations")) return response;
+      if (!url.pathname.endsWith("/v1/decryption/operations")) return response;
       const text = await response.text();
       seen.push({ body: String(init?.body), text });
       return new Response(text, { status: response.status, headers: response.headers });
@@ -46,14 +46,14 @@ it.skipIf(!endpoint)("opens one UTXO for its owner and keeps a replay sealed", a
     expect(await keys.decrypt([request])).toEqual([plaintext]);
 
     const decrypt = seen.at(-1)!;
-    const again = await fetch(new URL("/v1/operations", endpoint), {
+    const again = await fetch(new URL("/v1/decryption/operations", endpoint), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: decrypt.body,
     });
     const againText = await again.text();
-    const first = JSON.parse(decrypt.text) as { request_id: string; encrypted_result: string };
-    const second = JSON.parse(againText) as { request_id: string; encrypted_result: string };
+    const first = (JSON.parse(decrypt.text) as { response: { request_id: string; encrypted_result: string } }).response;
+    const second = (JSON.parse(againText) as { response: { request_id: string; encrypted_result: string } }).response;
     expect(second.request_id).toEqual(first.request_id);
     const stranger = crypto.getRandomValues(new Uint8Array(32));
     expect(() => qosDecrypt(stranger, decodeLowerHex(first.encrypted_result))).toThrow();

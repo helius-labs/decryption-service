@@ -38,7 +38,7 @@ key. The reply receiver is the client's one-time response key.
 
 ## Decryption service
 
-`POST /v1/operations` takes `version`, `quorum_key_id`, `quorum_key_epoch`,
+`POST /v1/decryption/operations` takes `version`, `quorum_key_id`, `quorum_key_epoch`,
 and `ciphertext`. Its envelope contains canonical JSON with `version`,
 32-byte `request_id`, `quorum_key_id`, `quorum_key_epoch`,
 `client_response_public_key` (P-256 SEC1), and `operation`.

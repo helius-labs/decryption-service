@@ -5,7 +5,7 @@ mod support;
 
 use support::{one_utxo, replay, Key, Tape};
 
-use spr_decryption_client::{DecryptionClient, ReqwestTransport};
+use spr_decryption_client::{OperationsClient, ReqwestTransport};
 
 #[test]
 fn opens_one_utxo_for_its_owner() {
@@ -13,7 +13,7 @@ fn opens_one_utxo_for_its_owner() {
         return;
     };
     let tape = Tape::new(ReqwestTransport::new().expect("client"));
-    let client = DecryptionClient::connect_local(endpoint.as_str(), &tape).expect("loopback");
+    let client = OperationsClient::connect_local(endpoint.as_str(), &tape).expect("loopback");
     let owner = Key::from_seed(7);
     let other = Key::from_seed(8);
     let mut keys = client.keys(&owner).expect("keys");
@@ -24,7 +24,7 @@ fn opens_one_utxo_for_its_owner() {
     let decrypt = tape
         .posts()
         .into_iter()
-        .rfind(|post| post.url.ends_with("/v1/operations"))
+        .rfind(|post| post.url.ends_with("/v1/decryption/operations"))
         .expect("decrypt request");
     replay(&tape, &decrypt, None);
 

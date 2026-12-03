@@ -35,7 +35,7 @@ import type {
   TurnkeyAppProofWire,
   TurnkeyBootProofWire,
 } from "../attestation/turnkey.js";
-import { fetchDiscovery, fetchPing, lookupBootProof, type EnclaveBackend } from "./backend.js";
+import { fetchDiscovery, fetchPing, type EnclaveBackend } from "./backend.js";
 import { requireCurrentReleasePolicy } from "./operations.js";
 import { createPolicyStore, type PolicyStore } from "./policy.js";
 
@@ -323,15 +323,12 @@ export async function connectAndVerifyTvc(
   const cacheKeyFor = (
     policy: ReleasePolicy,
     ephemeralPublicKey: string,
-    bootProof?: TurnkeyBootProofWire,
+    bootProof: TurnkeyBootProofWire,
   ): string | null => {
     const pDigest = policyDigestHex(policy);
-    if (bootProof === undefined) {
-      return `direct:${pDigest}:${ephemeralPublicKey}`;
-    }
     const bDigest = bootProofCacheDigest(bootProof);
     if (bDigest === null) return null;
-    return `bundled:${pDigest}:${ephemeralPublicKey}:${bDigest}`;
+    return `${pDigest}:${ephemeralPublicKey}:${bDigest}`;
   };
 
   const rememberVerifiedBoot = (key: string | null, verified: unknown): void => {
@@ -365,6 +362,9 @@ export async function connectAndVerifyTvc(
     verifySignal?: AbortSignal,
     bootProof?: TurnkeyBootProofWire,
   ) => {
+    if (bootProof === undefined) {
+      throw new DecryptionServiceError("BootProofUnverified", "decode");
+    }
     const current = store.requireCurrent(verificationNow);
     const cacheKey = cacheKeyFor(current.policy, appProof.publicKey, bootProof);
     if (cacheKey !== null) {
@@ -373,11 +373,10 @@ export async function connectAndVerifyTvc(
         return;
       }
     }
-    const proof = bootProof ?? await lookupBootProof(backend, appProof, verifySignal);
     try {
       const verified = await verifyAgainstPolicy(
         appProof,
-        proof,
+        bootProof,
         current.policy,
         verificationNow,
         verifySignal,
@@ -397,7 +396,7 @@ export async function connectAndVerifyTvc(
       }
       const verified = await verifyAgainstPolicy(
         appProof,
-        proof,
+        bootProof,
         updated.policy,
         refreshNow,
         verifySignal,

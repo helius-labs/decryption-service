@@ -1,4 +1,4 @@
-//! Encrypted request/reply exchange and App Proof binding shared by direct and hosted clients.
+//! Encrypted request/reply exchange and App Proof binding for [`super::OperationsClient`].
 
 use qos_p256::encrypt::P256EncryptPublic;
 use spr_decryption_wire::body_limit::encrypted_request_http_len;
@@ -27,8 +27,7 @@ use crate::{ClientError, OwnerSigner};
 
 pub(super) const RESPONSE_ENVELOPE_SLACK: u64 = 65_536;
 
-/// Client transport and reply-verification hooks shared by [`super::DecryptionClient`]
-/// and [`super::OperationsClient`].
+/// Client transport and reply-verification hooks for [`super::OperationsClient`].
 pub(super) trait ExchangeBackend {
     fn policy(&self) -> Result<ReleasePolicy, ClientError>;
     fn now_ms(&self) -> u64;

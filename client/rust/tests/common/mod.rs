@@ -149,14 +149,12 @@ pub fn replay<T: Transport>(tape: &Tape<T>, post: &Post, api_key: Option<&str>) 
 
 fn encrypted_response(body: &[u8]) -> EncryptedResponse {
     let text = std::str::from_utf8(body).expect("utf-8 response");
-    if let Ok(response) = parse_strict_json::<EncryptedResponse>(text) {
-        return response;
-    }
     let wrapped: OperationAnswer = parse_strict_json(text).expect("operation answer");
     wrapped.response
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct OperationAnswer {
     response: EncryptedResponse,
 }

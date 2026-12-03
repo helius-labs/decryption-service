@@ -1,7 +1,7 @@
 //! Shared loopback setup for the decryption-client examples.
 
 use ed25519_dalek::{Signer, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
-use spr_decryption_client::{ClientError, DecryptionClient, OwnerSigner, ReqwestTransport, Utxo};
+use spr_decryption_client::{ClientError, OperationsClient, OwnerSigner, ReqwestTransport, Utxo};
 use spr_decryption_wire::DecryptLabel;
 use spr_keypair::{random_salt, ShieldedAddress, ViewingKey};
 
@@ -26,12 +26,12 @@ impl OwnerSigner for Key {
 }
 
 /// The loopback enclave from `DECRYPTION_SERVICE_LOCAL_ENDPOINT`.
-pub fn local_client() -> DecryptionClient<ReqwestTransport, ()> {
+pub fn local_client() -> OperationsClient<ReqwestTransport> {
     let Ok(endpoint) = std::env::var("DECRYPTION_SERVICE_LOCAL_ENDPOINT") else {
         eprintln!("Set DECRYPTION_SERVICE_LOCAL_ENDPOINT to the loopback enclave.");
         std::process::exit(1);
     };
-    DecryptionClient::connect_local(endpoint, ReqwestTransport::new().expect("client"))
+    OperationsClient::connect_local(endpoint, ReqwestTransport::new().expect("client"))
         .expect("loopback")
 }
 

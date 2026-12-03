@@ -21,7 +21,7 @@ export function createLocalDecryptionService(config: {
   return decryptionServiceFromSession(sessionFromConnector((signal) =>
     connectLocalUnattestedTvc({
       network: requireNetwork(config.network),
-      backend: { endpoint: config.endpoint },
+      backend: { endpoint: config.endpoint, localUnattested: true },
       expectedReleaseId: localTestkit.releaseId,
       expectedSecurityDomainId: digest(localTestkit.securityDomainLabel),
       expectedManifestDigest: digest(localTestkit.manifestLabel),

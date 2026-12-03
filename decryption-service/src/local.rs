@@ -46,7 +46,7 @@ pub fn service() -> Service {
         sha256(testkit.executable_label.as_bytes()),
         &quorum,
     );
-    Service::new(info, ephemeral, quorum)
+    Service::new_local(info, ephemeral, quorum)
 }
 
 fn pair(seed_hex: &str, public_key_hex: &str) -> P256Pair {

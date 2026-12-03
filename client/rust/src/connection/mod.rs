@@ -6,10 +6,10 @@ pub(crate) mod local;
 pub(crate) mod session;
 pub(crate) mod transport;
 
-pub use session::BootProofs;
 pub use transport::{ReqwestTransport, Transport};
 
+#[cfg(test)]
+pub(crate) use session::verify_app_signature;
 pub(crate) use session::{
-    decrypt_response, ensure_operation, join, response_keypair, verify_app_signature,
-    ConnectConfig, Session,
+    decrypt_response, ensure_operation, join, response_keypair, ConnectConfig, Session,
 };
