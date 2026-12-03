@@ -103,7 +103,6 @@ Public hosts are `https://devnet.helius-rpc.com` and `https://mainnet.helius-rpc
 | `API_VERSION` | `1` | Wire envelope, request, response, policy |
 | `MAX_ENCRYPTED_REQUEST_BYTES` | `10 MiB` (`10,485,760 B`) | HTTP body cap on `/v1/decryption/operations` |
 | `MAX_ENCRYPTED_RESPONSE_BYTES` | `10 MiB` (`10,485,760 B`) | Max `encrypted_result` binary size |
-| `MAX_PING_BODY_BYTES` | `4 KiB` (`4,096 B`) | HTTP body cap on `/v1/ping` |
 | `MAX_RELEASE_POLICY_BYTES` | `64 KiB` (`65,536 B`) | Max CDN policy response size |
 | `MAX_VIEW_GRANT_MS` | `30 min` (`1,800,000 ms`) | Max `expiry_ms - not_before_ms` span |
 | `DEFAULT_MAX_IN_FLIGHT` | `256` | Global concurrent POST requests per replica |
@@ -237,10 +236,8 @@ pub struct ReleasePolicy {
 
 | # | Route | Description | Access |
 | --- | --- | --- | --- |
-| 1 | `POST /v1/decryption/operations` | Executes `PublicKeys` or `Decrypt` and splices the replica's pre-serialized Boot Proof beside `EncryptedResponse`. | Public (via edge proxy) |
-| 2 | `GET /v1/info` | Returns `ServiceInfo` (network, digests, Quorum key metadata, limits). Wallets do not read this route. | Operator / local testkit |
-| 3 | `POST /v1/ping` | Decrypts a `QosPingChallenge` (`<= 4 KiB`) with the Quorum key and signs the exact JCS payload with the Ephemeral key. | Operator / post-promote check |
-| 4 | `GET /health` | Returns `{"status":"Healthy"}`. | Health probes |
+| 1 | `POST /v1/decryption/operations` | Executes `PublicKeys` or `Decrypt` and splices the replica's pre-serialized Boot Proof beside `EncryptedResponse`. | Public (via edge proxy) / Operator |
+| 2 | `GET /health` | Returns `{"status":"Healthy"}`. | Health probes |
 
 All `GET` routes reject non-empty bodies (`413`). Unknown paths return `404`; wrong methods on known paths return `405`.
 
@@ -252,7 +249,7 @@ All `GET` routes reject non-empty bodies (`413`). Unknown paths return `404`; wr
 
 **Response**
 
-`{"response": <EncryptedResponse>, "bootProof": <BootProof>}` with `Cache-Control: no-store` (in the `local-dev` loopback binary only, `"bootProof": null`, which attested clients reject).
+`{"response": <EncryptedResponse>, "bootProof": <BootProof>}` with `Cache-Control: no-store`.
 
 **Admission and envelope checks (before operation dispatch)**
 
@@ -260,8 +257,8 @@ All `GET` routes reject non-empty bodies (`413`). Unknown paths return `404`; wr
 2. `Content-Type` media type MUST be `application/json` (`400`).
 3. If `x-helius-project-id` is present, there MUST be at most one header value of length `1..=64` containing only ASCII alphanumeric characters or `-` (`400`).
 4. Acquire a permit from `InFlightLimiter` (`global < 256`, and `by_project[id] < 16` when project ID is present) before reading the body (`429` with `Retry-After: 1` and `Cache-Control: no-store`). The permit MUST be held inside `spawn_blocking` until execution finishes, even if the caller disconnects.
-5. Body size MUST be `<= min(info.max_encrypted_request_bytes, MAX_ENCRYPTED_REQUEST_BYTES)` (`413`).
-6. Body MUST be valid UTF-8 strict JSON decoding to `EncryptedRequest` with `version == 1`, `quorum_key_id == info.quorum_key_id`, and `quorum_key_epoch == info.quorum_key_epoch` (`400`).
+5. Body size MUST be `<= MAX_ENCRYPTED_REQUEST_BYTES` (`413`).
+6. Body MUST be valid UTF-8 strict JSON decoding to `EncryptedRequest` with `version == 1`, `quorum_key_id == release.quorum_key_id`, and `quorum_key_epoch == release.quorum_key_epoch` (`400`).
 7. Decrypt `ciphertext` with the enclave's Quorum encryption private key, validate UTF-8 and RFC 8785 canonical JSON in one pass, compute `request_digest` (with `operation.signature` and null `grant` removed), and parse `ServiceRequest` (`400`).
 8. Inner `ServiceRequest` MUST match `version == 1`, `quorum_key_id`, and `quorum_key_epoch`, and `client_response_public_key` MUST parse as an uncompressed SEC1 P-256 point (`400`).
 
@@ -300,7 +297,7 @@ Errors are intentionally generic and MUST NOT reveal key or wallet existence.
 | `400` | `InvalidRequest` | Bad content type, malformed JSON/JCS, unknown fields, invalid signature/grant/item, bad `x-helius-project-id`. |
 | `404` | `NotFound` | Unknown path. |
 | `405` | `MethodNotAllowed` | Unsupported HTTP method on a known path. |
-| `413` | `RequestTooLarge` | Body exceeds route limit (`10 MiB` ops, `4 KiB` ping, `0 B` GET). |
+| `413` | `RequestTooLarge` | Body exceeds route limit (`10 MiB` ops, `0 B` GET). |
 | `429` | `RateLimited` | Global (`256`) or per-project (`16`) in-flight limit reached. Sets `Retry-After: 1`, `Cache-Control: no-store`. |
 | `503` | `Unavailable` | Missing Boot Proof on hosted route, stale NSM clock (`> 5 min`), response `> 10 MiB`, or internal crypto failure. |
 

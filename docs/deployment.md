@@ -62,7 +62,7 @@ Every mainnet `ManifestV2` verified by `cargo xtask` must satisfy:
 - `manifest.manifest_set.threshold >= 2` and `manifest.share_set.threshold >= 2`,
 - `manifest.namespace.nonce >= current_live_nonce` and `>= active_policy.minimum_manifest_nonce`.
 
-Live cutover (`promote` / `rollback`) confirms `READY` status and active-policy compatibility before calling `tvc app set-live-deploy`, then verifies `/v1/info`, `/v1/ping`, and Nitro Boot Proof matching the promoted manifest digest.
+Live cutover (`promote` / `rollback`) confirms `READY` status and active-policy compatibility before calling `tvc app set-live-deploy`, then posts an encrypted `PublicKeys` check directly to `POST /v1/decryption/operations` and verifies the App Proof, decrypted response, self-served `ManifestV2`, and AWS Nitro Boot Proof matching the promoted manifest digest.
 
 Devnet uses the same non-debug QOS attestation path in one command (`cargo xtask devnet`) followed by live verification and synthetic `PublicKeys` + `Decrypt` checks. Neither devnet nor mainnet upgrades open PRs or commit release files to git. See [xtask/README.md](../xtask/README.md) for all commands.
 
