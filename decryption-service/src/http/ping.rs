@@ -1,8 +1,6 @@
 //! Operator liveness challenge endpoint (`POST /v1/ping`).
 
-use axum::body::Body;
-use axum::http::Response;
-use axum::response::IntoResponse;
+use http::Response;
 use spr_decryption_wire::constants::{API_VERSION, TVC_APP_PROOF_SCHEME, TVC_QOS_PING_PROOF_TYPE};
 use spr_decryption_wire::encoding::{is_rfc8785, jcs_serialize};
 use spr_decryption_wire::types::{
@@ -11,13 +9,13 @@ use spr_decryption_wire::types::{
 
 use crate::enclave::Service;
 use crate::error::PublicError;
-use crate::http::response;
+use crate::http::response::{self, ResponseBody};
 use crate::ops::envelope::sign_ephemeral_low_s;
 
 pub(crate) const MAX_PING_BODY_BYTES: usize = 4_096;
 
-pub(crate) fn handle(service: &Service, body: &[u8]) -> Response<Body> {
-    let invalid = || PublicError::InvalidRequest.into_response();
+pub(crate) fn handle(service: &Service, body: &[u8]) -> Response<ResponseBody> {
+    let invalid = || response::error(PublicError::InvalidRequest);
     let Ok(body) = std::str::from_utf8(body) else {
         return invalid();
     };
@@ -44,7 +42,7 @@ pub(crate) fn handle(service: &Service, body: &[u8]) -> Response<Body> {
     }
 
     let Ok(signature) = sign_ephemeral_low_s(&service.ephemeral, proof_payload.as_bytes()) else {
-        return PublicError::Unavailable.into_response();
+        return response::error(PublicError::Unavailable);
     };
     let payload = QosPingResponse {
         version: API_VERSION,
@@ -57,6 +55,6 @@ pub(crate) fn handle(service: &Service, body: &[u8]) -> Response<Body> {
     };
     match jcs_serialize(&payload) {
         Ok(body) => response::ok(body),
-        Err(_) => PublicError::Unavailable.into_response(),
+        Err(_) => response::error(PublicError::Unavailable),
     }
 }

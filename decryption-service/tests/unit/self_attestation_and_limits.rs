@@ -6,12 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{Request, StatusCode};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey};
+use http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use http::{Request, StatusCode};
 use qos_core::{EPHEMERAL_KEY_FILE, MANIFEST_FILE, QUORUM_FILE};
 use qos_nsm::mock::{MockNsm, MOCK_ATTESTATION_DOC_TIMESTAMP, MOCK_SECONDS_SINCE_EPOCH};
 use qos_nsm::types::{NsmErrorCode, NsmRequest, NsmResponse};
@@ -24,12 +23,10 @@ use spr_decryption_wire::decryption_service::{
 };
 use spr_decryption_wire::encoding::{encode_lower_hex, jcs_serialize, parse_strict_json};
 use spr_decryption_wire::types::EncryptedResponse;
-use tower::ServiceExt as _;
 
 use crate::enclave::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS};
 use crate::enclave::Service;
 use crate::http::limits::{ConcurrencyLimits, PROJECT_ID_HEADER};
-use crate::http::router;
 use crate::tests::testing;
 
 const ENVELOPE: &[u8] = include_bytes!("../fixtures/qos-0.12.1-manifest-envelope.json");
@@ -163,19 +160,16 @@ async fn decryption_operations_bundles_verified_self_attested_boot_proof() {
     let service = Arc::new(attested_service(nsm, NSM_MAX_STALENESS));
     let response_secret = [0x99; 32];
     let body = public_keys_body(&service, &response_secret);
-    let app = router(Arc::clone(&service));
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/decryption/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .header(PROJECT_ID_HEADER, "11111111-2222-3333-4444-555555555555")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = testing::send(
+        &service,
+        Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .header(PROJECT_ID_HEADER, "11111111-2222-3333-4444-555555555555")
+            .body(testing::bytes_body(body))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
     assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
@@ -228,10 +222,13 @@ async fn decryption_operations_bundles_verified_self_attested_boot_proof() {
     );
 
     // GET /v1/boot-proof serves the identical Boot Proof JSON.
-    let direct = app
-        .oneshot(Request::get("/v1/boot-proof").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let direct = testing::send(
+        &service,
+        Request::get("/v1/boot-proof")
+            .body(testing::empty_body())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(direct.status(), StatusCode::OK);
     let direct_json: serde_json::Value = parse_strict_json(&testing::body(direct).await).unwrap();
     assert_eq!(direct_json, object["bootProof"]);
@@ -244,41 +241,39 @@ async fn unattested_service_fails_closed_on_boot_proof_routes_and_serves_operati
     let info = testing::release().service_info([0x22; 32], [0x33; 32], &quorum);
     let service = Arc::new(Service::new(info, ephemeral, quorum));
     let body = public_keys_body(&service, &[0x77; 32]);
-    let app = router(Arc::clone(&service));
 
-    let boot_proof = app
-        .clone()
-        .oneshot(Request::get("/v1/boot-proof").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let boot_proof = testing::send(
+        &service,
+        Request::get("/v1/boot-proof")
+            .body(testing::empty_body())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(boot_proof.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         testing::body(boot_proof).await,
         r#"{"error":"Unavailable"}"#
     );
 
-    let hosted = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/decryption/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(body.clone()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let hosted = testing::send(
+        &service,
+        Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(body.clone()))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(hosted.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(testing::body(hosted).await, r#"{"error":"Unavailable"}"#);
 
-    let direct = app
-        .oneshot(
-            Request::post("/v1/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let direct = testing::send(
+        &service,
+        Request::post("/v1/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(body))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(direct.status(), StatusCode::OK);
     assert_eq!(direct.headers()[CACHE_CONTROL], "no-store");
 }
@@ -342,34 +337,29 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
         base_ms + 60_000,
     );
     let grant_body = decrypt_body(&service, &grantee, Some(grant), &[0x55; 32]);
-    let app = router(Arc::clone(&service));
 
     // Active within NSM time window (even though real wall time is years away).
-    let ok = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(grant_body.clone()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let ok = testing::send(
+        &service,
+        Request::post("/v1/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(grant_body.clone()))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(ok.status(), StatusCode::OK);
 
     // Advance NSM clock past expiry and refresh: the grant is now rejected.
     nsm.now_ms.store(base_ms + 120_000, Ordering::Relaxed);
     assert_eq!(clock.refresh_once().unwrap(), base_ms + 120_000);
-    let expired = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(grant_body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let expired = testing::send(
+        &service,
+        Request::post("/v1/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(grant_body))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(expired.status(), StatusCode::BAD_REQUEST);
 
     // A transient NSM failure leaves the previous anchor intact.
@@ -405,33 +395,29 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
     );
     let stale_grant_body = decrypt_body(&stale_service, &grantee, Some(stale_grant), &[0x66; 32]);
     let owner_body = decrypt_body(&stale_service, &owner, None, &[0x66; 32]);
-    let stale_app = router(stale_service);
 
-    let failed_closed = stale_app
-        .clone()
-        .oneshot(
-            Request::post("/v1/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(stale_grant_body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let failed_closed = testing::send(
+        &stale_service,
+        Request::post("/v1/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(stale_grant_body))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(failed_closed.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         testing::body(failed_closed).await,
         r#"{"error":"Unavailable"}"#
     );
 
-    let owner_ok = stale_app
-        .oneshot(
-            Request::post("/v1/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(owner_body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let owner_ok = testing::send(
+        &stale_service,
+        Request::post("/v1/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(owner_body))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(owner_ok.status(), StatusCode::OK);
 }
 
@@ -463,66 +449,59 @@ async fn concurrency_limits_isolate_projects_and_enforce_global_cap() {
             .unwrap(),
     );
     let body = public_keys_body(&service, &[0x88; 32]);
-    let app = router(Arc::clone(&service));
 
     // Saturate project-a's per-project cap (2).
     let p_a1 = service.limits.try_acquire(Some("project-a")).unwrap();
     let p_a2 = service.limits.try_acquire(Some("project-a")).unwrap();
 
     // Project A's 3rd request is rejected with 429 + Retry-After: 1.
-    let limited_a = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/decryption/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .header(PROJECT_ID_HEADER, "project-a")
-                .body(Body::from(body.clone()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let limited_a = testing::send(
+        &service,
+        Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .header(PROJECT_ID_HEADER, "project-a")
+            .body(testing::bytes_body(body.clone()))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(limited_a.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited_a.headers()[RETRY_AFTER], "1");
     assert_eq!(limited_a.headers()[CACHE_CONTROL], "no-store");
     assert_eq!(testing::body(limited_a).await, r#"{"error":"RateLimited"}"#);
 
     // Project B is unaffected by Project A and succeeds.
-    let ok_b = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/decryption/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .header(PROJECT_ID_HEADER, "project-b")
-                .body(Body::from(body.clone()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let ok_b = testing::send(
+        &service,
+        Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .header(PROJECT_ID_HEADER, "project-b")
+            .body(testing::bytes_body(body.clone()))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(ok_b.status(), StatusCode::OK);
 
     // Fill the remaining global slot (3/3): Project C hits the global cap.
     let p_b1 = service.limits.try_acquire(Some("project-b")).unwrap();
-    let limited_global = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .header(PROJECT_ID_HEADER, "project-c")
-                .body(Body::from(body.clone()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let limited_global = testing::send(
+        &service,
+        Request::post("/v1/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .header(PROJECT_ID_HEADER, "project-c")
+            .body(testing::bytes_body(body.clone()))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(limited_global.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited_global.headers()[RETRY_AFTER], "1");
 
     // Health, info, and boot-proof stay responsive while operations are saturated.
     for path in ["/health", "/v1/info", "/v1/boot-proof"] {
-        let probe = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let probe = testing::send(
+            &service,
+            Request::get(path).body(testing::empty_body()).unwrap(),
+        )
+        .await;
         assert_eq!(probe.status(), StatusCode::OK, "{path}");
     }
 
@@ -530,16 +509,15 @@ async fn concurrency_limits_isolate_projects_and_enforce_global_cap() {
     drop(p_a1);
     drop(p_a2);
     drop(p_b1);
-    let recovered = app
-        .oneshot(
-            Request::post("/v1/decryption/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .header(PROJECT_ID_HEADER, "project-a")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let recovered = testing::send(
+        &service,
+        Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .header(PROJECT_ID_HEADER, "project-a")
+            .body(testing::bytes_body(body))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(recovered.status(), StatusCode::OK);
 }
 
@@ -550,21 +528,18 @@ async fn malformed_or_duplicate_project_id_header_is_refused() {
         NSM_MAX_STALENESS,
     ));
     let body = public_keys_body(&service, &[0x42; 32]);
-    let app = router(service);
 
     let too_long = "a".repeat(65);
     for invalid in ["", "bad_underscore", "has space", "bad/slash", &too_long] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/v1/decryption/operations")
-                    .header(CONTENT_TYPE, "application/json")
-                    .header(PROJECT_ID_HEADER, invalid)
-                    .body(Body::from(body.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = testing::send(
+            &service,
+            Request::post("/v1/decryption/operations")
+                .header(CONTENT_TYPE, "application/json")
+                .header(PROJECT_ID_HEADER, invalid)
+                .body(testing::bytes_body(body.clone()))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid:?}");
         assert_eq!(
             testing::body(response).await,
@@ -572,17 +547,16 @@ async fn malformed_or_duplicate_project_id_header_is_refused() {
         );
     }
 
-    let duplicate = app
-        .oneshot(
-            Request::post("/v1/decryption/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .header(PROJECT_ID_HEADER, "project-a")
-                .header(PROJECT_ID_HEADER, "project-b")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let duplicate = testing::send(
+        &service,
+        Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .header(PROJECT_ID_HEADER, "project-a")
+            .header(PROJECT_ID_HEADER, "project-b")
+            .body(testing::bytes_body(body))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         testing::body(duplicate).await,

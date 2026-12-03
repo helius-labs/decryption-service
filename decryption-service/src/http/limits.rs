@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
 
 /// Header set by the Helius edge proxy identifying the caller's project.
 pub const PROJECT_ID_HEADER: &str = "x-helius-project-id";

@@ -1,8 +1,10 @@
-//! What tests of an application here share: a release, and a client's half of the envelope.
+//! What tests of an application here share: a release, HTTP helpers, and a client's half of the envelope.
 
-use axum::body::Body;
-use axum::http::Response;
-use http_body_util::BodyExt as _;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http::{Request, Response};
+use http_body_util::{BodyExt as _, Full};
 use qos_p256::{encrypt::P256EncryptPair, P256Public};
 use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::crypto::verify_p256_message;
@@ -13,7 +15,24 @@ use spr_decryption_wire::types::{
 };
 use zeroize::Zeroizing;
 
+use crate::enclave::Service;
+use crate::http::handle_request;
+use crate::http::response::ResponseBody;
 use crate::Release;
+
+pub type TestBody = Full<Bytes>;
+
+pub fn empty_body() -> TestBody {
+    Full::new(Bytes::new())
+}
+
+pub fn bytes_body(body: impl Into<Bytes>) -> TestBody {
+    Full::new(body.into())
+}
+
+pub async fn send(service: &Arc<Service>, request: Request<TestBody>) -> Response<ResponseBody> {
+    handle_request(Arc::clone(service), request).await
+}
 
 pub fn release() -> Release {
     Release {
@@ -69,7 +88,7 @@ pub fn response_key(secret: &[u8; 32]) -> P256EncryptPair {
     P256EncryptPair::from_bytes(&Zeroizing::new(secret.to_vec())).expect("response key")
 }
 
-pub async fn body(response: Response<Body>) -> String {
+pub async fn body(response: Response<ResponseBody>) -> String {
     let bytes = response
         .into_body()
         .collect()

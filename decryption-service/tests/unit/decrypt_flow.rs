@@ -1,7 +1,6 @@
-use axum::body::Body;
-use axum::http::header::CONTENT_TYPE;
-use axum::http::{Request, StatusCode};
 use ed25519_dalek::{Signer as _, SigningKey};
+use http::header::CONTENT_TYPE;
+use http::{Request, StatusCode};
 use qos_p256::P256Pair;
 use solana_pubkey::Pubkey;
 use spr_decryption_wire::constants::API_VERSION;
@@ -16,12 +15,10 @@ use spr_decryption_wire::types::{
 };
 use spr_keypair::viewing_key::random_salt;
 use spr_keypair::{NullifierKey, ViewingKey, X25519Pubkey};
-use tower::ServiceExt as _;
 use zeroize::Zeroizing;
 
 use crate::enclave::Service;
 use crate::error::OperationError;
-use crate::http::router;
 use crate::ops::execute;
 use crate::tests::testing;
 

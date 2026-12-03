@@ -40,12 +40,13 @@ fn a_request_is_bound_to_the_quorum_key() {
 #[tokio::test]
 async fn the_router_advertises_the_operations_and_serves_them() {
     let service = std::sync::Arc::new(service());
-    let app = router(service.clone());
-    let response = app
-        .clone()
-        .oneshot(Request::get("/v1/info").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = testing::send(
+        &service,
+        Request::get("/v1/info")
+            .body(testing::empty_body())
+            .unwrap(),
+    )
+    .await;
     let info: ServiceInfo = parse_strict_json(&testing::body(response).await).unwrap();
     assert_eq!(
         info.supported_operations,
@@ -58,15 +59,14 @@ async fn the_router_advertises_the_operations_and_serves_them() {
 
     let request = public_keys(&service, &recipient_signer());
     let body = jcs_serialize(&envelope(&service, &request)).unwrap();
-    let response = app
-        .oneshot(
-            Request::post("/v1/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = testing::send(
+        &service,
+        Request::post("/v1/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(body))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let result = open(&service, &request, &testing::body(response).await);
     assert!(matches!(result, ServiceResult::PublicKeys { .. }));

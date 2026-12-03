@@ -1,44 +1,39 @@
 //! Enclave HTTP surface (/health, /v1/info, /v1/ping) and body ceiling tests (INV-07, INV-08).
 
-use axum::http::StatusCode;
-use spr_decryption_wire::constants::{QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN};
-use spr_decryption_wire::crypto::verify_p256_message;
-use spr_decryption_wire::encoding::{jcs_serialize, parse_strict_json};
-use spr_decryption_wire::types::{QosPingChallenge, QosPingRequest};
-use tower::ServiceExt as _;
-
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::header::CONTENT_TYPE;
-use axum::http::Request;
-use axum::Router;
+use http::header::CONTENT_TYPE;
+use http::{Request, StatusCode};
 use qos_p256::P256Pair;
 use spr_decryption_wire::constants::{
-    API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, TVC_APP_PROOF_SCHEME, TVC_QOS_PING_PROOF_TYPE,
+    API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN,
+    TVC_APP_PROOF_SCHEME, TVC_QOS_PING_PROOF_TYPE,
 };
-use spr_decryption_wire::types::{QosPingResponse, ServiceInfo};
+use spr_decryption_wire::crypto::verify_p256_message;
+use spr_decryption_wire::encoding::{jcs_serialize, parse_strict_json};
+use spr_decryption_wire::types::{QosPingChallenge, QosPingRequest, QosPingResponse, ServiceInfo};
 
 use crate::enclave::Service;
-use crate::http::router;
 use crate::tests::testing;
 
 fn info(quorum: &P256Pair) -> ServiceInfo {
     testing::release().service_info([0x22; 32], [0x33; 32], quorum)
 }
 
-fn app(quorum: P256Pair, ephemeral: P256Pair) -> Router {
-    router(Arc::new(Service::new(info(&quorum), ephemeral, quorum)))
+fn service(quorum: P256Pair, ephemeral: P256Pair) -> Arc<Service> {
+    Arc::new(Service::new(info(&quorum), ephemeral, quorum))
 }
 
 #[tokio::test]
 async fn health_is_exact() {
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let response = app(quorum, ephemeral)
-        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let service = service(quorum, ephemeral);
+    let response = testing::send(
+        &service,
+        Request::get("/health").body(testing::empty_body()).unwrap(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
     assert_eq!(testing::body(response).await, r#"{"status":"Healthy"}"#);
@@ -49,10 +44,14 @@ async fn info_is_untrusted_discovery_bound_to_runtime_public_keys() {
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
     let expected = info(&quorum);
-    let response = app(quorum, ephemeral)
-        .oneshot(Request::get("/v1/info").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let service = service(quorum, ephemeral);
+    let response = testing::send(
+        &service,
+        Request::get("/v1/info")
+            .body(testing::empty_body())
+            .unwrap(),
+    )
+    .await;
 
     assert_eq!(response.status(), StatusCode::OK);
     let actual: ServiceInfo = parse_strict_json(&testing::body(response).await).unwrap();
@@ -78,15 +77,15 @@ async fn ping_decrypts_with_quorum_and_signs_exact_utf8_with_ephemeral() {
         encrypted_challenge,
     })
     .unwrap();
-    let response = app(quorum, ephemeral)
-        .oneshot(
-            Request::post("/v1/ping")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(request_body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let service = service(quorum, ephemeral);
+    let response = testing::send(
+        &service,
+        Request::post("/v1/ping")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(request_body))
+            .unwrap(),
+    )
+    .await;
 
     assert_eq!(response.status(), StatusCode::OK);
     let response: QosPingResponse = parse_strict_json(&testing::body(response).await).unwrap();
@@ -128,7 +127,7 @@ async fn ping_rejects_ephemeral_encryption_and_noncanonical_plaintext_genericall
             .encrypt(noncanonical.as_bytes())
             .unwrap(),
     ];
-    let app = app(quorum, ephemeral);
+    let service = service(quorum, ephemeral);
 
     for encrypted_challenge in cases {
         let body = jcs_serialize(&QosPingRequest {
@@ -136,16 +135,14 @@ async fn ping_rejects_ephemeral_encryption_and_noncanonical_plaintext_genericall
             encrypted_challenge,
         })
         .unwrap();
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/v1/ping")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = testing::send(
+            &service,
+            Request::post("/v1/ping")
+                .header(CONTENT_TYPE, "application/json")
+                .body(testing::bytes_body(body))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             testing::body(response).await,
@@ -158,27 +155,30 @@ async fn ping_rejects_ephemeral_encryption_and_noncanonical_plaintext_genericall
 async fn ping_rejects_wrong_method_and_oversized_body() {
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let app = app(quorum, ephemeral);
+    let service = service(quorum, ephemeral);
 
-    let response = app
-        .clone()
-        .oneshot(Request::get("/v1/ping").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = testing::send(
+        &service,
+        Request::get("/v1/ping")
+            .body(testing::empty_body())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-    let response = app
-        .oneshot(
-            Request::post("/v1/ping")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(vec![
-                    0u8;
-                    MAX_ENCRYPTED_REQUEST_BYTES as usize + 1
-                ]))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = testing::send(
+        &service,
+        Request::post("/v1/ping")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(vec![
+                0u8;
+                MAX_ENCRYPTED_REQUEST_BYTES
+                    as usize
+                    + 1
+            ]))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
@@ -186,13 +186,13 @@ async fn ping_rejects_wrong_method_and_oversized_body() {
 async fn every_other_request_gets_a_generic_json_error() {
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let app = app(quorum, ephemeral);
+    let service = service(quorum, ephemeral);
     let request = |method: &str, path: &str, content_type: &str, body: Vec<u8>| {
         let mut request = Request::builder().method(method).uri(path);
         if !content_type.is_empty() {
             request = request.header(CONTENT_TYPE, content_type);
         }
-        request.body(Body::from(body)).unwrap()
+        request.body(testing::bytes_body(body)).unwrap()
     };
     let json = "application/json";
     let oversized = vec![0u8; MAX_ENCRYPTED_REQUEST_BYTES as usize + 1];
@@ -255,7 +255,7 @@ async fn every_other_request_gets_a_generic_json_error() {
     ];
     for (request, (status, error)) in cases {
         let target = format!("{} {}", request.method(), request.uri());
-        let response = app.clone().oneshot(request).await.unwrap();
+        let response = testing::send(&service, request).await;
         assert_eq!(response.status(), status, "{target}");
         assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
         assert_eq!(
