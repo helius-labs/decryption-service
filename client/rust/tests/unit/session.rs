@@ -351,7 +351,7 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
     };
 
     // Pre-seeded entry for exact (policy, key, boot_digest) hits cache within bounds.
-    session.boot_cache().insert(
+    session.boot_cache.insert(
         VerifiedBootKey {
             policy_digest,
             ephemeral_key: ephemeral_bytes,

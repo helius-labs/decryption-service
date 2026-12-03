@@ -1,12 +1,12 @@
 //! Measured QOS launch arguments identifying a release.
 
-use spr_decryption_wire::encoding::decode_lower_hex_array;
+use spr_decryption_wire::encoding::{decode_decimal_u64, decode_lower_hex_array};
 use spr_decryption_wire::protocol::Network;
 
 // The arguments a QOS manifest starts a release with. Not a doc comment: clap would print it.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct Release {
-    #[arg(long, value_parser = network)]
+    #[arg(long)]
     pub network: Network,
 
     #[arg(long, value_parser = security_domain_id)]
@@ -20,14 +20,6 @@ pub struct Release {
 
     #[arg(long, value_parser = positive_epoch)]
     pub quorum_key_epoch: u64,
-}
-
-fn network(value: &str) -> Result<Network, String> {
-    match value {
-        "devnet" => Ok(Network::Devnet),
-        "mainnet" => Ok(Network::Mainnet),
-        _ => Err("must be devnet or mainnet".to_owned()),
-    }
 }
 
 fn security_domain_id(value: &str) -> Result<[u8; 32], String> {
@@ -44,11 +36,8 @@ fn nonempty(value: &str) -> Result<String, String> {
 }
 
 fn positive_epoch(value: &str) -> Result<u64, String> {
-    let epoch = value
-        .parse::<u64>()
-        .map_err(|_| "must be a canonical positive u64".to_owned())?;
-    if epoch == 0 || epoch.to_string() != value {
-        return Err("must be a canonical positive u64".to_owned());
-    }
-    Ok(epoch)
+    decode_decimal_u64(value)
+        .ok()
+        .filter(|&epoch| epoch > 0)
+        .ok_or_else(|| "must be a canonical positive u64".to_owned())
 }

@@ -7,9 +7,8 @@ use p256::PublicKey;
 use sha2::{Digest, Sha256};
 
 use crate::constants::{
-    ASN1_SEQUENCE_TAG, RAW_P256_SIGNATURE_LEN, RELEASE_POLICY_DOMAIN, RESULT_DIGEST_DOMAIN,
-    SEC1_COMPRESSED_EVEN, SEC1_COMPRESSED_LEN, SEC1_COMPRESSED_ODD, SEC1_UNCOMPRESSED_LEN,
-    SEC1_UNCOMPRESSED_PREFIX, SHA256_LEN,
+    RAW_P256_SIGNATURE_LEN, RELEASE_POLICY_DOMAIN, RESULT_DIGEST_DOMAIN, SEC1_COMPRESSED_LEN,
+    SEC1_UNCOMPRESSED_LEN, SHA256_LEN,
 };
 use crate::error::{ErrorCode, TvcError};
 
@@ -19,10 +18,6 @@ pub fn domain_separated_hash(domain: &[u8], payload: &[u8]) -> [u8; SHA256_LEN] 
     hasher.update([0u8]);
     hasher.update(payload);
     hasher.finalize().into()
-}
-
-pub fn sha256(bytes: &[u8]) -> [u8; SHA256_LEN] {
-    Sha256::digest(bytes).into()
 }
 
 /// Digest of the encrypted result signed in the operation proof.
@@ -36,12 +31,10 @@ pub fn release_policy_digest(policy_jcs: &[u8]) -> [u8; SHA256_LEN] {
 }
 
 pub fn parse_uncompressed_sec1(bytes: &[u8]) -> Result<PublicKey, TvcError> {
-    if bytes.len() == SEC1_COMPRESSED_LEN
-        && matches!(bytes[0], SEC1_COMPRESSED_EVEN | SEC1_COMPRESSED_ODD)
-    {
+    if bytes.len() == SEC1_COMPRESSED_LEN && matches!(bytes[0], 0x02 | 0x03) {
         return Err(TvcError::new(ErrorCode::CompressedKeyRejected));
     }
-    if bytes.len() != SEC1_UNCOMPRESSED_LEN || bytes[0] != SEC1_UNCOMPRESSED_PREFIX {
+    if bytes.len() != SEC1_UNCOMPRESSED_LEN || bytes[0] != 0x04 {
         return Err(TvcError::new(ErrorCode::InvalidPublicKey));
     }
     PublicKey::from_sec1_bytes(bytes).map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))
@@ -63,16 +56,6 @@ pub fn normalize_p256_low_s(raw: &[u8]) -> Result<[u8; RAW_P256_SIGNATURE_LEN], 
         .unwrap_or(signature)
         .to_bytes()
         .into())
-}
-
-fn reject_der(signature: &[u8]) -> Result<(), TvcError> {
-    if signature.len() != RAW_P256_SIGNATURE_LEN {
-        if signature.first() == Some(&ASN1_SEQUENCE_TAG) {
-            return Err(TvcError::new(ErrorCode::DerSignatureRejected));
-        }
-        return Err(TvcError::new(ErrorCode::InvalidSignature));
-    }
-    Ok(())
 }
 
 /// Sign `digest` with a prehash API. The digest MUST already be SHA-256(message).
@@ -99,7 +82,14 @@ pub fn verify_p256_prehash(
     signature: &[u8],
 ) -> Result<(), TvcError> {
     let public = parse_uncompressed_sec1(public_sec1)?;
-    reject_der(signature)?;
+    if signature.len() != RAW_P256_SIGNATURE_LEN {
+        let code = if signature.first() == Some(&0x30) {
+            ErrorCode::DerSignatureRejected
+        } else {
+            ErrorCode::InvalidSignature
+        };
+        return Err(TvcError::new(code));
+    }
     let signature =
         Signature::from_slice(signature).map_err(|_| TvcError::new(ErrorCode::InvalidSignature))?;
     if signature.normalize_s().is_some() {

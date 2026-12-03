@@ -18,13 +18,14 @@ use qos_core::{EPHEMERAL_KEY_FILE, MANIFEST_FILE, QUORUM_FILE};
 use qos_nsm::{Nsm, NsmProvider};
 use qos_p256::P256Pair;
 use serde_json::value::RawValue;
+use spr_decryption_wire::constants::SHA256_LEN;
 use zeroize::Zeroizing;
 
 use crate::enclave::attestation::build_boot_proof;
 use crate::enclave::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS};
 use crate::enclave::release::Release;
 use crate::http::limits::{ConcurrencyLimits, InFlightLimiter};
-use crate::ops::keys::{self, MASTER_SEED_LEN};
+use crate::ops::keys;
 
 /// A running release: measured launch configuration, QOS keys, cached Quorum
 /// master seed, self-attested Nitro Boot Proof, NSM-anchored clock, and admission limits.
@@ -32,7 +33,7 @@ pub struct Service {
     pub(crate) release: Release,
     pub(crate) ephemeral: P256Pair,
     pub(crate) quorum: P256Pair,
-    pub(crate) master_seed: Zeroizing<[u8; MASTER_SEED_LEN]>,
+    pub(crate) master_seed: Zeroizing<[u8; SHA256_LEN]>,
     pub(crate) boot_proof: Option<Arc<RawValue>>,
     pub(crate) clock: EnclaveClock,
     pub(crate) limits: InFlightLimiter,
@@ -48,7 +49,7 @@ impl Service {
             quorum,
             master_seed,
             boot_proof: None,
-            clock: EnclaveClock::system(),
+            clock: EnclaveClock::System,
             limits: InFlightLimiter::new(ConcurrencyLimits::default()),
         }
     }
@@ -152,7 +153,7 @@ impl Service {
             quorum,
             master_seed,
             boot_proof: Some(Arc::from(boot_proof.json)),
-            clock: EnclaveClock::nsm(clock),
+            clock: EnclaveClock::Nsm(clock),
             limits: InFlightLimiter::new(ConcurrencyLimits::default()),
         })
     }

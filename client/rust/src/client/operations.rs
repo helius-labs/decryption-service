@@ -6,12 +6,12 @@ use spr_decryption_wire::policy::{PinnedReleaseAuthorities, SignedReleasePolicy}
 use spr_decryption_wire::protocol::{Network, ViewGrant, ADDRESS_LEN};
 use spr_keypair::ShieldedAddress;
 
-use super::exchange::{fetch_address, open_keys, open_keys_for, ExchangeClient};
-use super::keys::ServiceKeys;
+use super::exchange::{fetch_address, ExchangeClient};
+use super::keys::{grant_owner, ServiceKeys};
 use crate::attestation::DynamicPolicyConfig;
 #[cfg(test)]
 use crate::connection::session::verify_reply_boot;
-use crate::connection::{ConnectConfig, Session, Transport};
+use crate::connection::{require_https_origin, ConnectConfig, Session, Transport};
 use crate::{ClientError, OwnerSigner};
 
 /// HTTPS origin, API key sent as `x-api-key`, and optional static CDN policy source.
@@ -91,7 +91,12 @@ impl<T: Transport> OperationsClient<T> {
         transport: T,
         clock: Option<fn() -> u64>,
     ) -> Result<Self, ClientError> {
-        require_https_origin(&config.endpoint, &config.api_key)?;
+        require_https_origin(&config.endpoint)?;
+        if config.api_key.trim().is_empty()
+            || reqwest::header::HeaderValue::from_str(&config.api_key).is_err()
+        {
+            return Err(ClientError::InvalidServiceConfig);
+        }
         let (session, transport) = Session::connect(ConnectConfig {
             network,
             endpoint: config.endpoint,
@@ -115,7 +120,9 @@ impl<T: Transport> OperationsClient<T> {
 
     /// Keys for `signer`. Does not call `Decrypt`.
     pub fn keys<'a>(&'a self, signer: &'a dyn OwnerSigner) -> Result<ServiceKeys<'a>, ClientError> {
-        open_keys(self.exchange_client(), signer)
+        let client = self.exchange_client();
+        let address = fetch_address(client, &signer.pubkey())?;
+        Ok(ServiceKeys::new(client, signer, address, None))
     }
 
     /// Keys for the grant's owner. `grantee` signs each later `Decrypt`.
@@ -124,7 +131,11 @@ impl<T: Transport> OperationsClient<T> {
         grantee: &'a dyn OwnerSigner,
         grant: &'a ViewGrant,
     ) -> Result<ServiceKeys<'a>, ClientError> {
-        open_keys_for(self.exchange_client(), grantee, grant)
+        let client = self.exchange_client();
+        let policy = client.session.current_policy(client.transport)?;
+        let owner = grant_owner(grantee, grant, &policy, client.session.now_ms())?;
+        let address = fetch_address(client, &owner)?;
+        Ok(ServiceKeys::new(client, grantee, address, Some(grant)))
     }
 
     pub(super) fn exchange_client(&self) -> ExchangeClient<'_> {
@@ -134,23 +145,6 @@ impl<T: Transport> OperationsClient<T> {
             api_key: &self.api_key,
         }
     }
-}
-
-fn require_https_origin(endpoint: &str, api_key: &str) -> Result<(), ClientError> {
-    let url = reqwest::Url::parse(endpoint).map_err(|_| ClientError::InvalidServiceConfig)?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || (url.path() != "/" && !url.path().is_empty())
-        || api_key.trim().is_empty()
-        || reqwest::header::HeaderValue::from_str(api_key).is_err()
-    {
-        return Err(ClientError::InvalidServiceConfig);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

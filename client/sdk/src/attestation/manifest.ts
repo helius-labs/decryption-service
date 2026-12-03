@@ -1,12 +1,7 @@
 import { p256 } from "@noble/curves/p256";
 import { sha256 } from "@noble/hashes/sha256";
 
-import {
-  MAX_U32,
-  MAX_U32_BIGINT,
-  SEC1_UNCOMPRESSED_LEN,
-  SHA384_LEN,
-} from "../wire/constants.js";
+import { SEC1_UNCOMPRESSED_LEN, SHA384_LEN } from "../wire/constants.js";
 import { decodeDecimalU64, decodeLowerHex, encodeLowerHex, parseStrictJson } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
 import type { ManifestSetPolicy, ReleasePolicy } from "../wire/protocol.js";
@@ -17,14 +12,6 @@ import type { BootProofWire } from "./turnkey.js";
 const td = new TextDecoder("utf-8", { fatal: true });
 const te = new TextEncoder();
 
-/**
- * QOS canonical JSON. Integer numbers become decimal strings, null object
- * fields are omitted, and object keys sort by UTF-16 code units.
- */
-export function canonicalizeQosJson(value: unknown): string {
-  return qosJson(value);
-}
-
 export function qosJsonHash(value: unknown): Uint8Array {
   return sha256(te.encode(canonicalizeQosJson(value)));
 }
@@ -34,7 +21,11 @@ function qosJsonString(value: string): string {
   return JSON.stringify(value);
 }
 
-function qosJson(value: unknown): string {
+/**
+ * QOS canonical JSON. Integer numbers become decimal strings, null object
+ * fields are omitted, and object keys sort by UTF-16 code units.
+ */
+export function canonicalizeQosJson(value: unknown): string {
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
@@ -43,14 +34,14 @@ function qosJson(value: unknown): string {
   }
   if (typeof value === "string") return qosJsonString(value);
   if (Array.isArray(value)) {
-    return `[${value.map(qosJson).join(",")}]`;
+    return `[${value.map(canonicalizeQosJson).join(",")}]`;
   }
   if (value && typeof value === "object") {
     const record = value as Record<string, unknown>;
     const keys = Object.keys(record)
       .filter((key) => record[key] !== null && record[key] !== undefined)
       .sort();
-    return `{${keys.map((key) => `${qosJsonString(key)}:${qosJson(record[key])}`).join(",")}}`;
+    return `{${keys.map((key) => `${qosJsonString(key)}:${canonicalizeQosJson(record[key])}`).join(",")}}`;
   }
   throw new DecryptionServiceError("BootProofUnverified");
 }
@@ -115,7 +106,7 @@ function approvedDigest(
   const namespace = body.namespace as Record<string, unknown> | undefined;
   const floor = decodeDecimalU64(policy.minimumManifestNonce);
   if (
-    floor > MAX_U32_BIGINT ||
+    floor > 0xffff_ffffn ||
     !namespace ||
     namespace.name !== policy.namespace ||
     nonce(namespace.nonce) < floor ||
@@ -201,7 +192,7 @@ function requireApprovals(live: unknown, pinned: ManifestSetPolicy, digest: Uint
 
 function nonce(value: unknown): bigint {
   const parsed = integer(value);
-  if (parsed === undefined || parsed < 0 || parsed > MAX_U32) {
+  if (parsed === undefined || parsed < 0 || parsed > 0xffff_ffff) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
   return BigInt(parsed);

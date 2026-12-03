@@ -11,25 +11,24 @@ use qos_core::protocol::services::boot::manifest::{
 use spr_decryption_wire::constants::{
     API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_ENCRYPTED_RESPONSE_BYTES, SHA256_LEN,
 };
-use spr_decryption_wire::encoding::{is_rfc8785, jcs_serialize, parse_strict_json};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
 use spr_decryption_wire::policy::IdentityPcrs;
 use spr_decryption_wire::protocol::{
-    service_request_digest, EncryptedRequest, ServiceOperation, ServiceRequest, ServiceResult,
+    service_request_digest, ServiceOperation, ServiceRequest, ServiceResult,
 };
 
 use crate::attestation::{now_ms, verify_boot_proof};
 use crate::client::exchange::{
-    bind_operation_proof, parse_operation_answer, quorum_encryption_key, random_32,
-    RESPONSE_ENVELOPE_OVERHEAD,
+    bind_operation_proof, open_service_result, parse_operation_answer, random_32,
+    response_http_limit, seal_request,
 };
 use crate::connection::{
-    decrypt_response, join, response_keypair, verify_app_signature, Transport,
+    join, require_https_origin, response_keypair, verify_app_signature, Transport,
 };
 use crate::ClientError;
 
 /// Ed25519 basepoint B (compressed Edwards Y, prime order l) — valid, on-curve, non-weak.
-const PROBE_OWNER_ED25519: [u8; 32] = [
+pub(crate) const PROBE_OWNER_ED25519: [u8; 32] = [
     0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
     0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
 ];
@@ -52,18 +51,10 @@ pub fn verify_live_replica(
     check: &LiveReplicaCheck<'_>,
     transport: &dyn Transport,
 ) -> Result<(), ClientError> {
-    verify_live_replica_at(check, transport, now_ms())
-}
-
-fn verify_live_replica_at(
-    check: &LiveReplicaCheck<'_>,
-    transport: &dyn Transport,
-    now_ms: u64,
-) -> Result<(), ClientError> {
     if check.turnkey_trust_root_id != EXPECTED_TURNKEY_TRUST_ROOT_ID {
         return Err(TvcError::new(ErrorCode::ReleasePolicyInvalid).into());
     }
-    require_https_endpoint(check.endpoint)?;
+    require_https_origin(check.endpoint)?;
 
     let (pair, public) = response_keypair();
     let request = ServiceRequest {
@@ -77,23 +68,8 @@ fn verify_live_replica_at(
         },
     };
     let digest = service_request_digest(&request)?;
-    let inner = jcs_serialize(&request)?;
-    let quorum = quorum_encryption_key(check.quorum_public_key)?;
-    let ciphertext = quorum
-        .encrypt(inner.as_bytes())
-        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
-    let wire = jcs_serialize(&EncryptedRequest {
-        version: API_VERSION,
-        quorum_key_id: request.quorum_key_id.clone(),
-        quorum_key_epoch: request.quorum_key_epoch,
-        ciphertext,
-    })?;
-    let limit = usize::try_from(
-        MAX_ENCRYPTED_RESPONSE_BYTES
-            .saturating_mul(2)
-            .saturating_add(RESPONSE_ENVELOPE_OVERHEAD),
-    )
-    .map_err(|_| ClientError::ResponseTooLarge)?;
+    let wire = seal_request(&request, check.quorum_public_key)?;
+    let limit = response_http_limit(MAX_ENCRYPTED_RESPONSE_BYTES)?;
     let url = join(check.endpoint, "/v1/decryption/operations");
     let body = transport.post(&url, &wire, limit)?;
     let (response, boot) = parse_operation_answer(&body)?;
@@ -111,7 +87,7 @@ fn verify_live_replica_at(
         &boot,
         &check.manifest_digest,
         &check.qos_identity_pcrs,
-        now_ms,
+        now_ms(),
     )?;
     bind_operation_proof(
         &response.tvc_app_proof,
@@ -120,14 +96,10 @@ fn verify_live_replica_at(
         &request,
     )?;
 
-    let plaintext = decrypt_response(&pair, &response.encrypted_result)?;
-    let plaintext = std::str::from_utf8(&plaintext)
-        .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
-    if !is_rfc8785(plaintext) {
-        return Err(TvcError::new(ErrorCode::InvalidCanonicalJson).into());
-    }
-    let result: ServiceResult = parse_strict_json(plaintext)?;
-    if !matches!(result, ServiceResult::PublicKeys { .. }) {
+    if !matches!(
+        open_service_result(&pair, &response.encrypted_result)?,
+        ServiceResult::PublicKeys { .. }
+    ) {
         return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
     }
     Ok(())
@@ -155,32 +127,4 @@ fn verify_live_manifest(envelope: &[u8], check: &LiveReplicaCheck<'_>) -> Result
         return Err(fail());
     }
     Ok(())
-}
-
-fn require_https_endpoint(endpoint: &str) -> Result<(), ClientError> {
-    let url = reqwest::Url::parse(endpoint).map_err(|_| ClientError::InvalidServiceConfig)?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || (url.path() != "/" && !url.path().is_empty())
-    {
-        return Err(ClientError::InvalidServiceConfig);
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use ed25519_dalek::VerifyingKey;
-
-    use super::PROBE_OWNER_ED25519;
-
-    #[test]
-    fn probe_owner_is_valid_non_weak_ed25519_key() {
-        let key = VerifyingKey::from_bytes(&PROBE_OWNER_ED25519).unwrap();
-        assert!(!key.is_weak());
-    }
 }

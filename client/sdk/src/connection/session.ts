@@ -66,16 +66,6 @@ function isPolicyMismatchBootError(error: unknown): boolean {
   );
 }
 
-function isVerifiedBootBounds(value: unknown): value is VerifiedBootProof {
-  if (!value || typeof value !== "object") return false;
-  const candidate = value as Partial<VerifiedBootProof>;
-  return (
-    typeof candidate.attestationTimestampMs === "bigint" &&
-    typeof candidate.rootNotBeforeMs === "bigint" &&
-    typeof candidate.rootNotAfterMs === "bigint"
-  );
-}
-
 function bootProofCacheDigest(proof: BootProofWire): string | null {
   if (
     typeof proof.awsAttestationDocB64 !== "string" ||
@@ -139,23 +129,30 @@ export function createAttestedSession(config: {
     return `${policyDigestHex(policy)}:${ephemeralPublicKey}:${bDigest}`;
   };
 
-  const rememberVerifiedBoot = (key: string | null, verified: unknown): void => {
-    if (key === null || !isVerifiedBootBounds(verified)) return;
+  const isCached = (key: string | null, now: bigint): boolean => {
+    const cached = key === null ? undefined : verifiedBootCache.get(key);
+    return cached !== undefined && isVerifiedBootProofValidAt(cached, now);
+  };
+
+  const rememberVerifiedBoot = (key: string | null, verified: VerifiedBootProof | undefined): void => {
+    if (key === null || !verified) return;
     if (!verifiedBootCache.has(key) && verifiedBootCache.size >= MAX_VERIFIED_BOOT_CACHE_ENTRIES) {
       verifiedBootCache.clear();
     }
     verifiedBootCache.set(key, verified);
   };
 
-  const verifyAgainstPolicy = async (
+  const verifyOrCache = async (
     ephemeralPublicKey: string,
     proof: BootProofWire,
     policy: ReleasePolicy,
     verificationNow: bigint,
     signal?: AbortSignal,
-  ) => {
+  ): Promise<void> => {
+    const key = cacheKeyFor(policy, ephemeralPublicKey, proof);
+    if (isCached(key, verificationNow)) return;
     const { manifestSha256, matchedPcrs } = approvedManifest(proof, policy);
-    return awaitWithSignal(
+    const verified = await awaitWithSignal(
       verifyBootProof({
         ephemeralPublicKey,
         bootProof: proof,
@@ -165,6 +162,7 @@ export function createAttestedSession(config: {
       }),
       signal,
     );
+    rememberVerifiedBoot(key, verified);
   };
 
   return {
@@ -190,42 +188,13 @@ export function createAttestedSession(config: {
       signal?.throwIfAborted();
       const verificationNow = policyStore.nowMs();
       const current = policyStore.requireCurrent(verificationNow);
-      const cacheKey = cacheKeyFor(current.policy, ephemeralPublicKey, bootProof);
-      if (cacheKey !== null) {
-        const cached = verifiedBootCache.get(cacheKey);
-        if (cached !== undefined && isVerifiedBootProofValidAt(cached, verificationNow)) {
-          return;
-        }
-      }
       try {
-        const verified = await verifyAgainstPolicy(
-          ephemeralPublicKey,
-          bootProof,
-          current.policy,
-          verificationNow,
-          signal,
-        );
-        rememberVerifiedBoot(cacheKey, verified);
+        await verifyOrCache(ephemeralPublicKey, bootProof, current.policy, verificationNow, signal);
       } catch (error) {
         if (!isPolicyMismatchBootError(error)) throw error;
         const updated = await policyStore.tryReactiveRefresh(signal);
         if (!updated) throw error;
-        const refreshNow = policyStore.nowMs();
-        const updatedKey = cacheKeyFor(updated.policy, ephemeralPublicKey, bootProof);
-        if (updatedKey !== null) {
-          const cached = verifiedBootCache.get(updatedKey);
-          if (cached !== undefined && isVerifiedBootProofValidAt(cached, refreshNow)) {
-            return;
-          }
-        }
-        const verified = await verifyAgainstPolicy(
-          ephemeralPublicKey,
-          bootProof,
-          updated.policy,
-          refreshNow,
-          signal,
-        );
-        rememberVerifiedBoot(updatedKey, verified);
+        await verifyOrCache(ephemeralPublicKey, bootProof, updated.policy, policyStore.nowMs(), signal);
       }
     },
   };

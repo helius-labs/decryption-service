@@ -590,3 +590,11 @@ fn rejects_null_boot_proof_on_attested_client() {
         })
     ));
 }
+
+#[cfg(feature = "operator")]
+#[test]
+fn probe_owner_is_valid_non_weak_ed25519_key() {
+    let key =
+        ed25519_dalek::VerifyingKey::from_bytes(&crate::operator::PROBE_OWNER_ED25519).unwrap();
+    assert!(!key.is_weak());
+}

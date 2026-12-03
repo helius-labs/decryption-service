@@ -195,9 +195,7 @@ impl ReleaseContext<'_> {
     }
 
     pub(crate) fn review(&self, args: &ReviewArgs) -> Result<()> {
-        let trust = (self.network() == Network::Mainnet)
-            .then(|| self.production_trust())
-            .transpose()?;
+        let trust = self.mainnet_trust()?;
         let release_id = release_label(&args.commit)?;
         let credentials = Credentials::load()?;
         let candidate_raw = self.fetch_deployment(&args.deploy_id, &credentials)?;
@@ -329,9 +327,7 @@ impl ReleaseContext<'_> {
         allow_bootstrap: bool,
         skip_set_live: bool,
     ) -> Result<()> {
-        let trust = (self.network() == Network::Mainnet)
-            .then(|| self.production_trust())
-            .transpose()?;
+        let trust = self.mainnet_trust()?;
         let credentials = Credentials::load()?;
         let previous_live = live_deployment_id(&self.app.app_id)?;
         match &previous_live {
@@ -387,9 +383,7 @@ impl ReleaseContext<'_> {
     }
 
     pub(crate) fn rollback(&self, args: &RollbackArgs) -> Result<()> {
-        let trust = (self.network() == Network::Mainnet)
-            .then(|| self.production_trust())
-            .transpose()?;
+        let trust = self.mainnet_trust()?;
         let credentials = Credentials::load()?;
         let current_live = live_deployment_id(&self.app.app_id)?;
         if let Some(current) = &current_live {

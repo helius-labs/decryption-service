@@ -1,7 +1,6 @@
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   MAX_SAFE_INTEGER_BIGINT,
-  MAX_SET_TIMEOUT_MS,
 } from "../wire/constants.js";
 import { DecryptionServiceError, DecryptionServiceHttpError } from "../wire/error.js";
 
@@ -26,7 +25,7 @@ export function requestScope(
   defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 ) {
   const timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_SET_TIMEOUT_MS) {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 0x7fff_ffff) {
     throw new DecryptionServiceError("InvalidRequestTimeout");
   }
   const controller = new AbortController();

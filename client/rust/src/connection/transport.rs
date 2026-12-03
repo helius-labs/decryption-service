@@ -130,6 +130,21 @@ fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
+pub(crate) fn require_https_origin(endpoint: &str) -> Result<(), ClientError> {
+    let url = reqwest::Url::parse(endpoint).map_err(|_| ClientError::InvalidServiceConfig)?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (url.path() != "/" && !url.path().is_empty())
+    {
+        return Err(ClientError::InvalidServiceConfig);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/transport.rs"]
 mod tests;

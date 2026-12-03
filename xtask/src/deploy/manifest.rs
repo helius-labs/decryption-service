@@ -300,6 +300,12 @@ fn decode_sha256_hex(value: &str, label: &str) -> Result<[u8; SHA256_LEN]> {
 }
 
 impl ReleaseContext<'_> {
+    pub(crate) fn mainnet_trust(&self) -> Result<Option<MainnetTrust>> {
+        (self.network == Network::Mainnet)
+            .then(|| self.production_trust())
+            .transpose()
+    }
+
     pub(crate) fn production_trust(&self) -> Result<MainnetTrust> {
         let trust = load_mainnet_trust_file()?;
         let mainnet = app_config(Network::Mainnet)?;

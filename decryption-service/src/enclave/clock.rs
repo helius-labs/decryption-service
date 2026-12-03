@@ -22,9 +22,6 @@ pub(crate) const NSM_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 /// fail closed with `503 Service Unavailable`.
 pub(crate) const NSM_MAX_STALENESS: Duration = Duration::from_secs(5 * 60);
 
-const NSM_SAMPLE_COUNT: usize = 3;
-const MAX_NSM_SAMPLE_RTT: Duration = Duration::from_secs(1);
-
 #[derive(Clone, Copy)]
 struct Anchor {
     nsm_ms: u64,
@@ -79,7 +76,7 @@ impl NsmClock {
             .ok_or(OperationError::Unavailable)
     }
 
-    /// Queries NSM up to [`NSM_SAMPLE_COUNT`] times and updates the anchor with
+    /// Queries NSM up to 3 times and updates the anchor with
     /// the shortest-RTT valid sample. Leaves the previous anchor intact on error.
     pub(crate) fn refresh_once(&self) -> Result<u64, ()> {
         let sample = sample_nsm_anchor(self.nsm.as_ref()).ok_or(())?;
@@ -91,13 +88,13 @@ impl NsmClock {
 
 fn sample_nsm_anchor(nsm: &dyn NsmProvider) -> Option<Anchor> {
     let mut best: Option<(Duration, Anchor)> = None;
-    for _ in 0..NSM_SAMPLE_COUNT {
+    for _ in 0..3 {
         let before = Instant::now();
         let Ok(nsm_ms) = nsm.timestamp_ms() else {
             continue;
         };
         let rtt = before.elapsed();
-        if nsm_ms == 0 || rtt > MAX_NSM_SAMPLE_RTT {
+        if nsm_ms == 0 || rtt > Duration::from_secs(1) {
             continue;
         }
         // Anchor to the midpoint of the ioctl round-trip to minimize skew.
@@ -124,15 +121,6 @@ pub(crate) enum EnclaveClock {
 }
 
 impl EnclaveClock {
-    pub(crate) fn nsm(clock: Arc<NsmClock>) -> Self {
-        Self::Nsm(clock)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn system() -> Self {
-        Self::System
-    }
-
     pub(crate) fn nsm_clock(&self) -> Option<Arc<NsmClock>> {
         match self {
             Self::Nsm(clock) => Some(Arc::clone(clock)),

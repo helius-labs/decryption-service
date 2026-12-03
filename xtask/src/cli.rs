@@ -40,7 +40,7 @@ pub(crate) enum Command {
 
 #[derive(Args)]
 pub(crate) struct StageArgs {
-    #[arg(long, value_parser = parse_network)]
+    #[arg(long)]
     pub(crate) network: Network,
     /// Full 40-hex git commit SHA of the enclave build.
     #[arg(long)]
@@ -58,7 +58,7 @@ pub(crate) struct StageArgs {
 
 #[derive(Args)]
 pub(crate) struct ReviewArgs {
-    #[arg(long, value_parser = parse_network)]
+    #[arg(long)]
     pub(crate) network: Network,
     /// Candidate deployment ID to inspect.
     #[arg(long)]
@@ -91,7 +91,7 @@ pub(crate) struct ReviewArgs {
 
 #[derive(Args)]
 pub(crate) struct PromoteArgs {
-    #[arg(long, value_parser = parse_network)]
+    #[arg(long)]
     pub(crate) network: Network,
     /// READY candidate deployment ID to promote to live.
     #[arg(long)]
@@ -109,7 +109,7 @@ pub(crate) struct PromoteArgs {
 
 #[derive(Args)]
 pub(crate) struct RollbackArgs {
-    #[arg(long, value_parser = parse_network)]
+    #[arg(long)]
     pub(crate) network: Network,
     /// Previously verified deployment ID to switch live traffic back to.
     #[arg(long)]
@@ -164,7 +164,7 @@ pub(crate) enum PolicyCommand {
 
 #[derive(Args)]
 pub(crate) struct PolicyProposeArgs {
-    #[arg(long, value_parser = parse_network)]
+    #[arg(long)]
     pub(crate) network: Network,
     /// Minimum approved manifest nonce (defaults to previous policy floor or 0).
     #[arg(long)]
@@ -232,7 +232,7 @@ pub(crate) struct PolicyAssembleArgs {
 pub(crate) struct PolicyVerifyArgs {
     /// SignedReleasePolicy JSON (or DevnetReleasePin for devnet) to verify.
     pub(crate) policy: PathBuf,
-    #[arg(long, value_parser = parse_network)]
+    #[arg(long)]
     pub(crate) network: Network,
     /// Optional previous policy JSON to verify strict monotonicity against.
     #[arg(long)]
@@ -240,14 +240,6 @@ pub(crate) struct PolicyVerifyArgs {
     /// Also verify compatibility against the live enclave's deployment and Boot Proof.
     #[arg(long)]
     pub(crate) verify_live: bool,
-}
-
-fn parse_network(value: &str) -> Result<Network, &'static str> {
-    match value {
-        "devnet" => Ok(Network::Devnet),
-        "mainnet" => Ok(Network::Mainnet),
-        _ => Err("use devnet or mainnet"),
-    }
 }
 
 impl Command {

@@ -29,10 +29,8 @@ use spr_decryption_wire::protocol::{
 };
 use spr_keypair::x25519::X25519Pubkey;
 
-use super::exchange::{
-    decrypt_items_with, decrypt_operation, fetch_address, open_keys, ExchangeClient,
-};
-use super::keys::{grant_owner, SignViewGrant, Utxo};
+use super::exchange::{decrypt_items_with, fetch_address, ExchangeClient};
+use super::keys::{grant_owner, ServiceKeys, SignViewGrant, Utxo};
 use crate::attestation::BootProof;
 use crate::connection::{ConnectConfig, Session, Transport};
 use crate::{ClientError, OwnerSigner};
@@ -154,20 +152,9 @@ fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
         )
         .expect("owner signature");
 
-    let operation =
-        decrypt_operation(&grantee, Vec::new(), Some(&grant), &target(), 1_000).expect("decrypt");
-    let ServiceOperation::Decrypt {
-        signer,
-        grant: carried,
-        ..
-    } = operation
-    else {
-        panic!("decrypt operation");
-    };
-    assert_eq!(signer, bs58::encode(grantee.pubkey()).into_string());
     assert_eq!(
-        carried.expect("grant").owner,
-        bs58::encode(owner.pubkey()).into_string()
+        grant_owner(&grantee, &grant, &target(), 1_000).expect("grant owner"),
+        owner.pubkey()
     );
 
     let other = Key::from_seed(3);
@@ -682,7 +669,9 @@ fn service_keys_splits_batches_before_signing_and_preserves_order() {
         signs: Cell::new(0),
         on_sign: None,
     };
-    let mut keys = open_keys(server.client(&session), &signer).unwrap();
+    let client = server.client(&session);
+    let address = fetch_address(client, &signer.pubkey()).unwrap();
+    let mut keys = ServiceKeys::new(client, &signer, address, None);
     let utxos = vec![
         utxo_with_payload(1, 500),
         utxo_with_payload(2, 500),

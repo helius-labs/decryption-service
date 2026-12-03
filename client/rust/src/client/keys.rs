@@ -68,7 +68,17 @@ impl ServiceKeys<'_> {
         if utxos.is_empty() {
             return Ok(Vec::new());
         }
-        let items: Vec<DecryptItem> = utxos.iter().map(utxo_item).collect();
+        let items: Vec<DecryptItem> = utxos
+            .iter()
+            .map(|utxo| DecryptItem {
+                ciphertext: utxo.ciphertext.clone(),
+                ephemeral_viewing_public_key: utxo.ephemeral_viewing_public_key.to_vec(),
+                salt: utxo.salt.clone(),
+                slot_index: utxo.slot_index,
+                label: utxo.label,
+                kdf: KdfMode::HkdfSha256Ctr,
+            })
+            .collect();
         let mut outputs = self.open(items)?;
         self.store_secret(outputs.nullifier_secret);
         Ok(std::mem::take(&mut outputs.plaintexts))
@@ -78,14 +88,13 @@ impl ServiceKeys<'_> {
     ///
     /// The first UTXO decrypt supplies it. A spend that has not opened UTXOs fetches it once.
     pub fn nullifier_secret(&mut self) -> Result<[u8; NULLIFIER_SECRET_LEN], ClientError> {
-        if self.secret.is_none() {
-            let outputs = self.open(Vec::new())?;
-            self.store_secret(outputs.nullifier_secret);
+        if let Some(secret) = &self.secret {
+            return Ok(**secret);
         }
-        Ok(**self
-            .secret
-            .as_ref()
-            .ok_or_else(|| TvcError::new(ErrorCode::ReleaseBindingMismatch))?)
+        let outputs = self.open(Vec::new())?;
+        let secret = outputs.nullifier_secret;
+        self.store_secret(secret);
+        Ok(secret)
     }
 
     /// HKDF seed the wallet uses for local transaction viewing keys.
@@ -117,11 +126,9 @@ impl ServiceKeys<'_> {
     }
 
     fn store_secret(&mut self, mut secret: [u8; NULLIFIER_SECRET_LEN]) {
-        if self.secret.is_some() {
-            secret.zeroize();
-            return;
+        if self.secret.is_none() {
+            self.secret = Some(Zeroizing::new(secret));
         }
-        self.secret = Some(Zeroizing::new(secret));
         secret.zeroize();
     }
 }
@@ -185,15 +192,4 @@ fn address_bytes(address: &str) -> Result<[u8; ADDRESS_LEN], ClientError> {
     bytes
         .try_into()
         .map_err(|_| TvcError::new(ErrorCode::InvalidSignature).into())
-}
-
-fn utxo_item(utxo: &Utxo) -> DecryptItem {
-    DecryptItem {
-        ciphertext: utxo.ciphertext.clone(),
-        ephemeral_viewing_public_key: utxo.ephemeral_viewing_public_key.to_vec(),
-        salt: utxo.salt.clone(),
-        slot_index: utxo.slot_index,
-        label: utxo.label,
-        kdf: KdfMode::HkdfSha256Ctr,
-    }
 }

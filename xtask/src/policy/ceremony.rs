@@ -23,8 +23,6 @@ use zeroize::Zeroizing;
 use crate::deploy::{Approved, OPERATIONS};
 
 pub(crate) const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
-const EXPIRY_WARN_MS: u64 = 14 * DAY_MS;
-const EXPIRY_CRITICAL_MS: u64 = 7 * DAY_MS;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -338,7 +336,6 @@ pub(crate) fn verify_policy_document(input: VerifyPolicyInput<'_>) -> Result<Exp
             .trust
             .context("mainnet verification requires MainnetTrust")?;
         trust.bind_release(input.signed, input.authorities)?;
-        trust.check_policy_bounds(&input.signed.policy)?;
     }
     verify_signed_release_policy(input.signed, input.authorities, input.network, input.now_ms)?;
     if let Some(previous) = input.previous {
@@ -350,9 +347,9 @@ pub(crate) fn verify_policy_document(input: VerifyPolicyInput<'_>) -> Result<Exp
         .policy
         .expires_at_ms
         .saturating_sub(input.now_ms);
-    let tier = if remaining_ms < EXPIRY_CRITICAL_MS {
+    let tier = if remaining_ms < 7 * DAY_MS {
         ExpiryTier::CriticalUnder7Days
-    } else if remaining_ms < EXPIRY_WARN_MS {
+    } else if remaining_ms < 14 * DAY_MS {
         ExpiryTier::WarningUnder14Days
     } else {
         ExpiryTier::Healthy

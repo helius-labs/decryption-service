@@ -1,7 +1,7 @@
 //! Encrypted request/reply exchange and App Proof binding for [`super::OperationsClient`].
 
 use base64::Engine;
-use qos_p256::encrypt::P256EncryptPublic;
+use qos_p256::encrypt::{P256EncryptPair, P256EncryptPublic};
 use serde::Deserialize;
 use spr_decryption_wire::constants::{
     API_VERSION, QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN,
@@ -22,12 +22,12 @@ use spr_keypair::pubkey::PublicKey;
 use spr_keypair::x25519::X25519Pubkey;
 use spr_keypair::ShieldedAddress;
 
-use super::keys::{grant_owner, ServiceKeys};
+use super::keys::grant_owner;
 use crate::attestation::BootProof;
-use crate::connection::{decrypt_response, join, response_keypair, Session, Transport};
+use crate::connection::{join, response_keypair, Session, Transport};
 use crate::{ClientError, OwnerSigner};
 
-pub(crate) const RESPONSE_ENVELOPE_OVERHEAD: u64 = 65_536 + 512 * 1024;
+const RESPONSE_ENVELOPE_OVERHEAD: u64 = 65_536 + 512 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct ExchangeClient<'a> {
@@ -36,20 +36,17 @@ pub(super) struct ExchangeClient<'a> {
     pub(super) api_key: &'a str,
 }
 
-fn ensure_operation(policy: &ReleasePolicy, kind: OperationKind) -> Result<(), TvcError> {
-    if policy.allowed_operations.contains(&kind) {
-        Ok(())
-    } else {
-        Err(TvcError::new(ErrorCode::ReleaseBindingMismatch))
-    }
-}
-
 pub(super) fn fetch_address(
     client: ExchangeClient<'_>,
     owner: &[u8; ADDRESS_LEN],
 ) -> Result<ShieldedAddress, ClientError> {
     let policy = client.session.current_policy(client.transport)?;
-    ensure_operation(&policy, OperationKind::ServicePublicKeys)?;
+    if !policy
+        .allowed_operations
+        .contains(&OperationKind::ServicePublicKeys)
+    {
+        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
+    }
     let result = Exchange {
         policy: &policy,
         operation: ServiceOperation::PublicKeys {
@@ -60,27 +57,19 @@ pub(super) fn fetch_address(
         client,
     }
     .run()?;
-    shielded_address(owner, result)
-}
-
-pub(super) fn open_keys<'a>(
-    client: ExchangeClient<'a>,
-    signer: &'a dyn OwnerSigner,
-) -> Result<ServiceKeys<'a>, ClientError> {
-    let owner = signer.pubkey();
-    let address = fetch_address(client, &owner)?;
-    Ok(ServiceKeys::new(client, signer, address, None))
-}
-
-pub(super) fn open_keys_for<'a>(
-    client: ExchangeClient<'a>,
-    grantee: &'a dyn OwnerSigner,
-    grant: &'a ViewGrant,
-) -> Result<ServiceKeys<'a>, ClientError> {
-    let policy = client.session.current_policy(client.transport)?;
-    let owner = grant_owner(grantee, grant, &policy, client.session.now_ms())?;
-    let address = fetch_address(client, &owner)?;
-    Ok(ServiceKeys::new(client, grantee, address, Some(grant)))
+    let ServiceResult::PublicKeys {
+        viewing_public_key,
+        nullifier_public_key,
+    } = result
+    else {
+        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
+    };
+    Ok(ShieldedAddress {
+        signing_pubkey: PublicKey::from_ed25519(owner),
+        nullifier_pubkey: nullifier_public_key,
+        viewing_pubkey: X25519Pubkey::from_bytes(viewing_public_key)
+            .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?,
+    })
 }
 
 pub(super) fn decrypt_items_with(
@@ -90,12 +79,24 @@ pub(super) fn decrypt_items_with(
     grant: Option<&ViewGrant>,
 ) -> Result<DecryptedOutputs, ClientError> {
     let policy = client.session.current_policy(client.transport)?;
-    ensure_operation(&policy, OperationKind::ServiceDecrypt)?;
+    if !policy
+        .allowed_operations
+        .contains(&OperationKind::ServiceDecrypt)
+    {
+        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
+    }
+    if let Some(grant) = grant {
+        grant_owner(signer, grant, &policy, client.session.now_ms())?;
+    }
     let owner = signer.pubkey();
-    let operation = decrypt_operation(signer, items, grant, &policy, client.session.now_ms())?;
     let result = Exchange {
         policy: &policy,
-        operation,
+        operation: ServiceOperation::Decrypt {
+            signer: bs58::encode(owner).into_string(),
+            signature: [0; ED25519_SIGNATURE_LEN],
+            items,
+            grant: grant.cloned().map(Box::new),
+        },
         signer: Some(signer),
         owner: &owner,
         client,
@@ -109,22 +110,49 @@ pub(super) fn decrypt_items_with(
     }
 }
 
-pub(super) fn decrypt_operation(
-    signer: &dyn OwnerSigner,
-    items: Vec<DecryptItem>,
-    grant: Option<&ViewGrant>,
-    policy: &ReleasePolicy,
-    now_ms: u64,
-) -> Result<ServiceOperation, ClientError> {
-    if let Some(grant) = grant {
-        grant_owner(signer, grant, policy, now_ms)?;
+pub(crate) fn seal_request(
+    request: &ServiceRequest,
+    quorum_public_key: &[u8],
+) -> Result<String, ClientError> {
+    let inner = jcs_serialize(request)?;
+    if quorum_public_key.len() != QOS_P256_PUBLIC_LEN {
+        return Err(TvcError::new(ErrorCode::InvalidPublicKey).into());
     }
-    Ok(ServiceOperation::Decrypt {
-        signer: bs58::encode(signer.pubkey()).into_string(),
-        signature: [0; ED25519_SIGNATURE_LEN],
-        items,
-        grant: grant.cloned().map(Box::new),
-    })
+    let quorum = P256EncryptPublic::from_bytes(&quorum_public_key[..SEC1_UNCOMPRESSED_LEN])
+        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
+    let ciphertext = quorum
+        .encrypt(inner.as_bytes())
+        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
+    Ok(jcs_serialize(&EncryptedRequest {
+        version: API_VERSION,
+        quorum_key_id: request.quorum_key_id.clone(),
+        quorum_key_epoch: request.quorum_key_epoch,
+        ciphertext,
+    })?)
+}
+
+pub(crate) fn response_http_limit(max_response_bytes: u64) -> Result<usize, ClientError> {
+    usize::try_from(
+        max_response_bytes
+            .saturating_mul(2)
+            .saturating_add(RESPONSE_ENVELOPE_OVERHEAD),
+    )
+    .map_err(|_| ClientError::ResponseTooLarge)
+}
+
+pub(crate) fn open_service_result(
+    pair: &P256EncryptPair,
+    encrypted_result: &[u8],
+) -> Result<ServiceResult, ClientError> {
+    let plaintext = pair
+        .decrypt(encrypted_result)
+        .map_err(|_| ClientError::InvalidEnvelope)?;
+    let plaintext = std::str::from_utf8(&plaintext)
+        .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
+    if !is_rfc8785(plaintext) {
+        return Err(TvcError::new(ErrorCode::InvalidCanonicalJson).into());
+    }
+    Ok(parse_strict_json(plaintext)?)
 }
 
 pub(crate) fn bind_operation_proof(
@@ -246,25 +274,12 @@ impl Exchange<'_> {
                 *slot = signature;
             }
         }
-        let inner = jcs_serialize(&request)?;
         client.session.require_current()?;
-        let quorum = quorum_encryption_key(&policy.quorum_public_key)?;
-        let ciphertext = quorum
-            .encrypt(inner.as_bytes())
-            .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
-        let wire = jcs_serialize(&EncryptedRequest {
-            version: API_VERSION,
-            quorum_key_id: request.quorum_key_id.clone(),
-            quorum_key_epoch: request.quorum_key_epoch,
-            ciphertext,
-        })?;
+        let wire = seal_request(&request, &policy.quorum_public_key)?;
         if wire.len() as u64 > max_request {
             return Err(TvcError::new(ErrorCode::RequestTooLarge).into());
         }
-        let max_response = max_response_bytes
-            .saturating_mul(2)
-            .saturating_add(RESPONSE_ENVELOPE_OVERHEAD);
-        let limit = usize::try_from(max_response).map_err(|_| ClientError::ResponseTooLarge)?;
+        let limit = response_http_limit(max_response_bytes)?;
         let url = join(client.session.endpoint(), "/v1/decryption/operations");
         let body = client
             .transport
@@ -287,46 +302,13 @@ impl Exchange<'_> {
             &response.encrypted_result,
             &request,
         )?;
-        let plaintext = decrypt_response(&pair, &response.encrypted_result)?;
-        let plaintext = std::str::from_utf8(&plaintext)
-            .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
-        if !is_rfc8785(plaintext) {
-            return Err(TvcError::new(ErrorCode::InvalidCanonicalJson).into());
-        }
-        let result: ServiceResult = parse_strict_json(plaintext)?;
+        let result = open_service_result(&pair, &response.encrypted_result)?;
         match (&request.operation, &result) {
             (ServiceOperation::PublicKeys { .. }, ServiceResult::PublicKeys { .. })
             | (ServiceOperation::Decrypt { .. }, ServiceResult::Decrypt(_)) => Ok(result),
             _ => Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into()),
         }
     }
-}
-
-fn shielded_address(
-    owner: &[u8; ADDRESS_LEN],
-    result: ServiceResult,
-) -> Result<ShieldedAddress, ClientError> {
-    let ServiceResult::PublicKeys {
-        viewing_public_key,
-        nullifier_public_key,
-    } = result
-    else {
-        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
-    };
-    Ok(ShieldedAddress {
-        signing_pubkey: PublicKey::from_ed25519(owner),
-        nullifier_pubkey: nullifier_public_key,
-        viewing_pubkey: X25519Pubkey::from_bytes(viewing_public_key)
-            .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?,
-    })
-}
-
-pub(crate) fn quorum_encryption_key(public_key: &[u8]) -> Result<P256EncryptPublic, TvcError> {
-    if public_key.len() != QOS_P256_PUBLIC_LEN {
-        return Err(TvcError::new(ErrorCode::InvalidPublicKey));
-    }
-    P256EncryptPublic::from_bytes(&public_key[..SEC1_UNCOMPRESSED_LEN])
-        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))
 }
 
 pub(crate) fn random_32() -> Result<[u8; SHA256_LEN], ClientError> {

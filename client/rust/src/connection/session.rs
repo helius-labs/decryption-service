@@ -17,7 +17,6 @@ use spr_decryption_wire::policy::{
     SignedReleasePolicy,
 };
 use spr_decryption_wire::protocol::{AppProof, Network};
-use zeroize::Zeroizing;
 
 use super::transport::Transport;
 use crate::attestation::policy::{DynamicPolicyConfig, PolicyStore};
@@ -152,12 +151,9 @@ impl Session {
     }
 
     pub(crate) fn require_current(&self) -> Result<SignedReleasePolicy, ClientError> {
-        self.policies.require_current()
-    }
-
-    #[cfg(test)]
-    fn boot_cache(&self) -> &VerifiedBootCache {
-        &self.boot_cache
+        self.policies
+            .require_current_with_digest()
+            .map(|(signed, _)| signed)
     }
 
     #[cfg(test)]
@@ -282,14 +278,6 @@ pub(crate) fn response_keypair() -> (P256EncryptPair, Vec<u8>) {
     let pair = P256EncryptPair::generate();
     let public = pair.public_key().to_bytes().into_vec();
     (pair, public)
-}
-
-pub(crate) fn decrypt_response(
-    pair: &P256EncryptPair,
-    envelope: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, ClientError> {
-    pair.decrypt(envelope)
-        .map_err(|_| ClientError::InvalidEnvelope)
 }
 
 pub(crate) fn join(endpoint: &str, path: &str) -> String {

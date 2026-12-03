@@ -18,14 +18,9 @@ import { awaitWithSignal } from "../connection/http.js";
 import { SHA256_LEN } from "../wire/constants.js";
 import { encodeLowerHex, requireHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
-import type { DecryptItem, DecryptLabel } from "../wire/protocol.js";
+import type { DecryptItem } from "../wire/protocol.js";
 
 const TRANSACTION_KEY_LABEL = new TextEncoder().encode("TSPP/decryption-service/tx_key/v1");
-
-const LABELS: Record<DecryptRequest["label"], DecryptLabel> = {
-  transfer: "Transfer",
-  ringDeposit: "RingDeposit",
-};
 
 /** One SDK decrypt request on the wire's terms. */
 export function decryptItem(request: DecryptRequest): DecryptItem {
@@ -34,7 +29,7 @@ export function decryptItem(request: DecryptRequest): DecryptItem {
     ephemeral_viewing_public_key: encodeLowerHex(request.txViewingPublicKey.toBytes()),
     salt: encodeLowerHex(request.salt),
     slot_index: String(request.slotIndex),
-    label: LABELS[request.label],
+    label: request.label === "transfer" ? "Transfer" : "RingDeposit",
     kdf: "HkdfSha256Ctr",
   };
 }
@@ -67,11 +62,11 @@ export async function batched<TItem, TAnswer>(
   return answers;
 }
 
-export function checkHexList(values: unknown, count: number, bytes?: number): asserts values is string[] {
+export function checkHexList(values: unknown, count: number): asserts values is string[] {
   if (!Array.isArray(values) || values.length !== count) {
     throw new DecryptionServiceError("ReleaseBindingMismatch");
   }
-  for (const value of values) requireHex(value, bytes);
+  for (const value of values) requireHex(value);
 }
 
 /** One plaintext per item, plus the address's nullifier secret. The keys wipe `nullifierSecret`. */

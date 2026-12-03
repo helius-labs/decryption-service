@@ -175,9 +175,7 @@ impl ReleaseContext<'_> {
     }
 
     pub(crate) fn policy_propose(&self, args: &PolicyProposeArgs) -> Result<()> {
-        let trust = (self.network() == Network::Mainnet)
-            .then(|| self.production_trust())
-            .transpose()?;
+        let trust = self.mainnet_trust()?;
         let credentials = Credentials::load()?;
         let live_id = live_deployment_id(&self.app.app_id)?
             .context("no live deployment found; promote a deployment before proposing a policy")?;

@@ -59,6 +59,18 @@ impl Display for Network {
     }
 }
 
+impl std::str::FromStr for Network {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "devnet" => Ok(Self::Devnet),
+            "mainnet" => Ok(Self::Mainnet),
+            _ => Err("must be devnet or mainnet"),
+        }
+    }
+}
+
 /// Operation named in the release policy and in the App Proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

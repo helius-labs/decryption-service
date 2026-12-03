@@ -292,7 +292,7 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
     let service = Arc::new(
         Service::new(testing::release(), ephemeral, quorum)
             .with_test_boot_proof()
-            .with_clock(EnclaveClock::nsm(Arc::clone(&clock))),
+            .with_clock(EnclaveClock::Nsm(Arc::clone(&clock))),
     );
     let owner = SigningKey::from_bytes(&[5; 32]);
     let grantee = SigningKey::from_bytes(&[9; 32]);
@@ -353,7 +353,7 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
     let stale_service = Arc::new(
         Service::new(testing::release(), ephemeral, quorum)
             .with_test_boot_proof()
-            .with_clock(EnclaveClock::nsm(stale_clock)),
+            .with_clock(EnclaveClock::Nsm(stale_clock)),
     );
     let stale_grant = signed_grant(
         &stale_service,

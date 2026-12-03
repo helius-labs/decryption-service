@@ -18,8 +18,6 @@ pub const DEFAULT_MAX_IN_FLIGHT: usize = 256;
 /// Default maximum concurrent requests per `x-helius-project-id`.
 pub const DEFAULT_MAX_IN_FLIGHT_PER_PROJECT: usize = 16;
 
-const MAX_PROJECT_ID_LEN: usize = 64;
-
 /// Configuration for in-flight concurrency backpressure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConcurrencyLimits {
@@ -49,18 +47,14 @@ pub(crate) fn extract_project_id(headers: &HeaderMap) -> Result<Option<&str>, ()
         return Err(());
     }
     let value = first.to_str().map_err(|_| ())?;
-    if !is_valid_project_id(value) {
+    if !(1..=64).contains(&value.len())
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
         return Err(());
     }
     Ok(Some(value))
-}
-
-fn is_valid_project_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_PROJECT_ID_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 struct LimiterState {
@@ -94,13 +88,15 @@ impl InFlightLimiter {
             return None;
         }
         let owned_project = if let Some(project_id) = project {
-            let current = state.by_project.get(project_id).copied().unwrap_or(0);
-            if current >= self.limits.max_in_flight_per_project {
-                return None;
-            }
             if let Some(slot) = state.by_project.get_mut(project_id) {
+                if *slot >= self.limits.max_in_flight_per_project {
+                    return None;
+                }
                 *slot += 1;
             } else {
+                if self.limits.max_in_flight_per_project == 0 {
+                    return None;
+                }
                 state.by_project.insert(Box::from(project_id), 1);
             }
             Some(Box::from(project_id))

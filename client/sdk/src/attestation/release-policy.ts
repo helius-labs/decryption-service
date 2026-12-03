@@ -2,7 +2,6 @@ import {
   API_VERSION,
   EXPECTED_TURNKEY_TRUST_ROOT_ID,
   MAX_ALLOWED_QOS_IDENTITY_PCRS,
-  MAX_AUTHORITY_THRESHOLD,
   MAX_IDENTIFIER_LEN,
   SHA384_LEN,
 } from "../wire/constants.js";
@@ -23,8 +22,6 @@ import {
 } from "../wire/protocol.js";
 import { verifyP256Prehash } from "../crypto/p256.js";
 import { parseQosP256Public } from "../crypto/qos.js";
-
-const IDENTITY_PCR_KEYS = ["0", "1", "2", "3"] as const;
 
 export function policySigningDigest(policy: unknown): Uint8Array {
   return releasePolicyDigest(new TextEncoder().encode(canonicalizeJsonValue(policy)));
@@ -72,7 +69,7 @@ function verifySignedReleasePolicyInner(
     throw new DecryptionServiceError("NetworkMismatch");
   }
   const { threshold, keys } = authorities;
-  if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > MAX_AUTHORITY_THRESHOLD ||
+  if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > 255 ||
       !Array.isArray(keys) || threshold > keys.length) {
     throw new DecryptionServiceError("ReleasePolicyInvalid");
   }
@@ -180,7 +177,7 @@ export function allowedPcrsAreValid(pcrs: readonly QosIdentityPcrs[] | undefined
   const seen = new Set<string>();
   for (const entry of pcrs) {
     try {
-      assertExactObjectKeys(entry, IDENTITY_PCR_KEYS, "ReleasePolicyInvalid");
+      assertExactObjectKeys(entry, ["0", "1", "2", "3"], "ReleasePolicyInvalid");
       for (const index of [0, 1, 2, 3] as const) {
         if (typeof entry[index] !== "string" || decodeLowerHex(entry[index]).length !== SHA384_LEN) {
           return false;

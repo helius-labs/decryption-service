@@ -6,7 +6,6 @@ import {
   AES_GCM_NONCE_LEN,
   AES_GCM_TAG_LEN,
   QOS_ENCRYPTION_HMAC_MESSAGE,
-  QOS_ENVELOPE_LEN_FIELD_LEN,
   QOS_ENVELOPE_OVERHEAD,
   QOS_P256_PUBLIC_LEN,
   SEC1_UNCOMPRESSED_LEN,
@@ -17,7 +16,7 @@ import { parseUncompressedSec1 } from "./p256.js";
 
 const te = new TextEncoder();
 const ENVELOPE_HEADER_LEN = QOS_ENVELOPE_OVERHEAD - AES_GCM_TAG_LEN;
-const SEALED_LEN_OFFSET = ENVELOPE_HEADER_LEN - QOS_ENVELOPE_LEN_FIELD_LEN;
+const SEALED_LEN_OFFSET = ENVELOPE_HEADER_LEN - 4;
 
 type QosP256Public = {
   encryption: Uint8Array;
@@ -71,13 +70,6 @@ function aad(
   return out;
 }
 
-function encodeU32Le(value: number): Uint8Array {
-  const out = new Uint8Array(QOS_ENVELOPE_LEN_FIELD_LEN);
-  const view = new DataView(out.buffer);
-  view.setUint32(0, value, true);
-  return out;
-}
-
 function encodeQosEnvelope(
   nonce: Uint8Array,
   ephemeralPublic: Uint8Array,
@@ -89,7 +81,7 @@ function encodeQosEnvelope(
   const out = new Uint8Array(ENVELOPE_HEADER_LEN + encryptedMessage.length);
   out.set(nonce, 0);
   out.set(ephemeralPublic, AES_GCM_NONCE_LEN);
-  out.set(encodeU32Le(encryptedMessage.length), SEALED_LEN_OFFSET);
+  new DataView(out.buffer).setUint32(SEALED_LEN_OFFSET, encryptedMessage.length, true);
   out.set(encryptedMessage, ENVELOPE_HEADER_LEN);
   return out;
 }

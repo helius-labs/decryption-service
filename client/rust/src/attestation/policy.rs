@@ -64,8 +64,7 @@ pub(crate) fn require_https_policy_url(url: &str) -> Result<(), ClientError> {
 }
 
 struct PolicyState {
-    best: Option<SignedReleasePolicy>,
-    best_digest: Option<[u8; SHA256_LEN]>,
+    best: Option<(SignedReleasePolicy, [u8; SHA256_LEN])>,
     last_fetch_ms: Option<u64>,
     last_reactive_refresh_ms: Option<u64>,
 }
@@ -121,19 +120,20 @@ impl PolicyStore {
             return Err(TvcError::new(ErrorCode::ReleaseNotPinned).into());
         }
 
-        let initial_digest = match &initial_policy {
+        let initial = match initial_policy {
             Some(initial) => {
                 if let Some(trust) = &mainnet_trust {
-                    trust.bind_release(initial, &authorities)?;
+                    trust.bind_release(&initial, &authorities)?;
                 }
                 if policy_url.is_some() {
                     // Authenticate the bundled fallback as the monotonicity baseline even if its
                     // validity window has elapsed, so the first CDN fetch can replace it cleanly.
-                    verify_signed_release_policy_ignoring_expiry(initial, &authorities, network)?;
+                    verify_signed_release_policy_ignoring_expiry(&initial, &authorities, network)?;
                 } else {
-                    verify_signed_release_policy(initial, &authorities, network, now_ms())?;
+                    verify_signed_release_policy(&initial, &authorities, network, now_ms())?;
                 }
-                Some(policy_signing_digest(&initial.policy)?)
+                let digest = policy_signing_digest(&initial.policy)?;
+                Some((initial, digest))
             }
             None => None,
         };
@@ -147,8 +147,7 @@ impl PolicyStore {
             refresh_cooldown_ms,
             now_ms,
             state: Mutex::new(PolicyState {
-                best: initial_policy,
-                best_digest: initial_digest,
+                best: initial,
                 last_fetch_ms: None,
                 last_reactive_refresh_ms: None,
             }),
@@ -172,7 +171,7 @@ impl PolicyStore {
             && (state
                 .best
                 .as_ref()
-                .is_none_or(|best| !is_within_window(&best.policy, now))
+                .is_none_or(|(best, _)| !is_within_window(&best.policy, now))
                 || state
                     .last_fetch_ms
                     .is_none_or(|last| now.saturating_sub(last) >= self.cache_ttl_ms));
@@ -188,19 +187,18 @@ impl PolicyStore {
                 self.network,
                 &self.authorities,
                 self.mainnet_trust.as_ref(),
-                state.best.as_ref(),
+                state.best.as_ref().map(|(best, _)| best),
                 now,
             ) {
                 Ok(fetched) => {
                     let digest = policy_signing_digest(&fetched.policy)?;
-                    state.best = Some(fetched.clone());
-                    state.best_digest = Some(digest);
+                    state.best = Some((fetched.clone(), digest));
                     state.last_fetch_ms = Some(now);
                     return Ok(fetched);
                 }
                 Err(error @ (ClientError::Transport | ClientError::RateLimited { .. })) => {
                     return match state.best.as_ref() {
-                        Some(best) if is_within_window(&best.policy, now) => Ok(best.clone()),
+                        Some((best, _)) if is_within_window(&best.policy, now) => Ok(best.clone()),
                         Some(_) => Err(TvcError::new(ErrorCode::ExpiredRequest).into()),
                         None => Err(error),
                     };
@@ -209,7 +207,7 @@ impl PolicyStore {
             }
         }
 
-        let best = state
+        let (best, _) = state
             .best
             .as_ref()
             .ok_or_else(|| TvcError::new(ErrorCode::ReleaseNotPinned))?;
@@ -220,18 +218,12 @@ impl PolicyStore {
     }
 
     /// Checks that the currently cached policy is still inside its validity window
-    /// without performing network I/O.
-    pub(crate) fn require_current(&self) -> Result<SignedReleasePolicy, ClientError> {
-        self.require_current_with_digest().map(|(signed, _)| signed)
-    }
-
-    /// Checks that the currently cached policy is still inside its validity window
     /// and returns both the signed policy and its canonical signing digest.
     pub(crate) fn require_current_with_digest(
         &self,
     ) -> Result<(SignedReleasePolicy, [u8; SHA256_LEN]), ClientError> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let best = state
+        let (best, digest) = state
             .best
             .as_ref()
             .ok_or_else(|| TvcError::new(ErrorCode::ReleaseNotPinned))?;
@@ -239,11 +231,7 @@ impl PolicyStore {
         if !is_within_window(&best.policy, now) {
             return Err(TvcError::new(ErrorCode::ExpiredRequest).into());
         }
-        let digest = match state.best_digest {
-            Some(digest) => digest,
-            None => policy_signing_digest(&best.policy)?,
-        };
-        Ok((best.clone(), digest))
+        Ok((best.clone(), *digest))
     }
 
     /// Performs at most one rate-limited refresh after a Boot Proof mismatch (`manifest` or `bindings`).
@@ -270,14 +258,13 @@ impl PolicyStore {
             self.network,
             &self.authorities,
             self.mainnet_trust.as_ref(),
-            state.best.as_ref(),
+            state.best.as_ref().map(|(best, _)| best),
             now,
         ) {
             Ok(fetched) => {
-                let changed = state.best.as_ref() != Some(&fetched);
+                let changed = state.best.as_ref().map(|(best, _)| best) != Some(&fetched);
                 let digest = policy_signing_digest(&fetched.policy)?;
-                state.best = Some(fetched.clone());
-                state.best_digest = Some(digest);
+                state.best = Some((fetched.clone(), digest));
                 state.last_fetch_ms = Some(now);
                 Ok(changed.then_some(fetched))
             }
