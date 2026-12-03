@@ -9,7 +9,7 @@ All tests across every Rust crate and TypeScript package live under `./tests` (z
 - `just headless-e2e` — adds a local validator, indexer, and prover (set `ZOLANA_DIR` if not `../zolana`; pass a port offset for a second localnet).
 - Hosted operations live integration tests (ignored/skipped by default unless `SPR_E2E_ENDPOINT`, an API key, and `SPR_E2E_RELEASE_PIN` are set): [hosted_operations.rs](../client/rust/tests/hosted_operations.rs) (`cargo test -p spr-decryption-client --test hosted_operations -- --ignored`) and [hosted-operations.test.ts](../client/sdk/tests/client/hosted-operations.test.ts).
 
-The suites use deterministic fixtures and simulated attestation chains. See the [service spec](../docs/spec.md#key-custody-and-trust) for the trust model governing Quorum operators and release authorities.
+The suites use deterministic fixtures and simulated attestation chains. See the [service spec](../docs/spec.md#deployment-and-qos) for the trust model governing Quorum operators and release authorities.
 
 ---
 

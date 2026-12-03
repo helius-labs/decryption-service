@@ -113,7 +113,7 @@ The policy pins the network, security domain, namespace, manifest set,
 Quorum key, operations, and byte limits. A threshold of distinct release
 authorities signs the policy digest with P-256. The client enforces the
 policy's validity window and revocation floor. See
-[Establish trust before sending](../docs/spec.md#establish-trust-before-sending).
+[Client verification](../docs/spec.md#client-verification).
 
 - `GET /v1/info` is for the release tool and the local testkit. A wallet does not read it.
 - `POST /v1/ping` takes `version` and `encrypted_challenge`. The decrypted

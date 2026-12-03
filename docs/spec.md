@@ -1,353 +1,429 @@
-# Spec
+# Decryption Service
 
-## Contents
-
-- [Abstract](#abstract)
-- [Architecture](#architecture)
-- [Glossary](#glossary)
-- [Operations](#operations)
-- [Establish trust before sending](#establish-trust-before-sending)
-- [Send, claim, and sweep](#send-claim-and-sweep)
-- [View grant](#view-grant)
-- [What crosses each boundary](#what-crosses-each-boundary)
-- [What protects the data](#what-protects-the-data)
-- [Key custody and trust](#key-custody-and-trust)
+Senders can encrypt Solana Privacy Rings (SPR) notes to any on-curve Solana address before the recipient creates a shielded wallet. A Turnkey Verifiable Cloud (TVC) Nitro enclave derives a deterministic viewing key and nullifier secret per address from its Quorum seed and returns plaintexts only to the Ed25519 owner or a time-bounded grantee. Clients verify the enclave's Nitro attestation, manifest approvals, and per-reply signature against a pinned trust root and signed release policy before opening any reply.
 
 [Wire encodings](../wire/README.md) · [Deployment](deployment.md) · [Test invariants](../tests/README.md) · [Release runbook](../xtask/README.md)
 
-## Abstract
+## Crates and Packages
 
-A sender can encrypt an SPR note to a Solana address before that address has a shielded wallet. The owner already has an Ed25519 key. The enclave holds a stable viewing key for the address and returns plaintext only after that owner, or a grantee they named, signs the request.
-
-The wallet pins an immutable trust root (the Quorum key, security domain, AWS Nitro root CA, release authority keys, and maximum policy lifetime) plus a bundled fallback policy, and fetches the current signed release policy from a static public CDN (S3 + CloudFront or R2). The signed policy names the allowed PCR0–3 sets, the manifest set that may approve an image, the minimum manifest nonce, and the validity window. The edge proxy authenticates the Helius API key and forwards the ciphertext to the enclave, which attaches its own Nitro Boot Proof (attested via `/dev/nsm` at startup) to the reply. The wallet checks that the policy's manifest set approved the manifest in that proof, then checks the Nitro document against an allowed PCR0–3 set and checks the App Proof, before it opens the result. It repeats those checks on every reply. A later call may reach a replica running a newer image approved by the same set, with no policy or SDK update. Policy renewals, nonce-floor revocations, and QOS PCR upgrades roll out through newly signed policies without requiring a Gatekeeper or client release. A client release is required only when the Quorum key or immutable trust root changes.
-
-This document specifies that path, the two operations inside the encrypted envelope, the checks a client and the enclave perform, and the custody and visibility assumptions.
-
-## Architecture
-
-```mermaid
-flowchart LR
-  Wallet[Wallet]
-  Edge[Helius edge proxy]
-  Service["TVC decryption service<br/>firewalled"]
-
-  Wallet --> Edge
-  Edge --> Service
-```
-
-The public hosts are `https://devnet.helius-rpc.com` and `https://mainnet.helius-rpc.com`. A wallet sends `x-api-key`, or the `api-key` query parameter. The edge proxy authenticates the API key, applies metering and rate limits, and forwards `POST /v1/decryption/operations` to the enclave with `x-helius-project-id` set to the caller's project.
-
-The enclave handles `POST /v1/decryption/operations` directly and splices its own pre-serialized Boot Proof (attested once against `/dev/nsm` at boot) beside the `EncryptedResponse`. `POST /v1/operations`, `GET /v1/boot-proof`, `GET /v1/info`, and `POST /v1/ping` stay on the enclave for loopback tests and operator release verification. A loopback test dials the enclave directly on `POST /v1/operations` and skips the edge proxy and the Boot Proof.
+| Package | Directory | Purpose |
+| --- | --- | --- |
+| `spr-decryption-service` | `decryption-service/` | Nitro enclave HTTP server (`POST /v1/decryption/operations`), `/dev/nsm` self-attestation, NSM clock, and in-flight limits. |
+| `spr-decryption-wire` | `wire/` | Shared wire structs, JCS/hex codecs, QOS P-256 envelope helpers, release-policy verification, and test vectors. |
+| `spr-decryption-client` | `client/rust/` | Rust client (`OperationsClient`, `DecryptionClient`), dynamic policy store, Boot Proof and App Proof verification. |
+| `@heliuslabs/spr-decryption-service` | `client/sdk/` | TypeScript client matching the Rust client's verification and wire contracts. |
+| `xtask` | `xtask/` | Operator release CLI (`stage`, `review`, `promote`, `rollback`, `policy`) and fixture tooling. |
+| Examples | `examples/{rust,typescript,turnkey}/` | Loopback and localnet send/claim/sweep examples. |
 
 ## Glossary
 
-| Term | Definition |
-| --- | --- |
-| Edge proxy | The public Helius edge (`helius-router` and Gatekeeper). Admits an API key, meters and rate-limits callers, and forwards `/v1/decryption/operations` to the enclave with `x-helius-project-id`. |
-| Enclave | The decryption process inside a Turnkey Nitro replica. Holds the Quorum seed and viewing secrets, attests its own Boot Proof via `/dev/nsm` at startup, anchors its clock to NSM, and enforces in-flight limits. |
-| Quorum key | The release's P-256 key pair. Clients encrypt requests to its encryption half. The enclave proves it can use that key. |
-| Trust root | The immutable mainnet anchors compiled into the SDK: network, security domain, Quorum public key, AWS Nitro root CA, release authority keys and threshold, revocation epoch floor, and maximum policy lifetime, paired with a bundled fallback policy. |
-| Release policy | A short-lived document signed by a threshold of release authorities: the Quorum key, namespace, manifest set, minimum manifest nonce, 1–2 allowed PCR0–3 sets, validity window, and revocation epoch. Served from a static public CDN and verified offline against the trust root. |
-| Boot Proof | Turnkey's Nitro attestation for one replica, plus the QOS manifest and the manifest-set approvals. The document carries the COSE signature, certificate chain, PCR0–3, PCR17, and the ephemeral public key. |
-| App Proof | The replica's P-256 signature over the request id, the operation, and the request and result digests. |
-| Response key | A fresh P-256 key the wallet creates for one call and keeps. The enclave seals the reply to it. |
-| Viewing key | X25519 key the enclave derives for one Solana address. Senders encrypt notes to the public half. |
-| Nullifier secret | 31-byte spend secret for that address. An authorized decrypt returns it. The viewing secret stays inside. |
-| View grant | An owner-signed window of at most 30 minutes in which a grantee may decrypt. The enclave keeps no copy. [View grant](#view-grant). |
-| Owner tag | The recipient's Solana address, published on the transfer so a wallet can find its notes. |
-
-## Operations
-
-Both calls are the `operation` inside one `POST /v1/decryption/operations`. The reply is the encrypted response and that replica's Boot Proof.
-
-| Call | Who may ask | Result |
+| Term | Type | Definition |
 | --- | --- | --- |
-| `PublicKeys` | Anyone who can seal a request to the Quorum key | Viewing public key and nullifier public key for one address |
-| `Decrypt` | The owner, or a grantee named in the owner's grant | Plaintexts in order, and the nullifier secret |
+| Owner | Ed25519 key | On-curve Solana address whose notes the enclave opens. Authorizes `Decrypt` directly or via a `ViewGrant`. |
+| Grantee | Ed25519 key | Distinct on-curve Solana address authorized by an owner's `ViewGrant` to call `Decrypt` during a bounded window. |
+| Edge proxy | Service | Public Helius edge (`helius-router` + Gatekeeper). Authenticates API keys, meters, and forwards `/v1/decryption/operations` with `x-helius-project-id`. |
+| Enclave | Service | `spr-decryption-service` inside a Turnkey AWS Nitro enclave replica running under QuorumOS (QOS). |
+| Quorum key | P-256 key pair | Long-lived release key shared across replicas of a network app. Clients encrypt requests to its public encryption half; its master seed derives all per-address keys. |
+| Ephemeral key | P-256 key pair | Per-replica boot key generated inside Nitro. Signs App Proofs and is bound into the replica's Nitro Boot Proof (`PCR17` + `public_key`). |
+| Response key | P-256 key pair | Fresh single-request key generated by the client. The enclave seals the reply to its public half. |
+| Viewing key | X25519 key pair | Deterministic key derived by the enclave from `(service_seed, address)`. Senders encrypt SPR notes to its public half; the secret stays in the enclave. |
+| Nullifier secret | 31-byte secret | Deterministic spend secret derived from `(service_seed, address)`. Returned by `Decrypt` so the wallet can derive transaction keys and spend notes. |
+| Trust root | Pinned config | Immutable `MainnetTrust` compiled into SDKs: security domain, Quorum public key, AWS Nitro root CA, release authorities, revocation floor, and max policy lifetime. |
+| Release policy | Signed JSON | Short-lived document signed by `>= 2` release authorities naming allowed `PCR0–3` tuples, `manifestSet`, `minimumManifestNonce`, validity window, and `revocationEpoch`. Served from a static public CDN. |
+| Boot Proof | Attestation | Nitro COSE_Sign1 attestation document, QOS `ManifestV2` envelope with operator approvals, and replica ephemeral public key. |
+| App Proof | Signature | Replica's ephemeral P-256 signature over `request_id`, `operation`, `request_digest`, and `result_digest`. |
+| View grant | Signed capability | Owner-signed Ed25519 authorization permitting one grantee to call `Decrypt` within `[not_before_ms, expiry_ms)` (at most 30 minutes). |
 
-`PublicKeys` is sealed to the Quorum key, because that is the only request the service accepts on `/v1/operations`. `Decrypt` also requires the owner's Ed25519 signature, or a grantee's signature plus the owner's grant.
-
-The enclave's own ceiling is 10 MiB for the encrypted request and the encrypted result, the same cap as the indexer. It rejects a larger body before opening any ciphertext. The SDK splits a decrypt on the verified policy's ceiling, before signing. There is no item cap. The enclave enforces bounded global (default 256) and per-`x-helius-project-id` (default 16) in-flight admission limits before reading request bodies, returning `429 Too Many Requests` with `Retry-After: 1` when saturated and holding each permit until the blocking operation finishes.
-
-### Operations
-
-```mermaid
-sequenceDiagram
-    participant Wallet
-    participant Edge as Helius edge proxy
-    participant Service as TVC decryption service
-
-    Wallet->>Edge: POST /v1/decryption/operations
-    Edge->>Service: ciphertext unchanged + x-helius-project-id
-    Service-->>Edge: response (App Proof inside) + Boot Proof
-    Edge-->>Wallet: response + Boot Proof
-```
-
-```json
-{
-  "version": 1,
-  "quorum_key_id": "<id>",
-  "quorum_key_epoch": "1",
-  "ciphertext": "<hex>"
-}
-```
-
-```json
-{ "response": {}, "bootProof": {} }
-```
-
-`response` is the enclave's `EncryptedResponse`: `version`, `request_id`, `encrypted_result`, and `tvc_app_proof`. The client checks the Boot Proof of `tvc_app_proof.public_key` and then the App Proof, and only then opens `encrypted_result` with the response private key. The App Proof must name this request id, this operation, this request digest, and this result digest.
-
-The plaintext inside `ciphertext` is a `ServiceRequest`. It names the Quorum key from the verified release policy. Field layout, digest domains, and the QOS frame are in the [wire reference](../wire/README.md).
-
-```json
-{
-  "version": 1,
-  "request_id": "<32-byte hex>",
-  "quorum_key_id": "<id>",
-  "quorum_key_epoch": "1",
-  "client_response_public_key": "<65-byte SEC1 hex>",
-  "operation": { "type": "PublicKeys", "address": "<base58>" }
-}
-```
-
-A client opens the service with its trust root and fallback release policy:
-
-```ts
-import { createDecryptionService } from "@heliuslabs/spr-decryption-service";
-
-const service = createDecryptionService({
-  network: "devnet",
-  endpoint: new URL("https://devnet.helius-rpc.com"),
-  apiKey,
-  release,
-});
-
-const recipient = await service.address(recipientAddress);
-const keys = await service.keys(owner);
-```
-
-`address` is `PublicKeys`. `keys` installs the shielded keys and does not decrypt. `keys.decrypt` is `Decrypt`.
-
-## Establish trust before sending
-
-An operator does not pin a URL. A single network-agnostic enclave image is built reproducibly from protected `main` with SLSA provenance; `--network` and `--security-domain-id` are measured launch arguments in the QOS manifest. Before approving through their Turnkey-hosted operator identity, each operator locally verifies the Turnkey deployment's manifest against the reviewed commit, `/tvc_app` SHA-256, launch arguments, QOS version, and Quorum key, then approves the manifest and provisions their hosted Quorum key share onto the network's Turnkey app. See [Deployment](deployment.md).
-
-On boot, Quorum OS writes `/qos.manifest`. The envelope is QOS schema `manifest.version = "v2"` plus the approval signatures. The process refuses to start unless those approvals meet the manifest threshold, pivot debug mode is off, and the pivot environment is empty. Its arguments must be the launch arguments in the manifest, and the Quorum key it loaded must be the key the manifest names. `GET /v1/info` then reports that public key, the digest of the inner manifest, and the executable digest. Operators verify this live replica immediately after promotion and before signing a new release policy.
-
-The signed release policy names the Quorum key, the namespace, the manifest-set keys, the threshold, a minimum manifest nonce, 1–2 allowed PCR0–3 sets, a validity window, and a revocation epoch. The nonce floor starts at zero; raising it drops older manifests. Allowing up to two PCR0–3 sets lets release authorities roll out a QOS runtime upgrade with zero downtime without requiring a client SDK release.
-
-The SDK pins an immutable trust root (the authority set, baseline revocation floor, Quorum key, security domain, AWS Nitro root CA, and short maximum policy lifetime) plus a bundled fallback policy, and fetches the current signed policy from the static public policy CDN (without sending `x-api-key`). The SDK verifies the policy completely offline against the trust root before building any request: threshold signatures, network, Quorum key, security domain, validity window, and strict monotonicity (`revocationEpoch` and `minimumManifestNonce` never decrease below the bundled fallback or the highest valid policy already observed). On transient fetch failure, an unexpired cached or bundled policy remains usable; once expired, the SDK fails closed. A policy cannot override the pinned trust root. The request names the Quorum key id and epoch, and any replica holding that key can open it.
-
-A wallet does not read `/v1/info` or `/v1/ping`. Operators do, during post-promote and policy checks, to compare the live deployment with the approved image. The wallet's proof is the reply. The request is encrypted to the Quorum key, so a replica that cannot decrypt it cannot answer. The App Proof binds the answer to this request. The Boot Proof carries the manifest and the operator approvals. The client requires the manifest's set to be the policy's manifest set, and a threshold of those keys to have signed it. The namespace, the Quorum key, an allowed PCR0–3 set, and the nonce floor must match the verified policy; if PCR0–3 or the manifest set mismatches a cached policy, the client performs one rate-limited refresh from the policy CDN and re-checks before failing. The client hashes the manifest and requires that hash to equal the attested user data. It then checks the Nitro document: the COSE signature, the certificate chain to the pinned AWS Nitro root, an allowed PCR0–3 tuple, and PCR17 over that manifest hash and the replica's ephemeral public key. The client opens the reply only after every one of these checks has passed. Skipping any of them trusts the operator who holds the Quorum key. An image upgrade is a new manifest approved by the same set and key-forwarded onto the same Quorum key on the network's Turnkey app; it needs neither a policy ceremony nor a client release.
-
-## Send, claim, and sweep
-
-```mermaid
-sequenceDiagram
-    participant Sender
-    participant Edge as Helius edge proxy
-    participant Service as TVC decryption service
-    participant Chain
-    participant Wallet
-
-    Sender->>Edge: PublicKeys(address)
-    Edge->>Service: sealed request
-    Service-->>Edge: response (App Proof inside) + Boot Proof
-    Edge-->>Sender: response + Boot Proof
-    Note over Sender: open the reply, encrypt the note to the viewing public key
-    Sender->>Chain: transfer, owner tag = address
-    Wallet->>Chain: read notes for that tag
-    Note over Wallet: sign the batch, seal it to the Quorum key
-    Wallet->>Edge: Decrypt
-    Edge->>Service: ciphertext unchanged
-    Service-->>Edge: response (App Proof inside) + Boot Proof
-    Edge-->>Wallet: response + Boot Proof
-```
-
-The enclave returns that response together with its own Nitro Boot Proof. The App Proof stays inside the response. `PublicKeys` opens to the viewing public key and the nullifier public key. The viewing secret stays in the enclave.
+## User Flows
 
 ### Send
 
-A sender whose recipient has no registry record calls `PublicKeys(address)` on the service verified against its trust root and release policy. The call returns the service viewing key and the nullifier public key. The enclave accepts on-curve Ed25519 addresses and rejects small-order keys. A program-derived address cannot authorize a decrypt.
+1. **Resolve keys.** The sender calls `PublicKeys(address)` on the service and verifies the reply's Boot Proof and App Proof against its trust root and active release policy.
+2. **Encrypt note.** The sender encrypts the SPR note (`asset_id`, `amount`, `blinding`, and optional ring/app data) using an ephemeral X25519 secret and the returned `viewing_public_key`.
+3. **Publish transfer.** The sender submits the SPP transfer on chain with `owner_tag = address`, binding `address` and `nullifier_public_key` into the note commitment (`owner_hash`), alongside the ciphertext, ephemeral X25519 public key, salt, and slot index.
 
-The sender encrypts the note with an ephemeral X25519 secret and the recipient's service viewing key. The plaintext is the asset id, the amount, the blinding, and any ring or application data. The chain publishes the ciphertext, the sender's ephemeral public key, the salt, the output position, and the note commitment. The owner tag is the recipient's Solana address. The commitment binds that address and the service nullifier public key through `owner_hash`.
+#### Properties
 
-Senders can cache the public keys and create outputs without calling the service again. A limit on how much can be sent to an address belongs at admission, not in this service.
+1. **Deterministic and cacheable.** `PublicKeys(address)` depends only on `(Quorum seed, address)`. Senders can cache the returned public keys across transfers.
+2. **On-curve Ed25519 only.** The enclave rejects off-curve addresses (including PDAs) and small-order keys.
+3. **Viewing secret isolation.** `PublicKeys` returns only public keys; the viewing private key never leaves the enclave.
 
-### Claim
+### Claim and sweep
 
-The recipient wallet finds candidate outputs from the owner tag. It generates a fresh P-256 response key and keeps the private half. The owner signs the batch. A second key does the same under a [view grant](#view-grant) the owner signed.
+1. **Discover notes.** The recipient queries the indexer for outputs tagged with its Solana address.
+2. **Authorize batch.** The wallet generates a one-time P-256 response key, constructs a `ServiceRequest` carrying `Decrypt` and the ordered `items`, and signs the Solana off-chain message over the request digest with the owner's Ed25519 key.
+3. **Decrypt.** The client seals the request to the pinned Quorum encryption key, posts it to `POST /v1/decryption/operations`, verifies the returned Boot Proof and App Proof, and opens `encrypted_result` with the response private key.
+4. **Verify commitments.** The wallet decodes each plaintext and recomputes the on-chain note commitment before accepting the note.
+5. **Sweep.** The wallet derives local transaction viewing keys from `nullifier_secret`, passes the witness (including `nullifier_secret`) to its prover, and signs a Solana `transact` (or `merge_transact`, once registered) to move the notes into its shielded wallet.
 
-The signature is a Solana off-chain message. Its payload names the network and the request digest. That digest covers the Quorum key id and epoch, the request id, the ordered items, the response public key, and the grant when there is one. The SDK seals that signed request to the pinned Quorum encryption key and posts it to `/v1/decryption/operations`.
+#### Properties
 
-An empty batch is the same authorization, used to fetch the nullifier secret.
+1. **Atomic batch.** If any item or check fails, the enclave returns `400 InvalidRequest` with no partial plaintext.
+2. **Nullifier-only fetch.** An empty `items` array uses the same authorization and returns `nullifier_secret` with empty `plaintexts`.
+3. **One signature per page.** The SDK splits batches on the policy body cap (typically `NOTES_PER_SIGNATURE = 1,000` notes per indexer page) before signing.
+4. **Owner-gated spend.** Replaying a sealed `Decrypt` request re-seals only to the original signed response key; spending on chain still requires the owner's Solana transaction signature.
 
-Inside the enclave the envelope is authenticated, the request's version and Quorum key are checked against the replica, and the Ed25519 signature is verified. With no grant, the signer address selects the viewing secret. With a grant, the [view-grant checks](#view-grant) select the grant's owner. The enclave rejects the request when any of these fail:
+### View grant
 
-1. A grant is present and fails the [view-grant checks](#view-grant).
-2. The signature or the response public key is missing or malformed, or the request names another version or Quorum key.
-3. An item names a key schedule other than `HkdfSha256Ctr`, or its ephemeral key, salt, or slot is malformed.
-4. One item in the batch fails. The enclave returns no partial plaintext.
+1. **Issue grant.** The owner signs a `ViewGrant` off-chain message binding `owner`, `grantee`, `network`, `quorum_key_id`, `quorum_key_epoch`, and `[not_before_ms, expiry_ms)` locally on the owner's device.
+2. **Delegate decrypt.** The grantee attaches `grant` to a `Decrypt` request with `signer = grantee` and signs the request digest (which covers `grant`, including the owner's signature).
+3. **Enclave check.** The enclave verifies the grantee signature, checks `now` against its NSM-anchored monotonic clock, verifies the owner's grant signature and bindings, and opens the owner's notes.
 
-One signature covers an indexer page. The enclave seals the ordered plaintexts and the nullifier secret to the signed response key, and signs an App Proof over the request id, the operation, the request digest, and the encrypted-result digest. The SDK checks that proof, and the Boot Proof of the replica that produced it, before it opens the reply. The wallet decodes each candidate and recomputes the commitment before it accepts the note.
+#### Properties
 
-### Sweep
+1. **Stateless.** The enclave stores no grants; window expiry (`<= 30 min`) is the only revocation mechanism.
+2. **Whole-address scope.** A grant names no specific notes; the grantee may decrypt any note of `owner` and may pass empty `items` to read `nullifier_secret`.
+3. **Post-expiry secret retention.** `Decrypt` returns `nullifier_secret`; the grantee retains it after the window closes and can link spends of known notes, but cannot sign Solana spend transactions for `owner`.
 
-The wallet derives transaction viewing keys from the nullifier secret and moves the notes into its shielded wallet with `transact`. `merge_transact` needs the registered nullifier public key. The wallet gives the witness to its prover. For a service note that witness includes the nullifier secret. The owner signs the Solana transaction. A grantee who holds the secret can prepare that witness. The owner's signature is still the one on the transaction.
+### Upgrade and policy rotation
 
-## View grant
+1. **Enclave code upgrade.** Operators verify a reproducible image and `ManifestV2`, approve the manifest and forward Quorum shares onto the existing Turnkey app, and promote it live. Clients require no policy ceremony or SDK update.
+2. **Policy ceremony.** Release authorities sign a new `ReleasePolicy` (`>= 2` signatures) and upload it to the static CDN to renew `expiresAtMs`, raise `minimumManifestNonce`, rotate `manifestSet`, or roll out a QOS runtime upgrade via 2 `allowedQosIdentityPcrs` entries.
+3. **Trust-root rotation.** Changing the Quorum key, security domain, AWS Nitro root CA, or release authority set requires an SDK release.
 
-A view grant is the owner's signature that a second key may decrypt for that owner. The window is at most 30 minutes. The enclave keeps no copy, so the window is the revocation. One grant covers every later `Decrypt` until it ends. It names no notes: the grantee chooses the items.
+## Service Specification
 
-```mermaid
-sequenceDiagram
-    participant Owner
-    participant Grantee
-    participant Service as TVC decryption service
-
-    Note over Owner: sign the grant on the owner's device
-    Owner->>Grantee: signed grant
-    Grantee->>Service: Decrypt, signed by the grantee, grant inside the ciphertext
-    Note over Service: grantee signature, then the owner's grant, then the owner's notes
-    Service-->>Grantee: plaintexts, nullifier secret
-```
-
-The request still travels the [Operations](#operations) path. The edge proxy forwards the ciphertext unchanged and does not read the grant.
-
-### Who signs what
-
-Two Ed25519 signatures. Each is a Solana off-chain message v0 with one signer, and a non-canonical signature is rejected.
+### Architecture
 
 ```mermaid
-flowchart TB
-  fields["grant fields, signature omitted"] --> gdigest["H of SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1 and JCS"]
-  gdigest --> gmsg["off-chain message, view-grant/v1"]
-  owner["owner key"] --> gsig["owner signature"]
-  gmsg --> gsig
-  gsig --> request["ServiceRequest, decrypt signature omitted"]
-  request --> rdigest["H of SPR_DECRYPTION_SERVICE_REQUEST_V1 and JCS"]
-  rdigest --> rmsg["off-chain message, decrypt/v1 and the network"]
-  grantee["grantee key"] --> rsig["grantee signature"]
-  rmsg --> rsig
+flowchart LR
+  Wallet[Wallet SDK] -->|POST /v1/decryption/operations<br/>x-api-key| Edge[Helius Edge Proxy]
+  Edge -->|ciphertext + x-helius-project-id| Enclave[TVC Nitro Enclave]
+  Enclave -->|response + Boot Proof| Edge
+  Edge --> Wallet
+  CDN[Static Policy CDN] -.->|SignedReleasePolicy JSON<br/>no API key| Wallet
 ```
 
-| Signature | Who | What it covers |
+Public hosts are `https://devnet.helius-rpc.com` and `https://mainnet.helius-rpc.com`. Callers authenticate to the edge proxy with `x-api-key` (or `api-key` query parameter). The edge proxy authenticates, meters, rate-limits, strips any client-supplied `x-helius-project-id`, and injects the caller's project ID (`forwardProjectId: true`). The enclave is firewalled behind Turnkey ingress.
+
+### Constants and Limits
+
+| Constant | Value | Scope |
 | --- | --- | --- |
-| Grant | The owner | `owner`, `grantee`, `network`, `quorum_key_id`, `quorum_key_epoch`, `not_before_ms`, and `expiry_ms`. The digest is `H(SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1, JCS(grant))` with `signature` removed. The message domain is `SHA256("TSPP/decryption-service/view-grant/v1")`. The payload is `TSPP/decryption-service/view-grant/v1/<hex digest>`. |
-| Decrypt | The grantee | Quorum key id and epoch, request id, ordered items, response public key, and the grant, including the owner's signature. The digest is `H(SPR_DECRYPTION_SERVICE_REQUEST_V1, JCS(request))` with the decrypt `signature` removed. The message domain is `SHA256("TSPP/decryption-service/decrypt/v1")`. The payload is `TSPP/decryption-service/decrypt/v1/<network>/<hex digest>`. |
+| `API_VERSION` | `1` | Wire envelope, request, response, policy |
+| `MAX_ENCRYPTED_REQUEST_BYTES` | `10 MiB` (`10,485,760 B`) | HTTP body cap on `/v1/operations` and `/v1/decryption/operations` |
+| `MAX_ENCRYPTED_RESPONSE_BYTES` | `10 MiB` (`10,485,760 B`) | Max `encrypted_result` binary size |
+| `MAX_PING_BODY_BYTES` | `4 KiB` (`4,096 B`) | HTTP body cap on `/v1/ping` |
+| `MAX_RELEASE_POLICY_BYTES` | `64 KiB` (`65,536 B`) | Max CDN policy response size |
+| `MAX_VIEW_GRANT_MS` | `30 min` (`1,800,000 ms`) | Max `expiry_ms - not_before_ms` span |
+| `DEFAULT_MAX_IN_FLIGHT` | `256` | Global concurrent POST requests per replica |
+| `DEFAULT_MAX_IN_FLIGHT_PER_PROJECT` | `16` | Concurrent POST requests per `x-helius-project-id` per replica |
+| `NSM_REFRESH_INTERVAL` | `60 s` | Background `/dev/nsm` clock anchor refresh period |
+| `NSM_MAX_STALENESS` | `5 min` (`300 s`) | Max elapsed time since last NSM anchor before `ViewGrant` returns `503` |
+| `MAX_CLOCK_SKEW_MS` | `60 s` (`60,000 ms`) | Max forward skew tolerated on Nitro attestation `timestamp` |
+| `MAX_ALLOWED_QOS_IDENTITY_PCRS` | `2` | Max `PCR0–3` tuples allowed simultaneously in one `ReleasePolicy` |
+| `MIN_MAINNET_THRESHOLD` | `2` | Minimum threshold for mainnet `releaseAuthorities`, `manifestSet`, `shareSet` |
+| `DEFAULT_POLICY_CACHE_TTL_MS` | `5 min` (`300,000 ms`) | Client policy cache TTL (matches CDN `max-age=300`) |
+| `DEFAULT_POLICY_REFRESH_COOLDOWN_MS` | `10 s` (`10,000 ms`) | Minimum interval between client reactive refreshes on Boot Proof mismatch |
 
-The owner's message names the owner. The grantee's message names the grantee and the network.
+### Types
 
-### Fields
-
-The grant rides inside `Decrypt`. `signer` is the grantee.
-
-```json
-{
-  "type": "Decrypt",
-  "signer": "<grantee base58>",
-  "signature": "<64-byte hex>",
-  "items": [],
-  "grant": {
-    "owner": "<owner base58>",
-    "grantee": "<grantee base58>",
-    "network": "devnet",
-    "quorum_key_id": "<id>",
-    "quorum_key_epoch": "1",
-    "not_before_ms": "1710000000000",
-    "expiry_ms": "1710001800000",
-    "signature": "<64-byte hex>"
-  }
-}
-```
-
-Integer fields are decimal strings. Both `signature` fields are 64-byte hex. An empty `items` list returns the owner's nullifier secret and no plaintext.
-
-The enclave admits the grant when all of these hold. The enclave's NSM-anchored monotonic clock (refreshed periodically from `/dev/nsm`, failing closed with `503` if stale) is the one that counts:
-
-1. The clock can be read, and `now` is inside `[not_before_ms, expiry_ms)`. The span is from 1 ms through 30 minutes.
-2. `owner` and `grantee` are distinct on-curve Ed25519 addresses. A small-order key is rejected.
-3. `grantee` is the decrypt signer.
-4. `network`, `quorum_key_id`, and `quorum_key_epoch` match this replica.
-5. The owner's signature verifies over the grant digest.
-
-Any failure rejects the whole request. The enclave returns no plaintext.
-
-### Security assumptions
-
-| Assumption | What follows |
-| --- | --- |
-| Expiry is the only revocation | The owner stops handing out new grants. A request whose window still contains the enclave clock succeeds. There is no revoke call. |
-| The grant names no notes | The grantee opens any note of that owner, and can ask for the nullifier secret alone. |
-| The reply carries the nullifier secret | The grantee keeps that secret after the window ends. Known notes of that owner can be linked. A Solana spend still needs the owner's signature on the transaction. |
-| Replaying a ciphertext hits the enclave directly | Every decrypt checks the enclave's NSM-anchored clock on a grant, and any replay opens only for the response key inside the signed request. |
-| The grantee signature covers the grant bytes | Replacing the grant, or the owner's signature on it, breaks the grantee signature. |
-| `PublicKeys` takes no grant | Anyone who can seal a request to the Quorum key can read the viewing public key and the nullifier public key. |
-
-The SDKs check the window, and that the signer is the grantee, before the grantee signs. The Rust client also checks the network and the Quorum key. Signing the grant checks the span, so an owner can sign a window that opens later.
-
-### Calling it
-
-```ts
-import { signViewGrant } from "@heliuslabs/spr-decryption-service";
-
-const grant = await signViewGrant(owner, {
-  grantee,
-  network: "devnet",
-  quorumKeyId,
-  quorumKeyEpoch,
-  notBeforeMs,
-  expiryMs,
-});
-
-const keys = await service.keys(grantee, { grant });
-```
+Wire JSON rejects unknown and duplicate fields. Hashed objects use RFC 8785 canonical JSON (JCS). Binary fields are lowercase hex without `0x`; `u64` fields are canonical decimal strings; Solana addresses are base58. Exact byte layouts, digest domains, and QOS P-256 envelope framing are in [wire/README.md](../wire/README.md).
 
 ```rust
-let grant = SignViewGrant {
-    grantee: grantee.pubkey(),
-    network,
-    quorum_key_id,
-    quorum_key_epoch,
-    not_before_ms,
-    expiry_ms,
+pub struct EncryptedRequest {
+    pub version: u8,
+    pub quorum_key_id: String,
+    pub quorum_key_epoch: u64,
+    pub ciphertext: Vec<u8>, // QOS P-256 AES-256-GCM frame -> JCS(ServiceRequest)
 }
-.sign(&owner)?;
 
-let mut keys = client.keys_for(&grantee, &grant)?;
+pub struct ServiceRequest {
+    pub version: u8,
+    pub request_id: [u8; 32],
+    pub quorum_key_id: String,
+    pub quorum_key_epoch: u64,
+    pub client_response_public_key: Vec<u8>, // 65-byte uncompressed SEC1 P-256
+    pub operation: ServiceOperation,
+}
+
+pub enum ServiceOperation { // serde tag = "type"
+    PublicKeys { address: String },
+    Decrypt {
+        signer: String,
+        signature: [u8; 64],
+        items: Vec<DecryptItem>,
+        grant: Option<Box<ViewGrant>>,
+    },
+}
+
+pub struct DecryptItem {
+    pub ciphertext: Vec<u8>,
+    pub ephemeral_viewing_public_key: Vec<u8>, // 33 bytes: 0x04 || X25519 u
+    pub salt: Vec<u8>,                         // 16 bytes
+    pub slot_index: u64,                       // 0 for RingDeposit
+    pub label: DecryptLabel,                   // Transfer | RingDeposit
+    pub kdf: KdfMode,                          // HkdfSha256Ctr
+}
+
+pub struct ViewGrant {
+    pub owner: String,
+    pub grantee: String,
+    pub network: Network, // "devnet" | "mainnet"
+    pub quorum_key_id: String,
+    pub quorum_key_epoch: u64,
+    pub not_before_ms: u64,
+    pub expiry_ms: u64,
+    pub signature: [u8; 64],
+}
+
+pub struct EncryptedResponse {
+    pub version: u8,
+    pub request_id: [u8; 32],
+    pub encrypted_result: Vec<u8>, // QOS frame -> JCS(ServiceResult)
+    pub tvc_app_proof: AppProof,
+}
+
+pub enum ServiceResult { // serde tag = "type"
+    PublicKeys {
+        viewing_public_key: [u8; 33],
+        nullifier_public_key: [u8; 32],
+    },
+    Decrypt {
+        nullifier_secret: [u8; 31],
+        plaintexts: Vec<Vec<u8>>,
+    },
+}
+
+pub struct AppProof {
+    pub scheme: String,        // "SIGNATURE_SCHEME_EPHEMERAL_KEY_P256"
+    pub public_key: Vec<u8>,   // 130-byte QOS ephemeral public key (encrypt || sign)
+    pub proof_payload: String, // JCS(OperationProofPayload)
+    pub signature: Vec<u8>,    // 64-byte raw low-S P-256
+}
+
+pub struct OperationProofPayload {
+    pub r#type: String,           // "spr.decryption_service.v1"
+    pub version: u8,
+    pub request_id: [u8; 32],
+    pub request_digest: [u8; 32], // H("SPR_DECRYPTION_SERVICE_REQUEST_V1", JCS(req without op.signature))
+    pub result_digest: [u8; 32],  // H("SPR_DECRYPTION_SERVICE_RESULT_V1", encrypted_result)
+    pub operation: OperationKind, // ServicePublicKeys | ServiceDecrypt
+}
 ```
 
-`keys` with no grant is the owner. `OperationsClient::keys_for` is the same grant against a hosted endpoint.
+Signed release policy and trust root types (camelCase on the wire):
 
-## What crosses each boundary
+```rust
+pub struct MainnetTrust {
+    pub release_authorities: PinnedReleaseAuthorities, // authoritySetId, threshold >= 2, keys, minimumRevocationEpoch
+    pub security_domain_id: [u8; 32],
+    pub quorum_public_key: Vec<u8>,  // 130-byte QOS public key
+    pub maximum_policy_lifetime_ms: u64,
+}
 
-| Data | Visible to | Why |
+pub struct ReleasePolicy {
+    pub version: u8,
+    pub network: Network,
+    pub security_domain_id: [u8; 32],
+    pub namespace: String,
+    pub manifest_set: ManifestSetPolicy,
+    pub minimum_manifest_nonce: u64,
+    pub allowed_qos_identity_pcrs: Vec<IdentityPcrs>, // 1..=2 distinct PCR0..3 tuples
+    pub quorum_key_id: String,
+    pub quorum_key_epoch: u64,
+    pub quorum_public_key: Vec<u8>,
+    pub allowed_operations: Vec<OperationKind>,
+    pub max_encrypted_request_bytes: u32,
+    pub max_encrypted_response_bytes: u32,
+    pub turnkey_trust_root_id: String, // "aws-nitro-root-g1"
+    pub valid_from_ms: u64,
+    pub expires_at_ms: u64,
+    pub revocation_epoch: u64,
+}
+```
+
+### HTTP Routes
+
+| # | Route | Description | Access |
+| --- | --- | --- | --- |
+| 1 | `POST /v1/decryption/operations` | Executes `PublicKeys` or `Decrypt` and splices the replica's pre-serialized Boot Proof beside `EncryptedResponse`. | Public (via edge proxy) |
+| 2 | `POST /v1/operations` | Executes `PublicKeys` or `Decrypt` and returns bare `EncryptedResponse` without Boot Proof. | Operator / loopback test |
+| 3 | `GET /v1/boot-proof` | Returns the replica's pre-serialized Boot Proof JSON (`awsAttestationDocB64`, `ephemeralPublicKeyHex`, `qosManifestEnvelopeB64`). | Operator / verification |
+| 4 | `GET /v1/info` | Returns `ServiceInfo` (network, digests, Quorum key metadata, limits). Wallets do not read this route. | Operator / local testkit |
+| 5 | `POST /v1/ping` | Decrypts a `QosPingChallenge` (`<= 4 KiB`) with the Quorum key and signs the exact JCS payload with the Ephemeral key. | Operator / post-promote check |
+| 6 | `GET /health` | Returns `{"status":"Healthy"}`. | Health probes |
+
+All `GET` routes reject non-empty bodies (`413`). Unknown paths return `404`; wrong methods on known paths return `405`.
+
+#### `POST /v1/decryption/operations` (and `POST /v1/operations`)
+
+**Request**
+
+`Content-Type: application/json`, optional `x-helius-project-id` header, body = `EncryptedRequest`.
+
+**Response**
+
+- `/v1/decryption/operations`: `{"response": <EncryptedResponse>, "bootProof": <BootProof>}` with `Cache-Control: no-store`.
+- `/v1/operations`: `<EncryptedResponse>` with `Cache-Control: no-store`.
+
+**Admission and envelope checks (before operation dispatch)**
+
+1. For `/v1/decryption/operations`, a self-attested Boot Proof MUST be loaded (`503` if absent, e.g. unattested local-dev).
+2. `Content-Type` media type MUST be `application/json` (`400`).
+3. If `x-helius-project-id` is present, there MUST be at most one header value of length `1..=64` containing only ASCII alphanumeric characters or `-` (`400`).
+4. Acquire a permit from `InFlightLimiter` (`global < 256`, and `by_project[id] < 16` when project ID is present) before reading the body (`429` with `Retry-After: 1` and `Cache-Control: no-store`). The permit MUST be held inside `spawn_blocking` until execution finishes, even if the caller disconnects.
+5. Body size MUST be `<= min(info.max_encrypted_request_bytes, MAX_ENCRYPTED_REQUEST_BYTES)` (`413`).
+6. Body MUST be valid UTF-8 strict JSON decoding to `EncryptedRequest` with `version == 1`, `quorum_key_id == info.quorum_key_id`, and `quorum_key_epoch == info.quorum_key_epoch` (`400`).
+7. Decrypt `ciphertext` with the enclave's Quorum encryption private key, validate UTF-8 and RFC 8785 canonical JSON in one pass, compute `request_digest` (with `operation.signature` and null `grant` removed), and parse `ServiceRequest` (`400`).
+8. Inner `ServiceRequest` MUST match `version == 1`, `quorum_key_id`, and `quorum_key_epoch`, and `client_response_public_key` MUST parse as an uncompressed SEC1 P-256 point (`400`).
+
+**Operation 1a: `PublicKeys`**
+
+- *Checks:* `address` MUST decode as a valid on-curve Ed25519 public key and MUST NOT be a weak/small-order point (`400`).
+- *Processing:* Derive `(viewing, nullifier)` from `(master_seed, address)` and return `viewing_public_key` (`33 B`) and `nullifier_public_key` (`32 B`).
+
+**Operation 1b: `Decrypt`**
+
+- *Checks:*
+  1. `signer` MUST be a valid non-weak on-curve Ed25519 key, and `signature` MUST verify strictly (`verify_strict`, canonical S) over the Solana off-chain message v0 (`domain = SHA256("TSPP/decryption-service/decrypt/v1")`, `payload = "TSPP/decryption-service/decrypt/v1/<network>/<hex request_digest>"`) (`400`).
+  2. If `grant` is absent, target owner is `signer`.
+  3. If `grant` is present:
+     - Read `now_ms` from the enclave's NSM-anchored clock (`503` if stale `> 5 min` or unreadable).
+     - `grant.owner` and `grant.grantee` MUST be valid non-weak on-curve Ed25519 keys, with `grant.grantee == signer` and `grant.owner != grant.grantee` (`400`).
+     - `grant.network`, `grant.quorum_key_id`, and `grant.quorum_key_epoch` MUST match this replica (`400`).
+     - `0 < expiry_ms - not_before_ms <= MAX_VIEW_GRANT_MS` and `not_before_ms <= now_ms < expiry_ms` (`400`).
+     - `grant.signature` MUST verify strictly under `grant.owner` over the off-chain message v0 (`domain = SHA256("TSPP/decryption-service/view-grant/v1")`, `payload = "TSPP/decryption-service/view-grant/v1/<hex view_grant_digest>"`) (`400`).
+     - Target owner is `grant.owner`.
+  4. For every item in `items`: `ephemeral_viewing_public_key` MUST be a valid 33-byte tagged X25519 key (rejecting all-zero shared secrets), `salt` MUST be 16 bytes, `kdf == HkdfSha256Ctr`, `slot_index` MUST fit in `u32` (and MUST be `0` for `RingDeposit`) (`400`).
+- *Processing:* Derive `(viewing, nullifier)` from `(master_seed, target_owner)`, open all `items` in order (wiping already-opened plaintexts if a later item fails), and assemble `ServiceResult::Decrypt { nullifier_secret, plaintexts }`.
+
+**Response sealing (both operations)**
+
+1. JCS-serialize `ServiceResult` into a zeroizing buffer and seal to `client_response_public_key` as a QOS P-256 AES-256-GCM frame.
+2. Require `encrypted_result.len() <= MAX_ENCRYPTED_RESPONSE_BYTES` (`503`).
+3. Build `OperationProofPayload` (`request_id`, `request_digest`, `result_digest`, `operation`), sign its JCS bytes with the replica's Ephemeral signing key (normalized to low-S P-256), and return `EncryptedResponse` (plus pre-serialized `bootProof` on `/v1/decryption/operations`).
+
+**Error mapping (`PublicError`)**
+
+Errors are intentionally generic and MUST NOT reveal key or wallet existence.
+
+| Status | Body `{"error": ...}` | When |
 | --- | --- | --- |
-| Owner tag, ciphertext, ephemeral public key, salt, commitment | The chain and the indexer | The transfer publishes them so the wallet can find and check the note |
-| API key, project id, body sizes, timing | Edge proxy (and project id, body sizes, timing to enclave) | Admission and per-project concurrency limits |
-| Quorum key id, epoch, App Proof | Edge proxy and anyone who sees the request or reply | They are outside the QOS envelope |
-| Note plaintext, viewing secret | The enclave, then the wallet that holds the response key | The viewing secret is derived inside the enclave and is not in the reply |
-| Nullifier secret | The enclave, the authorized caller, and the prover at sweep | `Decrypt` returns it so the owner can spend. A grantee receives the same secret |
-| View grant | The owner, the grantee, and the enclave | It rides inside the sealed request. The enclave keeps no copy |
-| Quorum seed | The enclave | Every service key under this release is derived from it |
+| `400` | `InvalidRequest` | Bad content type, malformed JSON/JCS, unknown fields, invalid signature/grant/item, bad `x-helius-project-id`. |
+| `404` | `NotFound` | Unknown path. |
+| `405` | `MethodNotAllowed` | Unsupported HTTP method on a known path. |
+| `413` | `RequestTooLarge` | Body exceeds route limit (`10 MiB` ops, `4 KiB` ping, `0 B` GET). |
+| `429` | `RateLimited` | Global (`256`) or per-project (`16`) in-flight limit reached. Sets `Retry-After: 1`, `Cache-Control: no-store`. |
+| `503` | `Unavailable` | Missing Boot Proof on hosted route, stale NSM clock (`> 5 min`), response `> 10 MiB`, or internal crypto failure. |
 
-The indexer sees the wallet's queries. Deposits, withdrawals, and timing reveal more than the ciphertext does.
+### Key Derivation and Note Cipher
 
-## What protects the data
+All derivations use HKDF-SHA256 with empty salt. `address` is the raw 32-byte Ed25519 public key of the target owner.
 
-The note on chain is X25519 between the sender and the enclave. SPR runs HKDF-SHA256 over that shared secret, both public keys, the cipher domain, the salt, and the slot, and uses the output as an AES-256-CTR key and nonce. Confidentiality needs the X25519 private keys and a fresh key and nonce for every plaintext. CTR does not authenticate a ciphertext. The wallet checks the decoded note against the published commitment before accepting it. Encrypted memos sit outside that commitment and are not trusted. `Transfer` uses the domain `TSPP/tx`. `RingDeposit` uses `TSPP/ring_deposit` and slot zero.
+| IKM | `info` | Output |
+| --- | --- | --- |
+| QOS Quorum master seed | `TSPP/decryption-service/seed/v1` | 32-byte `service_seed` (cached at boot) |
+| `service_seed` | `TSPP/decryption-service/view_key/x25519/v1 \|\| address` | 32-byte clamped X25519 viewing secret |
+| `service_seed` | `TSPP/decryption-service/nf_key/v1 \|\| address` | 31-byte `nullifier_secret` |
+| `nullifier_secret` | `TSPP/decryption-service/tx_key/v1` | 32-byte seed for local wallet tx viewing keys |
 
-The request is a QOS envelope. Its AES-256-GCM key comes from ephemeral P-256 ECDH, and GCM covers the ciphertext and both public keys. Anyone can encrypt to the Quorum public key, which is why `Decrypt` still requires the owner's signature, or a grantee's signature plus the owner's grant. A v1 signature does not expire. Replaying the request at the enclave only produces another ciphertext for the original response key.
+Each `DecryptItem` is opened using SPR's unauthenticated AES-256-CTR schedule:
 
-The reply is a QOS envelope to the one-time response key. A relay cannot swap that key without breaking the owner's signature. The App Proof authenticates the reply. The response private key opens it.
+```text
+ikm  = X25519(viewing_secret, sender_ephemeral_pk) || sender_tagged_pk || recipient_tagged_pk
+info = "TSPP/hpke/" || cipher_domain || salt[16] || slot:u32be
+okm  = HKDF-SHA256(salt = empty, ikm, info, 44)
+key  = okm[0..32], nonce = okm[32..44], counter_start = nonce || 0x00000002
+```
 
-The prover sees the transaction witness, and for a service note that includes the nullifier secret. The wallet is trusting the prover with it.
+`Transfer` uses `cipher_domain = "TSPP/tx"` and the output slot; `RingDeposit` uses `"TSPP/ring_deposit"` and slot `0`.
 
-## Key custody and trust
+### Client Verification
 
-The owner's Ed25519 key authorizes decrypt batches and, separately, Solana transactions. In the example that key is Turnkey. The wallet creates the response key for its own approval and has to keep the private half.
+Clients MUST complete all three verification stages before decrypting `encrypted_result` with the one-time response key.
 
-Replicas approved under the same Quorum seed derive the same service keys across releases. HKDF binds each key to the address and keeps the viewing secret and the nullifier secret apart. The viewing secret stays in the enclave. An authorized reply exports the nullifier secret. If that secret leaks, spends of known notes can be linked. A [view grant](#view-grant) hands the grantee that secret for the whole address, and the grantee keeps it after the window ends. Spending still requires the owner's signature.
+#### 1. Release policy and monotonicity
 
-Confidentiality is the approved image, Nitro isolation, Turnkey-hosted custody of the Quorum seed (Shamir-split across Turnkey-hosted operator wallets governed by organization consensus policies), and the firewall in front of the enclave. An approved image can read the seed. Whoever obtains the seed can open recorded requests and derive every service viewing key under it, which opens historical notes. Losing the seed makes notes that were never swept unreadable. Rotation changes the service keys, so recipients need the previous service until they sweep.
+1. Fetch `SignedReleasePolicy` from the static HTTPS policy URL (no redirects, `<= 64 KiB`, strict timeout, MUST NOT send `x-api-key`). On transient fetch failure, reuse `best` only while `now <= best.expiresAtMs`; fail closed once expired.
+2. Verify offline against pinned `MainnetTrust`:
+   - `version == 1`, `network == "mainnet"`, `securityDomainId`, `quorumPublicKey`, and `turnkeyTrustRootId == "aws-nitro-root-g1"` match `MainnetTrust`.
+   - `allowedQosIdentityPcrs` contains `1..=2` distinct well-formed 48-byte `PCR0–3` tuples.
+   - `validFromMs > 0`, `validFromMs <= now <= expiresAtMs`, and `0 < expiresAtMs - validFromMs <= maximumPolicyLifetimeMs`.
+   - `revocationEpoch >= releaseAuthorities.minimumRevocationEpoch`.
+   - At least `releaseAuthorities.threshold` (`>= 2`) distinct valid low-S P-256 signatures from `releaseAuthorities.keys` over `H("SPR_DECRYPTION_SERVICE_RELEASE_POLICY_V1", JCS(policy))`.
+3. Enforce monotonicity against `best` (initialized from the bundled fallback policy): reject any policy with `revocationEpoch < best.revocationEpoch` or `minimumManifestNonce < best.minimumManifestNonce`. Equal tuples with a later `expiresAtMs` replace `best`.
+
+#### 2. Boot Proof and Nitro attestation
+
+1. Decode `qosManifestEnvelopeB64` as QOS `ManifestV2`. Require `manifest.manifest_set` (threshold and exact `(alias, public_key)` members) to equal `policy.manifestSet`, and verify threshold operator approvals.
+2. Require `manifest.pivot.debug_mode == false`, `manifest.pivot.env` empty, `manifest.namespace.name == policy.namespace`, `manifest.namespace.nonce >= policy.minimumManifestNonce`, and `manifest.namespace.quorum_key == policy.quorumPublicKey`.
+3. Find a single entry `matched_pcrs` in `policy.allowedQosIdentityPcrs` matching `manifest.enclave.pcr0..3`. If `manifestSet` or `PCR0–3` fails against a cached policy, perform at most one rate-limited refresh (cooldown `10 s`) from the policy CDN and re-verify before failing.
+4. Compute `manifest_digest = canonical_json_hash(manifest)`.
+5. Decode `awsAttestationDocB64` as a COSE_Sign1 structure (`alg = ES384`) carrying a Nitro CBOR document (`digest == "SHA384"`, non-empty `module_id`, `nonce` absent/null, `timestamp > 0`, 32 PCRs of 48 bytes each).
+6. Require `attestation.timestamp <= now + MAX_CLOCK_SKEW_MS`.
+7. Verify `attestation.user_data == manifest_digest`, `attestation.public_key == boot.ephemeralPublicKey == tvc_app_proof.public_key` (`130 B`), `attestation.pcrs[0..3] == matched_pcrs` (the same tuple matched in step 3), and `attestation.pcrs[17] == live_manifest_pcr(manifest_digest, ephemeral_public_key)` (`qos-live-manifest-pcr-commitment-v1`).
+8. Verify the COSE_Sign1 ES384 signature under the leaf certificate and validate the X.509 certificate chain up to the compiled-in AWS Nitro root CA (`SHA-256: 641a0321...79bb5b`) at both `attestation.timestamp` and `now`.
+
+#### 3. App Proof and decryption
+
+1. Require `tvc_app_proof.scheme == "SIGNATURE_SCHEME_EPHEMERAL_KEY_P256"` and verify its low-S P-256 signature over `proof_payload` using the attested ephemeral signing key (`public_key[65..130]`).
+2. Parse `proof_payload` as `OperationProofPayload` and require `type == "spr.decryption_service.v1"`, `version == 1`, `request_id`, `operation`, `request_digest`, and `result_digest == H("SPR_DECRYPTION_SERVICE_RESULT_V1", encrypted_result)` to match this exact request and reply.
+3. Decrypt `encrypted_result` with the client's one-time response private key and verify the decoded `ServiceResult` variant matches the requested operation.
+
+## Deployment and QOS
+
+### Boot invariants
+
+QuorumOS extracts `/tvc_app` from an OCI image, verifies operator approvals, extends and locks `PCR17` with the live manifest commitment, writes `/qos.manifest`, and injects the ephemeral and Quorum key files before pivoting to the service binary. On startup (`Service::load`), the enclave refuses to boot unless:
+
+1. `/qos.manifest` decodes as `ManifestV2` and meets its `manifest_set` approval threshold.
+2. `manifest.namespace.quorum_key` equals the loaded Quorum public key.
+3. `manifest.pivot.debug_mode == false`, `manifest.pivot.env` is empty, and `argv` (`--network`, `--security-domain-id`, `--release-id`, `--quorum-key-id`, `--quorum-key-epoch`) equals `manifest.pivot.args` verbatim.
+4. `/dev/nsm` returns a valid Boot Proof attestation document whose `user_data == canonical_json_hash(manifest)`, `public_key == ephemeral_public_key`, `nonce` is absent, and `timestamp > 0`.
+
+The enclave pre-serializes that Boot Proof once for the lifetime of the replica, derives and caches `service_seed` once, and anchors its monotonic clock (`Instant`) to the NSM attestation timestamp, refreshing every `60 s` (3 samples, keeping shortest RTT `<= 1 s`) and failing closed (`503`) for `ViewGrant` requests if refreshes stall past `5 min`.
+
+### Lifecycle separation
+
+| Track | What changes | Operator Quorum ceremony? | Release Authority ceremony? | SDK release? |
+| --- | --- | --- | --- | --- |
+| **Image build** | Reproducible `linux/amd64` musl OCI image + SLSA provenance (CI holds zero secrets) | No | No | No |
+| **Enclave upgrade** | `/tvc_app` binary on the existing network Turnkey app | **Yes** (`>= 2` approve manifest + provision hosted Quorum shares) | No | No |
+| **Policy ceremony** | `expiresAtMs`, `minimumManifestNonce`, `allowedQosIdentityPcrs` (1–2), `manifestSet`, `revocationEpoch` | No | **Yes** (`>= 2` signatures, uploaded to CDN) | No |
+| **Trust-root change** | Quorum key, security domain, Nitro root CA, or release authority set | **Yes** | **Yes** | **Yes** |
+
+See [docs/deployment.md](deployment.md) for the full deployment design and [xtask/README.md](../xtask/README.md) for the operator CLI runbook.
+
+## Privacy Properties
+
+### Send (`PublicKeys` + on-chain transfer)
+
+- **Public (chain & indexer).** Owner tag (recipient Solana address), ciphertext, sender ephemeral X25519 key, salt, slot index, note commitment, and timing.
+- **Private.** Note asset, amount, blinding, and ring/application data.
+- **Edge proxy.** API key, project ID, request/response body sizes, timing, `quorum_key_id`, `quorum_key_epoch`, and `AppProof`. Cannot read the requested address inside the QOS envelope.
+- **Enclave.** Requested address, derived viewing secret (retained internally), and returned public keys.
+
+### Claim (`Decrypt`)
+
+- **Public.** None on chain; indexer sees the wallet's tag queries and timing.
+- **Private.** Requested items, signer identity, plaintexts, and `nullifier_secret`.
+- **Edge proxy.** API key, project ID, outer body sizes (which scale linearly with item count), timing, `quorum_key_id`, `quorum_key_epoch`, and `AppProof` (including `OperationKind`).
+- **Enclave.** Signer, items, derived viewing secret, opened plaintexts, and `nullifier_secret`.
+- **Wallet.** Plaintexts and `nullifier_secret` (sealed to its one-time response key).
+
+### View grant (`Decrypt` with `grant`)
+
+- **Edge proxy.** Same as Claim; cannot see whether a grant is present or who `owner`/`grantee` are.
+- **Enclave.** `owner`, `grantee`, grant window, items, plaintexts, and `nullifier_secret` (keeps no persistent copy).
+- **Grantee.** Opened plaintexts and `owner`'s `nullifier_secret`.
+
+### Sweep (`transact` / `merge_transact`)
+
+- **Prover.** Sees the transaction witness, including `nullifier_secret` for service notes.
+- **Chain.** Standard SPP transaction visibility (nullifiers, commitments, timing); spends can be linked by anyone holding `nullifier_secret` for known notes.
+
+## Limitations
+
+1. **Quorum seed custody.** Compromise of the Quorum seed (or an operator-approved malicious enclave image) exposes all historical and future notes encrypted under that Quorum key. Loss of the Quorum seed permanently locks all unswept notes.
+2. **Quorum key rotation.** Rotating the Quorum key changes derived viewing and nullifier keys for every Solana address; the prior enclave must remain available until recipients sweep existing notes.
+3. **No view-grant revocation.** Grants are stateless and expire solely by wall time (`<= 30 min`); an issued grant cannot be revoked early.
+4. **Permanent `nullifier_secret` disclosure to grantees.** `Decrypt` returns `nullifier_secret`, so a grantee keeps it after the grant expires and can link spends of known notes for that address. Spending on chain still requires the owner's Solana signature.
+5. **Prover trust at sweep.** Sweeping a service note reveals `nullifier_secret` to the prover inside the transaction witness.
+6. **Ed25519 owners only.** Only on-curve, non-small-order Ed25519 keys are supported; PDAs cannot authorize `Decrypt`.
+7. **Non-expiring direct owner signatures.** A direct owner `Decrypt` signature has no expiry field; replaying the sealed request hits the enclave and re-seals only to the response key committed in the signed request.
+8. **Unauthenticated note cipher.** SPR note encryption uses AES-256-CTR without an authentication tag. Wallets MUST recompute the note commitment after decryption; encrypted memos outside the commitment are unauthenticated.
+9. **No server-side item cap.** Batch size is bounded only by `MAX_ENCRYPTED_REQUEST_BYTES` (`10 MiB`), not item count; Gatekeeper cannot inspect inner operation type or item count inside the encrypted request envelope (only outer `Content-Length`), though `OperationKind` is visible in `tvc_app_proof.proof_payload` on the response.
+10. **NSM clock dependency.** `ViewGrant` authorization fails closed (`503`) if background `/dev/nsm` clock refreshes stall for more than `5 min`.
+11. **CDN policy freeze window.** An adversarial CDN or MITM can replay an unexpired signed policy up to `maximumPolicyLifetimeMs` (14–30 days); emergency binary revocation therefore requires shutting down or replacing the revoked Turnkey deployment in addition to raising `minimumManifestNonce`.
+12. **TVC public ingress constraints.** Turnkey public ingress supports HTTP/1 only (no HTTP/2) and enforces per-source-IP ingress rate limits unless Gatekeeper egress IPs are allowlisted.
