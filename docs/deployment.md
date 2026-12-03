@@ -95,8 +95,8 @@ Served with `Content-Type: application/json`, `ETag`, CORS `*`, `Cross-Origin-Re
 
 ## Disaster recovery and rotation
 
-- **Quorum key restore:** Rehearse provisioning the Turnkey-hosted Quorum key onto a fresh deployment and verify a previously encrypted note still claims and sweeps.
+- **Quorum key restore:** Rehearse provisioning the Turnkey-hosted Quorum key onto a fresh deployment and verify a previously encrypted UTXO still claims and sweeps.
 - **Operator (`manifestSet`) rotation:** Two-step transition — first publish a policy adding the new operator key, approve and promote a manifest with the updated set, then publish a follow-up policy removing the retired key.
 - **Emergency binary revocation:** Replace or shut down the affected Turnkey deployment immediately, then publish a signed policy raising `minimumManifestNonce` above the revoked manifest's nonce.
 - **Emergency authority / epoch revocation:** Bump `minimumRevocationEpoch` in `MainnetTrust` and publish an SDK release to rotate the Release Authority set or invalidate all prior policies.
-- **Quorum key rotation:** Changes derived viewing keys for all addresses; keep the previous enclave service running while recipients sweep existing notes.
+- **Quorum key rotation:** Changes derived viewing keys for all addresses; keep the previous enclave service running while recipients sweep existing UTXOs.

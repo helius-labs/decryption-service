@@ -83,7 +83,7 @@ fn signed(
 }
 
 #[test]
-fn a_grantee_opens_the_owners_notes_during_the_window() {
+fn a_grantee_opens_the_owners_utxos_during_the_window() {
     let service = service();
     let owner = SigningKey::from_bytes(&[5; 32]);
     let grantee = SigningKey::from_bytes(&[9; 32]);

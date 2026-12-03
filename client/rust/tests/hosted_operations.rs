@@ -10,7 +10,7 @@ use spr_decryption_wire::SignedReleasePolicy;
 
 use spr_decryption_client::{OperationsClient, OperationsConfig, ReqwestTransport};
 
-use support::{one_note, replay, Key, Tape};
+use support::{one_utxo, replay, Key, Tape};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,7 +21,7 @@ struct Pin {
 
 #[test]
 #[ignore = "needs SPR_E2E_ENDPOINT, an API key, and SPR_E2E_RELEASE_PIN"]
-fn operations_open_one_note() {
+fn operations_open_one_utxo() {
     let endpoint = std::env::var("SPR_E2E_ENDPOINT").expect("SPR_E2E_ENDPOINT");
     let api_key = std::env::var("HELIUS_API_KEY")
         .or_else(|_| std::env::var("API_KEY"))
@@ -42,8 +42,8 @@ fn operations_open_one_note() {
     let owner = Key::from_seed(7);
     let other = Key::from_seed(8);
     let mut keys = client.keys(&owner).expect("keys");
-    let (note, plaintext) = one_note(&keys.address());
-    let opened = keys.decrypt(std::slice::from_ref(&note)).expect("decrypt");
+    let (utxo, plaintext) = one_utxo(&keys.address());
+    let opened = keys.decrypt(std::slice::from_ref(&utxo)).expect("decrypt");
     assert_eq!(opened, vec![plaintext.clone()]);
 
     let decrypt = tape
@@ -55,7 +55,7 @@ fn operations_open_one_note() {
 
     let mut other_keys = client.keys(&other).expect("other keys");
     let wrong = other_keys
-        .decrypt(std::slice::from_ref(&note))
+        .decrypt(std::slice::from_ref(&utxo))
         .expect("other owner");
     assert_ne!(wrong, vec![plaintext]);
 }

@@ -1,4 +1,4 @@
-// Covers INV-05, INV-13, INV-18 (end-to-end loopback note decryption).
+// Covers INV-05, INV-13, INV-18 (end-to-end loopback UTXO decryption).
 
 import { generateKeyPairSigner } from "@solana/kit";
 import { ViewingKey } from "@heliuslabs/spr";
@@ -12,7 +12,7 @@ import type { DecryptionServiceTransport } from "../../src/connection/http.js";
 
 const endpoint = process.env["DECRYPTION_SERVICE_LOCAL_ENDPOINT"];
 
-it.skipIf(!endpoint)("opens one note for its owner and keeps a replay sealed", async () => {
+it.skipIf(!endpoint)("opens one UTXO for its owner and keeps a replay sealed", async () => {
   const seen: { body: string; text: string }[] = [];
   const transport: DecryptionServiceTransport = {
     async fetch(url, init) {

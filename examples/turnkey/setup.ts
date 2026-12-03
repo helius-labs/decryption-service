@@ -108,7 +108,7 @@ export async function setup() {
   return { zolana, sender: signer, recipient: signer, service };
 }
 
-/** Spends notes `keys` opened. The prover is the SPR client's; the secret comes from the decrypt. */
+/** Spends UTXOs `keys` opened. The prover is the SPR client's; the secret comes from the decrypt. */
 export async function serviceSpendKeys(
   keys: DecryptionServiceKeys,
   proofService: Client["proofService"],
@@ -145,7 +145,7 @@ export async function localWalletKeys(owner: OwnerSigner, proofService: Client["
 
 export function expectBalance(stage: string, balance: AssetBalance, amount: bigint, utxos: number): void {
   if (balance.amount !== amount || balance.utxos.length !== utxos) {
-    throw new Error(`${stage}: expected ${amount} in ${utxos} notes, got ${balance.amount} in ${balance.utxos.length}`);
+    throw new Error(`${stage}: expected ${amount} in ${utxos} UTXOs, got ${balance.amount} in ${balance.utxos.length}`);
   }
 }
 

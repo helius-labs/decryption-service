@@ -5,7 +5,7 @@ import {
   type DecryptionServiceConfig,
 } from "@heliuslabs/spr-decryption-service";
 
-import { noteFor, owner, sameBytes } from "../src/lib.js";
+import { owner, sameBytes, utxoFor } from "../src/lib.js";
 
 function required(name: string): string {
   const value = process.env[name];
@@ -33,10 +33,10 @@ const service = createDecryptionService({
 const keys = await service.keys(await owner());
 try {
   const plaintext = new TextEncoder().encode("ten usdc");
-  const opened = await keys.decrypt([noteFor(keys.address().viewingPublicKey, plaintext, 0)]);
-  const note = opened[0];
-  if (note === undefined || !sameBytes(note, plaintext)) process.exit(1);
-  console.log(`ok plaintext=${new TextDecoder().decode(note)}`);
+  const opened = await keys.decrypt([utxoFor(keys.address().viewingPublicKey, plaintext, 0)]);
+  const utxo = opened[0];
+  if (utxo === undefined || !sameBytes(utxo, plaintext)) process.exit(1);
+  console.log(`ok plaintext=${new TextDecoder().decode(utxo)}`);
 } finally {
   keys.destroy();
 }

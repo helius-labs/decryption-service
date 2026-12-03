@@ -75,7 +75,7 @@ export type EnclaveDecryptionServiceConfig = ServiceOptions & {
 };
 
 /** Plaintexts in item order, plus the address's nullifier secret. The caller owns `nullifierSecret` and wipes it. */
-type DecryptedNotes = {
+type DecryptedUtxos = {
   readonly plaintexts: readonly Uint8Array[];
   readonly nullifierSecret: Bytes31;
 };
@@ -169,7 +169,7 @@ export function decryptionServiceFromSession(
     items: readonly DecryptItem[],
     signal: AbortSignal,
     grant: ViewGrant | undefined,
-  ): Promise<DecryptedNotes> {
+  ): Promise<DecryptedUtxos> {
     let secret: Bytes31 | undefined;
     try {
       const take = async (batch: readonly DecryptItem[]): Promise<readonly Uint8Array[]> => {

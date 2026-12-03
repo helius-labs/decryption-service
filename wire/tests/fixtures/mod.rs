@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use super::page::{page_encrypted_request_len, page_inner_json};
 use spr_decryption_wire::constants::{
     API_VERSION, EMPTY_RECIPIENT_CIPHERTEXT_LEN, EXPECTED_TURNKEY_TRUST_ROOT_ID,
-    MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES, NOTES_PER_SIGNATURE,
-    QOS_ENVELOPE_OVERHEAD, QOS_P256_PUBLIC_LEN,
+    MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES, QOS_ENVELOPE_OVERHEAD,
+    QOS_P256_PUBLIC_LEN, UTXOS_PER_SIGNATURE,
 };
 use spr_decryption_wire::crypto::{
     public_key_uncompressed, sign_p256_prehash, verify_p256_message, verify_p256_prehash,
@@ -649,7 +649,7 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, spr_decryption_wire::
     files.insert(
         "page-limit.json".to_owned(),
         fixture_json(&json!({
-            "notes_per_signature": NOTES_PER_SIGNATURE,
+            "utxos_per_signature": UTXOS_PER_SIGNATURE,
             "empty_recipient_ciphertext_len": EMPTY_RECIPIENT_CIPHERTEXT_LEN,
             "qos_envelope_overhead": QOS_ENVELOPE_OVERHEAD,
             "page_inner_json_len": page_inner.len(),

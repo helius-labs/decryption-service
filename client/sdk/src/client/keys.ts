@@ -23,19 +23,19 @@ import { decryptItem } from "./items.js";
 const TRANSACTION_KEY_LABEL = new TextEncoder().encode("TSPP/decryption-service/tx_key/v1");
 
 /** One plaintext per item, plus the address's nullifier secret. The keys wipe `nullifierSecret`. */
-export type OpenedNotes = {
+export type OpenedUtxos = {
   readonly plaintexts: readonly Uint8Array[];
   readonly nullifierSecret: Bytes31;
 };
 
 /** Opens items with the service viewing key. An empty list still returns the nullifier secret. */
-type Decrypt = (items: readonly DecryptItem[], context?: RequestContext) => Promise<OpenedNotes>;
+type Decrypt = (items: readonly DecryptItem[], context?: RequestContext) => Promise<OpenedUtxos>;
 
-/** Shielded keys whose notes the decryption service opens. A spend uses the nullifier secret with the SPR prover. */
+/** Shielded keys whose UTXOs the decryption service opens. A spend uses the nullifier secret with the SPR prover. */
 export interface DecryptionServiceKeys extends ShieldedKeys {
   /**
    * A copy of the nullifier secret. The caller wipes it.
-   * The first note decrypt supplies it. A spend that has not opened notes fetches it once.
+   * The first UTXO decrypt supplies it. A spend that has not opened UTXOs fetches it once.
    */
   nullifierSecret(): Promise<Bytes31>;
   destroy(): void;
@@ -107,7 +107,7 @@ export class ServiceKeys implements DecryptionServiceKeys {
     this.#transactionKey = undefined;
   }
 
-  #claim(job: Promise<OpenedNotes>): void {
+  #claim(job: Promise<OpenedUtxos>): void {
     const ready = job.then((opened) => {
       this.#install(opened.nullifierSecret);
     });
@@ -121,7 +121,7 @@ export class ServiceKeys implements DecryptionServiceKeys {
     this.#checkLive();
     if (this.#local !== undefined) return this.#local;
     if (this.#opening === undefined) {
-      // A note decrypt started in this turn claims the secret. Wait for it
+      // A UTXO decrypt started in this turn claims the secret. Wait for it
       // before sending an empty batch.
       await Promise.resolve();
       this.#checkLive();

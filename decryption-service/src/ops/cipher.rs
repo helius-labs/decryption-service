@@ -1,4 +1,4 @@
-//! Opening SPR note ciphertexts with a viewing key held in the enclave.
+//! Opening SPR UTXO ciphertexts with a viewing key held in the enclave.
 
 use spr_decryption_wire::types::{DecryptItem, DecryptLabel, KdfMode};
 use spr_keypair::viewing_key::Salt;

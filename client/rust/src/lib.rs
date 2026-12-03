@@ -2,7 +2,7 @@
 //!
 //! Callers use [`DecryptionClient::address`] or [`OperationsClient::address`]
 //! to fetch an unregistered owner's shielded address, and `keys` / `keys_for`
-//! to open notes via [`ServiceKeys`]. [`SignViewGrant`] creates an owner-signed
+//! to open UTXOs via [`ServiceKeys`]. [`SignViewGrant`] creates an owner-signed
 //! view grant for up to 30 minutes.
 //!
 //! Every reply is checked against the signed release pin before opening:
@@ -23,7 +23,7 @@ pub use attestation::{
     DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
 };
 pub use client::{
-    DecryptionClient, Note, OperationsClient, OperationsConfig, ServiceKeys, SignViewGrant,
+    DecryptionClient, OperationsClient, OperationsConfig, ServiceKeys, SignViewGrant, Utxo,
 };
 pub use connection::{BootProofs, ReqwestTransport, Transport};
 pub use error::{ClientError, OwnerSigner};

@@ -14,9 +14,9 @@ fn qos_envelope_round_trips_the_response_key() {
     let pair = P256EncryptPair::generate();
     let other = P256EncryptPair::generate();
     let public = P256EncryptPublic::from_bytes(&pair.public_key().to_bytes()).unwrap();
-    let envelope = public.encrypt(b"opened-note").unwrap();
+    let envelope = public.encrypt(b"opened-utxo").unwrap();
     let opened = pair.decrypt(&envelope).unwrap();
-    assert_eq!(&*opened, b"opened-note");
+    assert_eq!(&*opened, b"opened-utxo");
     assert!(other.decrypt(&envelope).is_err());
     assert!(pair.decrypt(&envelope[..envelope.len() - 1]).is_err());
 }

@@ -1,4 +1,4 @@
-// Covers INV-13 (end-to-end commitment-verified note decryption against loopback enclave).
+// Covers INV-13 (end-to-end commitment-verified UTXO decryption against loopback enclave).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -38,9 +38,9 @@ test("the direct service opens signed batches and the SDK checks commitments", {
     assert.deepEqual(keys.address().viewingPublicKey.toBytes(), recipient.viewingPublicKey.toBytes());
     assert.deepEqual(keys.address().nullifierPublicKey, recipient.nullifierPublicKey);
     const output = (amount: bigint) => createProofOutput({ ownerAddress: recipient, asset: SOL_MINT, amount });
-    const notes = [output(5n), output(7n)];
+    const utxos = [output(5n), output(7n)];
     const salt = randomSalt();
-    const slots = encodeConfidentialSlots(notes, new AssetRegistry(), sender, salt);
+    const slots = encodeConfidentialSlots(utxos, new AssetRegistry(), sender, salt);
     const tree = address("3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3");
     const transaction: IndexedShieldedTransaction = {
       slot: 1n,
@@ -50,7 +50,7 @@ test("the direct service opens signed batches and the SDK checks commitments", {
       outputSlots: slots.map((slot, index) => ({
         viewTag: slot!.viewTag,
         payload: slot!.data,
-        outputContext: { hash: (index === 0 ? notes[0]! : output(8n)).hash(DEFAULT_TREE_ID), tree, leafIndex: BigInt(index) },
+        outputContext: { hash: (index === 0 ? utxos[0]! : output(8n)).hash(DEFAULT_TREE_ID), tree, leafIndex: BigInt(index) },
       })),
       messages: [],
       nullifiers: [],

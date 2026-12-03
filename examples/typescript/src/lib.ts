@@ -25,8 +25,8 @@ export function lowerHex(bytes: Uint8Array): string {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-/** One transfer note encrypted to the service viewing key. */
-export function noteFor(viewingPublicKey: X25519PublicKey, plaintext: Uint8Array, slot: number): DecryptRequest {
+/** One transfer UTXO encrypted to the service viewing key. */
+export function utxoFor(viewingPublicKey: X25519PublicKey, plaintext: Uint8Array, slot: number): DecryptRequest {
   const sender = ViewingKey.generate();
   try {
     const salt = randomSalt();

@@ -6,13 +6,13 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import { decodeLowerHex, encodeLowerHex } from "../../src/wire/hex.js";
 import type { DecryptItem } from "../../src/wire/types.js";
-import { ServiceKeys, type OpenedNotes } from "../../src/client/keys.js";
+import { ServiceKeys, type OpenedUtxos } from "../../src/client/keys.js";
 
 const bytes = (fill: number, length = 32) => new Uint8Array(length).fill(fill);
 
 beforeAll(() => initializePoseidon());
 
-function opened(secret: Bytes31, items: readonly DecryptItem[]): OpenedNotes {
+function opened(secret: Bytes31, items: readonly DecryptItem[]): OpenedUtxos {
   return {
     plaintexts: items.map((item) => decodeLowerHex(item.ciphertext)),
     nullifierSecret: new Uint8Array(secret) as Bytes31,
@@ -67,13 +67,13 @@ describe("the keys of an address under the service", () => {
     expect(decrypt).toHaveBeenCalledOnce();
   });
 
-  it("shares one decrypt when a derive starts beside the notes", async () => {
+  it("shares one decrypt when a derive starts beside the UTXOs", async () => {
     const secret = bytes(5, 31) as Bytes31;
     const { address, nullifier, decrypt, keys: held } = keys(secret, vi.fn(async (items: readonly DecryptItem[]) => {
       await Promise.resolve();
       return opened(secret, items);
     }));
-    const note = {
+    const utxo = {
       ciphertext: bytes(7, 50),
       viewingPublicKey: address.viewingPublicKey,
       txViewingPublicKey: X25519Keypair.generate().publicKey(),
@@ -82,11 +82,11 @@ describe("the keys of an address under the service", () => {
       label: "transfer",
     } as const;
     const derivation = { kind: "nullifier", utxoHash: bytes(2) as Bytes32, blinding: bytes(3) as Bytes32 } as const;
-    const [nullifiers, openedNotes] = await Promise.all([
+    const [nullifiers, openedUtxos] = await Promise.all([
       held.derive([derivation]),
-      held.decrypt([note]),
+      held.decrypt([utxo]),
     ]);
-    expect(openedNotes).toEqual([bytes(7, 50)]);
+    expect(openedUtxos).toEqual([bytes(7, 50)]);
     expect(nullifiers).toEqual([nullifier.nullifier(derivation.utxoHash, derivation.blinding)]);
     expect(decrypt).toHaveBeenCalledOnce();
     expect(decrypt.mock.calls[0]?.[0]).toHaveLength(1);

@@ -13,8 +13,8 @@ import { resultDigest } from "../../src/wire/digest.js";
 import {
   MAX_ENCRYPTED_REQUEST_BYTES,
   MAX_ENCRYPTED_RESPONSE_BYTES,
-  NOTES_PER_SIGNATURE,
   QOS_ENVELOPE_OVERHEAD,
+  UTXOS_PER_SIGNATURE,
 } from "../../src/wire/constants.js";
 import { DecryptionServiceError } from "../../src/wire/error.js";
 import type { HealthResponse, ServiceInfo } from "../../src/wire/types.js";
@@ -73,7 +73,7 @@ describe("content-addressed fixtures", () => {
 describe("page limit", () => {
   it("matches the encoded indexer page", () => {
     const page = readJson("page-limit.json");
-    expect(page.notes_per_signature).toBe(NOTES_PER_SIGNATURE);
+    expect(page.utxos_per_signature).toBe(UTXOS_PER_SIGNATURE);
     expect(page.empty_recipient_ciphertext_len).toBe(50);
     expect(page.qos_envelope_overhead).toBe(QOS_ENVELOPE_OVERHEAD);
     expect(page.empty_page_encrypted_request_bytes).toBeLessThan(MAX_ENCRYPTED_REQUEST_BYTES);

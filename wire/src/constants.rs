@@ -66,8 +66,8 @@ pub const MAX_RELEASE_POLICY_BYTES: usize = 64 * 1024;
 pub const MIN_MAINNET_THRESHOLD: u8 = 2;
 
 /// One SPR indexer page (`PAGE_LIMIT` in the Zolana SDK). One owner signature
-/// covers this many notes. The body cap is 10 MiB, not this count.
-pub const NOTES_PER_SIGNATURE: usize = 1_000;
+/// covers this many UTXOs. The body cap is 10 MiB, not this count.
+pub const UTXOS_PER_SIGNATURE: usize = 1_000;
 
 /// Empty confidential recipient ciphertext. Zolana's transfer layout.
 pub const EMPTY_RECIPIENT_CIPHERTEXT_LEN: usize = 50;

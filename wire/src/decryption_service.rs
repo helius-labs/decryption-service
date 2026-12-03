@@ -63,7 +63,7 @@ pub enum ServiceOperation {
     /// Opens `items`; `signature` is the base58 `signer`'s, over [`decrypt_message`].
     ///
     /// Without `grant`, `signer` is the owner. With `grant`, `signer` is the
-    /// grantee and the notes opened are the grant owner's.
+    /// grantee and the UTXOs opened are the grant owner's.
     Decrypt {
         signer: String,
         #[serde(with = "hex")]

@@ -1,10 +1,10 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use spr_decryption_service::timing::{MaxEnvelope, TransferBatch};
-use spr_decryption_wire::constants::NOTES_PER_SIGNATURE;
+use spr_decryption_wire::constants::UTXOS_PER_SIGNATURE;
 
 fn decrypt(c: &mut Criterion) {
     let one = TransferBatch::new(1);
-    let page = TransferBatch::new(NOTES_PER_SIGNATURE);
+    let page = TransferBatch::new(UTXOS_PER_SIGNATURE);
     let envelope = MaxEnvelope::page();
     c.bench_function("open 1 transfer ciphertext", |b| {
         b.iter(|| black_box(one.open()))

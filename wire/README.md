@@ -76,7 +76,7 @@ and all bindings before opening the result. The HTTP request body and the
 binary encrypted result are each limited to 10 MiB, the same cap as the
 indexer.
 
-## Key derivation and SPR note cipher
+## Key derivation and SPR UTXO cipher
 
 The following derivations use HKDF-SHA256 with no salt. The address in
 `info` is the raw 32-byte Ed25519 public key of the owner for `Decrypt`

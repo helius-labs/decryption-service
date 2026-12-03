@@ -33,7 +33,7 @@ use super::exchange::{
     bind_operation_proof, decrypt_items_with, decrypt_operation, fetch_address, open_keys,
     ExchangeBackend,
 };
-use super::keys::{grant_owner, Note, SignViewGrant};
+use super::keys::{grant_owner, SignViewGrant, Utxo};
 use crate::attestation::BootProof;
 use crate::connection::verify_app_signature;
 use crate::{ClientError, OwnerSigner};
@@ -590,8 +590,8 @@ impl OwnerSigner for CountingSigner<'_> {
     }
 }
 
-fn note_with_payload(tag: u8, len: usize) -> Note {
-    Note {
+fn utxo_with_payload(tag: u8, len: usize) -> Utxo {
+    Utxo {
         ciphertext: vec![tag; len],
         ephemeral_viewing_public_key: [2u8; X25519_PUBLIC_KEY_LEN],
         salt: vec![3u8; 16],
@@ -602,7 +602,7 @@ fn note_with_payload(tag: u8, len: usize) -> Note {
 
 #[test]
 fn service_keys_splits_batches_before_signing_and_preserves_order() {
-    // 2 notes of 500 bytes (~6 KB hex-encrypted) fit under 7_500 bytes; 4 notes (~11 KB) split 2+2.
+    // 2 UTXOs of 500 bytes (~6 KB hex-encrypted) fit under 7_500 bytes; 4 UTXOs (~11 KB) split 2+2.
     let checker = StubChecker::new(ReplyMutation::None, 7_500, 1_000_000);
     let signer = CountingSigner {
         inner: Key::from_seed(12),
@@ -610,14 +610,14 @@ fn service_keys_splits_batches_before_signing_and_preserves_order() {
         on_sign: None,
     };
     let mut keys = open_keys(&checker, &signer).unwrap();
-    let notes = vec![
-        note_with_payload(1, 500),
-        note_with_payload(2, 500),
-        note_with_payload(3, 500),
-        note_with_payload(4, 500),
+    let utxos = vec![
+        utxo_with_payload(1, 500),
+        utxo_with_payload(2, 500),
+        utxo_with_payload(3, 500),
+        utxo_with_payload(4, 500),
     ];
 
-    let opened = keys.decrypt(&notes).unwrap();
+    let opened = keys.decrypt(&utxos).unwrap();
     assert_eq!(
         opened,
         vec![vec![1; 500], vec![2; 500], vec![3; 500], vec![4; 500]]
@@ -638,11 +638,11 @@ fn service_keys_splits_batches_before_signing_and_preserves_order() {
     assert_eq!(checker.posts.get(), posts_before);
     assert_eq!(signer.signs.get(), 2);
 
-    // A single note exceeding the request ceiling fails before signing or sending.
-    let oversized_note = note_with_payload(9, 4_000);
+    // A single UTXO exceeding the request ceiling fails before signing or sending.
+    let oversized_utxo = utxo_with_payload(9, 4_000);
     let err = keys
-        .decrypt(&[oversized_note])
-        .expect_err("oversized single note must fail");
+        .decrypt(&[oversized_utxo])
+        .expect_err("oversized single UTXO must fail");
     assert_eq!(code(err), ErrorCode::RequestTooLarge);
     assert_eq!(signer.signs.get(), 2);
     assert_eq!(checker.posts.get(), posts_before);

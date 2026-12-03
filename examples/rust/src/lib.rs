@@ -1,7 +1,7 @@
 //! Shared loopback setup for the decryption-client examples.
 
 use ed25519_dalek::{Signer, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
-use spr_decryption_client::{ClientError, DecryptionClient, Note, OwnerSigner, ReqwestTransport};
+use spr_decryption_client::{ClientError, DecryptionClient, OwnerSigner, ReqwestTransport, Utxo};
 use spr_decryption_wire::DecryptLabel;
 use spr_keypair::{random_salt, ShieldedAddress, ViewingKey};
 
@@ -42,11 +42,11 @@ pub fn owner() -> Key {
     ))
 }
 
-/// One transfer note encrypted to `address`.
-pub fn note_for(address: &ShieldedAddress, plaintext: &[u8], slot: u32) -> Note {
+/// One transfer UTXO encrypted to `address`.
+pub fn utxo_for(address: &ShieldedAddress, plaintext: &[u8], slot: u32) -> Utxo {
     let sender = ViewingKey::new();
     let salt = random_salt();
-    Note {
+    Utxo {
         ciphertext: sender
             .encrypt_slot(&address.viewing_pubkey, plaintext, salt, slot)
             .expect("encrypt"),

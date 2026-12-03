@@ -2,8 +2,8 @@
 
 use spr_decryption_wire::body_limit::{encrypted_request_http_len, max_inner_len, qos_frame_len};
 use spr_decryption_wire::constants::{
-    API_VERSION, EMPTY_RECIPIENT_CIPHERTEXT_LEN, NOTES_PER_SIGNATURE, QOS_P256_PUBLIC_LEN,
-    RAW_P256_SIGNATURE_LEN, SEC1_UNCOMPRESSED_LEN, TVC_APP_PROOF_SCHEME,
+    API_VERSION, EMPTY_RECIPIENT_CIPHERTEXT_LEN, QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN,
+    SEC1_UNCOMPRESSED_LEN, TVC_APP_PROOF_SCHEME, UTXOS_PER_SIGNATURE,
 };
 use spr_decryption_wire::decryption_service::{
     parse_service_request, ServiceOperation, ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
@@ -30,7 +30,7 @@ fn key_lengths_match_spr_keypair() {
 /// Longest base58 encoding of a 32-byte Solana address.
 const MAX_BASE58_ADDRESS_LEN: usize = 44;
 
-/// Canonical `Decrypt` of [`NOTES_PER_SIGNATURE`] empty recipient notes.
+/// Canonical `Decrypt` of [`UTXOS_PER_SIGNATURE`] empty recipient UTXOs.
 ///
 /// Slots use `u64::MAX` (20 decimal digits) so every slot fits. Release and
 /// quorum ids are empty: a real id is shorter than the slack from those slots.
@@ -52,7 +52,7 @@ pub fn page_decrypt_request() -> ServiceRequest {
         operation: ServiceOperation::Decrypt {
             signer: "1".repeat(MAX_BASE58_ADDRESS_LEN),
             signature: [0; 64],
-            items: vec![item; NOTES_PER_SIGNATURE],
+            items: vec![item; UTXOS_PER_SIGNATURE],
             grant: None,
         },
     }
@@ -62,7 +62,7 @@ pub fn page_decrypt_request() -> ServiceRequest {
 fn page_decrypt_result() -> ServiceResult {
     ServiceResult::Decrypt(spr_decryption_wire::decryption_service::DecryptedOutputs {
         nullifier_secret: [0; spr_decryption_wire::decryption_service::NULLIFIER_SECRET_LEN],
-        plaintexts: vec![vec![0; EMPTY_RECIPIENT_CIPHERTEXT_LEN]; NOTES_PER_SIGNATURE],
+        plaintexts: vec![vec![0; EMPTY_RECIPIENT_CIPHERTEXT_LEN]; UTXOS_PER_SIGNATURE],
     })
 }
 
@@ -120,7 +120,7 @@ fn an_empty_page_fits_under_the_cap_and_the_reply_is_smaller() {
 }
 
 #[test]
-fn notes_larger_than_the_empty_page_fit_until_the_cap() {
+fn utxos_larger_than_the_empty_page_fit_until_the_cap() {
     let page = page_inner_json().unwrap();
     parse_service_request(&page).unwrap();
 

@@ -16,7 +16,7 @@ const recipient = await service.address(recipientAddress);
 const keys = await service.keys(owner);
 ```
 
-`address` is the destination for an owner who has not registered a wallet. `keys` fetches the shielded keys and does not decrypt. `keys.decrypt` opens notes and returns the nullifier secret with the plaintexts. A spend that has not opened notes calls `nullifierSecret()` once and passes that secret to the SPR prover. Call `keys.destroy()` when finished.
+`address` is the destination for an owner who has not registered a wallet. `keys` fetches the shielded keys and does not decrypt. `keys.decrypt` opens UTXOs and returns the nullifier secret with the plaintexts. A spend that has not opened UTXOs calls `nullifierSecret()` once and passes that secret to the SPR prover. Call `keys.destroy()` when finished.
 
 Pass `recipient` to the SPR transfer builder. The transfer publishes the recipient's Solana address.
 

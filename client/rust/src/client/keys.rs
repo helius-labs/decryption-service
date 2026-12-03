@@ -1,8 +1,8 @@
-//! Owner/grantee key handle (`ServiceKeys`), note input (`Note`), and view grants (`SignViewGrant`).
+//! Owner/grantee key handle (`ServiceKeys`), UTXO input (`Utxo`), and view grants (`SignViewGrant`).
 //!
 //! `keys` fetches the public keys only. The first `Decrypt` returns both the
 //! plaintexts and the nullifier secret; requesting the secret before opening
-//! any note sends one empty `Decrypt`.
+//! any UTXO sends one empty `Decrypt`.
 
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -21,9 +21,9 @@ use crate::{ClientError, OwnerSigner};
 
 const TX_KEY_LABEL: &[u8] = b"TSPP/decryption-service/tx_key/v1";
 
-/// One note the service can open.
+/// One UTXO the service can open.
 #[derive(Debug, Clone)]
-pub struct Note {
+pub struct Utxo {
     pub ciphertext: Vec<u8>,
     pub ephemeral_viewing_public_key: [u8; X25519_PUBLIC_KEY_LEN],
     pub salt: Vec<u8>,
@@ -31,7 +31,7 @@ pub struct Note {
     pub label: DecryptLabel,
 }
 
-/// Shielded keys whose notes the service opens.
+/// Shielded keys whose UTXOs the service opens.
 pub struct ServiceKeys<'a> {
     backend: &'a dyn ExchangeBackend,
     signer: &'a dyn OwnerSigner,
@@ -62,12 +62,12 @@ impl ServiceKeys<'_> {
         self.address
     }
 
-    /// Opens `notes` in order. The reply also carries the nullifier secret.
-    pub fn decrypt(&mut self, notes: &[Note]) -> Result<Vec<Vec<u8>>, ClientError> {
-        if notes.is_empty() {
+    /// Opens `utxos` in order. The reply also carries the nullifier secret.
+    pub fn decrypt(&mut self, utxos: &[Utxo]) -> Result<Vec<Vec<u8>>, ClientError> {
+        if utxos.is_empty() {
             return Ok(Vec::new());
         }
-        let items: Vec<DecryptItem> = notes.iter().map(note_item).collect();
+        let items: Vec<DecryptItem> = utxos.iter().map(utxo_item).collect();
         let mut outputs = self.open(items)?;
         self.store_secret(outputs.nullifier_secret);
         Ok(std::mem::take(&mut outputs.plaintexts))
@@ -75,7 +75,7 @@ impl ServiceKeys<'_> {
 
     /// A copy of the nullifier secret. The caller wipes it.
     ///
-    /// The first note decrypt supplies it. A spend that has not opened notes fetches it once.
+    /// The first UTXO decrypt supplies it. A spend that has not opened UTXOs fetches it once.
     pub fn nullifier_secret(&mut self) -> Result<[u8; NULLIFIER_SECRET_LEN], ClientError> {
         if self.secret.is_none() {
             let outputs = self.open(Vec::new())?;
@@ -186,13 +186,13 @@ fn address_bytes(address: &str) -> Result<[u8; ADDRESS_LEN], ClientError> {
         .map_err(|_| TvcError::new(ErrorCode::InvalidSignature).into())
 }
 
-fn note_item(note: &Note) -> DecryptItem {
+fn utxo_item(utxo: &Utxo) -> DecryptItem {
     DecryptItem {
-        ciphertext: note.ciphertext.clone(),
-        ephemeral_viewing_public_key: note.ephemeral_viewing_public_key.to_vec(),
-        salt: note.salt.clone(),
-        slot_index: note.slot_index,
-        label: note.label,
+        ciphertext: utxo.ciphertext.clone(),
+        ephemeral_viewing_public_key: utxo.ephemeral_viewing_public_key.to_vec(),
+        salt: utxo.salt.clone(),
+        slot_index: utxo.slot_index,
+        label: utxo.label,
         kdf: KdfMode::HkdfSha256Ctr,
     }
 }

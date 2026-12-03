@@ -1,4 +1,4 @@
-// Covers INV-13, INV-18, INV-28 (live hosted operations end-to-end note decryption; gated by SPR_E2E_* env vars).
+// Covers INV-13, INV-18, INV-28 (live hosted operations end-to-end UTXO decryption; gated by SPR_E2E_* env vars).
 
 import { readFileSync } from "node:fs";
 import { generateKeyPairSigner } from "@solana/kit";
@@ -17,7 +17,7 @@ const apiKey = process.env["HELIUS_API_KEY"] ?? process.env["API_KEY"];
 const pinPath = process.env["SPR_E2E_RELEASE_PIN"];
 
 it.skipIf(!endpoint || !apiKey || !pinPath)(
-  "opens one note for its owner",
+  "opens one UTXO for its owner",
   async () => {
     const release = JSON.parse(readFileSync(pinPath!, "utf8")) as ReleaseTrust;
     const seen: { body: string; text: string }[] = [];

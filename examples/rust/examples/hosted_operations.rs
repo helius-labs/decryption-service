@@ -1,9 +1,9 @@
-//! Opens one note at a deployed endpoint.
+//! Opens one UTXO at a deployed endpoint.
 //!
 //! Set `SPR_E2E_ENDPOINT`, `HELIUS_API_KEY` or `API_KEY`, and
 //! `SPR_E2E_RELEASE_PIN` to the signed release JSON.
 
-use decryption_service_rust_example::{note_for, owner};
+use decryption_service_rust_example::{owner, utxo_for};
 use serde::Deserialize;
 use spr_decryption_client::{OperationsClient, OperationsConfig, ReqwestTransport};
 use spr_decryption_wire::encoding::parse_strict_json;
@@ -36,8 +36,8 @@ fn main() {
     let owner = owner();
     let mut keys = client.keys(&owner).expect("keys");
     let plaintext = b"ten usdc".to_vec();
-    let note = note_for(&keys.address(), &plaintext, 0);
-    let opened = keys.decrypt(std::slice::from_ref(&note)).expect("decrypt");
+    let utxo = utxo_for(&keys.address(), &plaintext, 0);
+    let opened = keys.decrypt(std::slice::from_ref(&utxo)).expect("decrypt");
     assert_eq!(opened, vec![plaintext]);
     println!(
         "ok plaintext={}",

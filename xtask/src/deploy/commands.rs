@@ -498,7 +498,7 @@ impl ReleaseContext<'_> {
                         "--",
                         "--ignored",
                         "--exact",
-                        "operations_open_one_note",
+                        "operations_open_one_utxo",
                         "--nocapture",
                     ])
                     .envs([

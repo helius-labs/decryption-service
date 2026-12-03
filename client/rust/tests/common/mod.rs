@@ -8,7 +8,7 @@ use spr_decryption_wire::types::EncryptedResponse;
 use spr_decryption_wire::DecryptLabel;
 use spr_keypair::{random_salt, ShieldedAddress, ViewingKey};
 
-use spr_decryption_client::{ClientError, Note, OwnerSigner, Transport};
+use spr_decryption_client::{ClientError, OwnerSigner, Transport, Utxo};
 
 pub struct Key(ed25519_dalek::SigningKey);
 
@@ -28,21 +28,21 @@ impl OwnerSigner for Key {
     }
 }
 
-pub fn one_note(address: &ShieldedAddress) -> (Note, Vec<u8>) {
+pub fn one_utxo(address: &ShieldedAddress) -> (Utxo, Vec<u8>) {
     let sender = ViewingKey::new();
     let salt = random_salt();
     let plaintext = b"ten usdc".to_vec();
     let ciphertext = sender
         .encrypt_slot(&address.viewing_pubkey, &plaintext, salt, 0)
-        .expect("encrypt one note");
-    let note = Note {
+        .expect("encrypt one UTXO");
+    let utxo = Utxo {
         ciphertext,
         ephemeral_viewing_public_key: *sender.pubkey().as_bytes(),
         salt: salt.to_vec(),
         slot_index: 0,
         label: DecryptLabel::Transfer,
     };
-    (note, plaintext)
+    (utxo, plaintext)
 }
 
 #[derive(Clone)]

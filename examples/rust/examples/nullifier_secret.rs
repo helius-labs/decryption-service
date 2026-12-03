@@ -1,4 +1,4 @@
-//! A spend that has not opened notes fetches the nullifier secret once.
+//! A spend that has not opened UTXOs fetches the nullifier secret once.
 
 use decryption_service_rust_example::{local_client, owner};
 

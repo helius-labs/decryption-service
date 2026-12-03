@@ -1,7 +1,7 @@
 export const API_VERSION = 1;
 
 /** One SPR indexer page. An empty page fits in the encrypted body cap. */
-export const NOTES_PER_SIGNATURE = 1000;
+export const UTXOS_PER_SIGNATURE = 1000;
 /** Photon's body cap, and the SPR SDK indexer client's. Pinned by `wire/fixtures/page-limit.json`. */
 export const MAX_ENCRYPTED_REQUEST_BYTES = 10 * 1024 * 1024;
 export const MAX_ENCRYPTED_RESPONSE_BYTES = MAX_ENCRYPTED_REQUEST_BYTES;
