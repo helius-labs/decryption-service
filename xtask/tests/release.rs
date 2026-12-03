@@ -4,8 +4,9 @@ use std::fs;
 
 use clap::Parser;
 
+use crate::cli::Cli;
+use crate::config::{network_config, HostedOperator, NetworkConfig, ReleaseConfig};
 use crate::tools::Credentials;
-use crate::{network_config, Cli, HostedOperator, ReleaseConfig};
 use spr_decryption_wire::types::Network;
 
 #[test]
@@ -466,7 +467,7 @@ fn hosted_operator_config_validates_thresholds_and_resolves_selectors() {
 
     let mut mainnet_low_threshold: ReleaseConfig =
         serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
-    let mut mainnet_cfg: crate::NetworkConfig =
+    let mut mainnet_cfg: NetworkConfig =
         serde_json::from_str(include_str!("../../decryption-service/deploy/release.json"))
             .map(|c: ReleaseConfig| c.networks.devnet)
             .unwrap();

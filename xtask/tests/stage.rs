@@ -5,11 +5,11 @@ use std::io::Cursor;
 use serde_json::json;
 use spr_decryption_wire::types::Network;
 
-use crate::policy::DeploymentSummary;
-use crate::stage::{
+use crate::deploy::{
     check_candidate_nonce, confirm_operator_approval, format_review_diff, image_digest,
     is_retryable_tvc_error, normalize_deployment_image, parse_deployment_ready,
     parse_manifest_approval_outcome, parse_repo_digest, provenance_command, rollback_hint,
+    DeploymentSummary,
 };
 
 #[test]

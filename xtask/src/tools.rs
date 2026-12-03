@@ -11,7 +11,7 @@ use toml_edit::DocumentMut;
 use wait_timeout::ChildExt;
 use zeroize::Zeroizing;
 
-use crate::read_json;
+use crate::config::read_json;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CHECK_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;

@@ -11,14 +11,15 @@ use spr_decryption_wire::release::{
 };
 use spr_decryption_wire::types::{ManifestSetMember, ManifestSetPolicy, Network};
 
+use crate::cli::PolicySignArgs;
+use crate::config::{read_json, write_json, ReleaseConfig, ReleaseContext};
+use crate::deploy::{expected_pivot_args, Approved, TurnkeyDeployment};
 use crate::policy::{
     assemble_signed_policy, build_policy_proposal, check_policy_accepts_deployment, devnet_sign,
-    load_policy_file, sign_command, sign_policy_proposal, verify_policy_document, Approved,
-    AssembleInput, DevnetReleasePin, ExpiryTier, PolicyProposalInput, PolicySignatureFragment,
-    TurnkeyDeployment, VerifyPolicyInput, DAY_MS,
+    load_policy_file, sign_command, sign_policy_proposal, verify_policy_document, AssembleInput,
+    DevnetReleasePin, ExpiryTier, PolicyProposalInput, PolicySignatureFragment, VerifyPolicyInput,
+    DAY_MS,
 };
-use crate::stage::expected_pivot_args;
-use crate::{write_json, PolicySignArgs, ReleaseConfig, ReleaseContext};
 
 fn pinned_manifest_set() -> ManifestSetPolicy {
     let key = |seed: u8| {
@@ -619,7 +620,7 @@ fn offline_policy_sign_command_and_policy_file_loaders_work_end_to_end() {
             out: Some(sig_path.clone()),
         })
         .unwrap();
-        fragments.push(crate::read_json::<PolicySignatureFragment>(&sig_path).unwrap());
+        fragments.push(read_json::<PolicySignatureFragment>(&sig_path).unwrap());
     }
 
     let signed = assemble_signed_policy(AssembleInput {
