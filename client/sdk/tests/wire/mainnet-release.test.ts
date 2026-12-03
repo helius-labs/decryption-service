@@ -4,12 +4,12 @@ import { p256 } from "@noble/curves/p256";
 import { describe, expect, it } from "vitest";
 
 import { policySigningDigest, verifySignedReleasePolicy } from "../../src/attestation/release-policy.js";
-import { signP256Prehash } from "../../src/crypto/p256.js";
 import { MAX_ENCRYPTED_REQUEST_BYTES } from "../../src/wire/constants.js";
-import { encodeLowerHex } from "../../src/wire/hex.js";
-import { bindMainnetRelease, releaseForConnection, type MainnetTrust } from "../../src/wire/releases.js";
-import type { ReleasePolicy, SignedReleasePolicy } from "../../src/wire/types.js";
+import { encodeLowerHex } from "../../src/wire/encoding.js";
+import type { ReleasePolicy, SignedReleasePolicy } from "../../src/wire/protocol.js";
+import { bindMainnetRelease, connectionTrust, type MainnetTrust } from "../../src/wire/releases.js";
 import { fixtureManifestSet } from "../support/manifest-set.js";
+import { signP256Prehash } from "../support/p256.js";
 
 const now = 1_800_000_000_000n;
 const secrets = [new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)];
@@ -84,6 +84,6 @@ describe("mainnet pins", () => {
     const supplied = { releasePolicy: signed(), releaseAuthorities: trust.releaseAuthorities };
     expect(() => bindMainnetRelease(supplied.releasePolicy, null)).toThrow(/ReleaseNotPinned/);
     // An untrusted bundle alone can never establish the independently compiled trust anchors.
-    expect(() => releaseForConnection("mainnet", supplied)).toThrow();
+    expect(() => connectionTrust("mainnet", supplied)).toThrow();
   });
 });

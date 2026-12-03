@@ -1,6 +1,5 @@
 // Native Node ESM smoke test against the built `dist/` bundle (no Vitest, Vite, or tsx).
-// Catches CJS/ESM interop regressions (such as `@turnkey/crypto`'s `cbor-js` default import)
-// that Vitest's bundler transform can mask.
+// Catches CJS/ESM interop regressions that Vitest's bundler transform can mask.
 /* global Headers, Response, TextEncoder */
 
 import assert from "node:assert/strict";
@@ -15,7 +14,6 @@ import {
   DecryptionServiceError,
   defaultPolicyUrl,
 } from "../../dist/index.js";
-import { verifyLiveReplica } from "../../dist/release.js";
 import { decodeLowerHex, encodeLowerHex } from "../../dist/wire.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -26,12 +24,11 @@ const PIN_NOW_MS = () => BigInt(DEVNET_PIN.releasePolicy.policy.validFromMs) + 1
 const OWNER = address("11111111111111111111111111111111");
 
 assert.equal(typeof createDecryptionService, "function");
-assert.equal(typeof verifyLiveReplica, "function");
 assert.equal(typeof decodeLowerHex, "function");
 assert.equal(typeof encodeLowerHex, "function");
 
-// 1. Default devnet client uses the bundled pin statically, runs `@turnkey/crypto`'s
-//    `quorumKeyEncrypt` cleanly under native Node ESM, and does not hit CloudFront.
+// 1. Default devnet client uses the bundled pin statically, encrypts with our QOS
+//    envelope cleanly under native Node ESM, and does not hit CloudFront.
 const staticCalls = [];
 const staticClient = createDecryptionService({
   network: "devnet",
@@ -87,40 +84,6 @@ assert.deepEqual(cdnCalls, [
   `GET ${defaultPolicyUrl("devnet").href}`,
   "POST https://gate.example/v1/decryption/operations",
 ]);
-
-// 3. `verifyLiveReplica` from `dist/release.js` loads and validates inputs natively in ESM.
-await assert.rejects(
-  () =>
-    verifyLiveReplica({
-      endpoint: new URL("https://enclave.example"),
-      info: {
-        version: 1,
-        network: "devnet",
-        security_domain_id: "00".repeat(32),
-        release_id: "0123456789ab",
-        manifest_digest: "11".repeat(32),
-        executable_digest: "22".repeat(32),
-        quorum_key_id: "q",
-        quorum_key_epoch: "1",
-        quorum_public_key: DEVNET_PIN.releasePolicy.policy.quorumPublicKey,
-        supported_operations: ["ServicePublicKeys", "ServiceDecrypt"],
-        max_encrypted_request_bytes: "1024",
-        max_encrypted_response_bytes: "1024",
-        proof_type: "spr.decryption_service.v1",
-      },
-      approved: {
-        manifestDigest: "11".repeat(32),
-        executableDigest: "22".repeat(32),
-        quorumPublicKey: DEVNET_PIN.releasePolicy.policy.quorumPublicKey,
-      },
-      qosIdentityPcrs: DEVNET_PIN.releasePolicy.policy.allowedQosIdentityPcrs[0],
-      turnkeyTrustRootId: "wrong-root",
-      async bootProof() {
-        throw new Error("unreachable");
-      },
-    }),
-  (error) => error instanceof DecryptionServiceError && error.code === "ReleasePolicyInvalid",
-);
 
 // Keep TextEncoder/Uint8Array verified under native Node ESM as well.
 assert.equal(encodeLowerHex(new TextEncoder().encode("ok")), "6f6b");

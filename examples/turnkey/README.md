@@ -30,7 +30,3 @@ The signer uses Turnkey raw Ed25519 signing for off-chain approvals and
 Turnkey Solana transaction signing for on-chain transactions. It verifies
 each signature against the expected account and bytes. The derivation
 signature used for the local shielded wallet is key material.
-
-## Localnet
-
-`just headless-e2e` runs the same deposit, claim, and sweep with local signers. It needs a sibling `zolana` checkout. The [CI workflow](../../.github/workflows/headless-local-e2e.yml) lists the toolchain.

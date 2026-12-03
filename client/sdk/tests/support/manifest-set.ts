@@ -1,4 +1,4 @@
-import type { ManifestSetPolicy } from "../../src/wire/types.js";
+import type { ManifestSetPolicy } from "../../src/wire/protocol.js";
 
 /** Uncompressed P-256 generator, twice: the encrypt half and the signing half. */
 const GENERATOR =

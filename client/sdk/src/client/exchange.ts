@@ -7,28 +7,22 @@ import {
   type MessagePartialSigner,
 } from "@solana/kit";
 
-import type { ConnectedTvcRuntime } from "../connection/connect.js";
-import {
-  checkSignedRequestSize,
-  requireCurrentReleasePolicy,
-  sealedExchange,
-} from "../connection/operations.js";
-import { awaitWithSignal } from "../connection/request.js";
+import { awaitWithSignal } from "../connection/http.js";
+import { checkSignedRequestSize, sealedExchange } from "../connection/operations.js";
+import type { DecryptionServiceSession, ServiceTarget } from "../connection/session.js";
 import { API_VERSION, ED25519_SIGNATURE_LEN, SHA256_LEN } from "../wire/constants.js";
+import { decodeDecimalU64, encodeLowerHex, parseStrictJson } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
-import { encodeLowerHex } from "../wire/hex.js";
-import { parseStrictJson } from "../wire/json.js";
-import type { DecryptItem } from "../wire/types.js";
-import { decodeDecimalU64 } from "../wire/decimal.js";
 import {
   acceptViewGrantWindow,
   decryptMessage,
   serviceRequestDigest,
+  type DecryptItem,
   type ServiceOperation,
   type ServiceRequest,
   type ServiceResult,
   type ViewGrant,
-} from "../wire/decryption.js";
+} from "../wire/protocol.js";
 
 const EMPTY_SIGNATURE = "00".repeat(ED25519_SIGNATURE_LEN);
 const OPERATION_KINDS = { PublicKeys: "ServicePublicKeys", Decrypt: "ServiceDecrypt" } as const;
@@ -78,7 +72,7 @@ export function validateGrantIdentity(grant: ViewGrant, signerAddress: string): 
 export function validateGrantForTarget(
   grant: ViewGrant,
   signerAddress: string,
-  target: ConnectedTvcRuntime["target"],
+  target: ServiceTarget,
   nowMs: bigint,
 ): void {
   validateGrantIdentity(grant, signerAddress);
@@ -100,17 +94,17 @@ export function validateGrantForTarget(
 
 /** Check the pin's window and build the response key before the owner signs a batch. */
 export async function executeServiceCall<T extends ServiceCall>(
-  context: ConnectedTvcRuntime,
+  session: DecryptionServiceSession,
   call: T,
   signal: AbortSignal,
 ): Promise<ServiceCallResult<T>> {
-  const { target } = context;
   signal.throwIfAborted();
-  requireCurrentReleasePolicy(context, context.nowMs());
+  const target = await session.currentTarget(signal);
+  session.requirePolicyWindow(session.nowMs());
   const responseSecret = p256.utils.randomPrivateKey();
   try {
     if (call.type === "Decrypt" && call.grant) {
-      validateGrantForTarget(call.grant, call.owner.address, target, context.nowMs());
+      validateGrantForTarget(call.grant, call.owner.address, target, session.nowMs());
     }
     const { owner, operation } = call.type === "Decrypt"
       ? {
@@ -133,7 +127,7 @@ export async function executeServiceCall<T extends ServiceCall>(
       operation,
     };
     const requestDigest = serviceRequestDigest(request);
-    checkSignedRequestSize(context, request);
+    checkSignedRequestSize(target, request);
     if (owner) {
       const message = decryptMessage(
         new Uint8Array(addressEncoder.encode(operation.signer)),
@@ -145,13 +139,18 @@ export async function executeServiceCall<T extends ServiceCall>(
       request = { ...request, operation: { ...operation, signature: encodeLowerHex(signature) } };
     }
 
-    requireCurrentReleasePolicy(context, context.nowMs());
-    const plaintext = await sealedExchange(context, {
-      request,
-      requestDigest,
-      responseSecret,
-      operation: OPERATION_KINDS[call.type],
-    }, signal);
+    session.requirePolicyWindow(session.nowMs());
+    const plaintext = await sealedExchange(
+      session,
+      target,
+      {
+        request,
+        requestDigest,
+        responseSecret,
+        operation: OPERATION_KINDS[call.type],
+      },
+      signal,
+    );
     const result = parseStrictJson<ServiceResult>(plaintext, RESULT_KEYS[call.type]);
     if (result.type !== call.type) throw new DecryptionServiceError("ReleaseBindingMismatch");
     return result as ServiceCallResult<T>;

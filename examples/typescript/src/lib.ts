@@ -1,20 +1,37 @@
+import { readFileSync } from "node:fs";
+
 import { ViewingKey, type DecryptRequest } from "@heliuslabs/spr";
 import { randomSalt, type X25519PublicKey } from "@heliuslabs/spr/keypair";
 import { generateKeyPairSigner, type KeyPairSigner } from "@solana/kit";
-import type { DecryptionService } from "@heliuslabs/spr-decryption-service";
-import { createLocalDecryptionService } from "@heliuslabs/spr-decryption-service/testing";
+import {
+  createDecryptionService,
+  type DecryptionService,
+  type DecryptionServiceConfig,
+} from "@heliuslabs/spr-decryption-service";
 
-export function endpoint(): URL {
-  const value = process.env["DECRYPTION_SERVICE_LOCAL_ENDPOINT"];
-  if (value === undefined) {
-    console.error("Set DECRYPTION_SERVICE_LOCAL_ENDPOINT to the loopback enclave.");
+function required(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value === "") {
+    console.error(`Set ${name}`);
     process.exit(1);
   }
-  return new URL(value);
+  return value;
 }
 
-export function localService(): DecryptionService {
-  return createLocalDecryptionService({ network: "devnet", endpoint: endpoint() });
+export function hostedService(): DecryptionService {
+  const apiKey = process.env["HELIUS_API_KEY"] ?? process.env["API_KEY"];
+  if (apiKey === undefined || apiKey === "") {
+    console.error("Set HELIUS_API_KEY or API_KEY");
+    process.exit(1);
+  }
+  return createDecryptionService({
+    network: "devnet",
+    endpoint: new URL(required("SPR_E2E_ENDPOINT")),
+    apiKey,
+    release: JSON.parse(readFileSync(required("SPR_E2E_RELEASE_PIN"), "utf8")) as NonNullable<
+      DecryptionServiceConfig["release"]
+    >,
+  });
 }
 
 export async function owner(): Promise<KeyPairSigner> {

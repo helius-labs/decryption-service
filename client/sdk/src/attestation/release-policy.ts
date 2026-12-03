@@ -6,21 +6,21 @@ import {
   MAX_IDENTIFIER_LEN,
   SHA384_LEN,
 } from "../wire/constants.js";
-import { canonicalizeJsonValue } from "../wire/jcs.js";
-import { releasePolicyDigest } from "../wire/digest.js";
-import { decodeDecimalU64 } from "../wire/decimal.js";
-import { decodeLowerHex } from "../wire/hex.js";
+import {
+  assertExactObjectKeys,
+  canonicalizeJsonValue,
+  decodeDecimalU64,
+  decodeLowerHex,
+} from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
-import { assertExactObjectKeys } from "../wire/json.js";
-import type {
-  Network,
-  PinnedReleaseAuthorities,
-  QosIdentityPcrs,
-  ReleasePolicy,
-  ServiceInfo,
-  SignedReleasePolicy,
-} from "../wire/types.js";
-import { SERVICE_PROOF_TYPE } from "../wire/decryption.js";
+import {
+  releasePolicyDigest,
+  type Network,
+  type PinnedReleaseAuthorities,
+  type QosIdentityPcrs,
+  type ReleasePolicy,
+  type SignedReleasePolicy,
+} from "../wire/protocol.js";
 import { verifyP256Prehash } from "../crypto/p256.js";
 import { parseQosP256Public } from "../crypto/qos.js";
 
@@ -194,54 +194,6 @@ export function allowedPcrsAreValid(pcrs: readonly QosIdentityPcrs[] | undefined
     }
   }
   return true;
-}
-
-/**
- * Binds every security field of `/v1/info` to a policy that has already
- * verified for the client's network, so discovery must name that network too.
- */
-export function bindDiscoveryToPolicy(
-  info: ServiceInfo,
-  signed: SignedReleasePolicy,
-): void {
-  const policy = signed.policy;
-  if (info.network !== policy.network) {
-    throw new DecryptionServiceError("NetworkMismatch");
-  }
-  if (info.version !== API_VERSION) {
-    throw new DecryptionServiceError("UnsupportedVersion");
-  }
-  if (info.proof_type !== SERVICE_PROOF_TYPE) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
-  }
-  if (info.security_domain_id !== policy.securityDomainId) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
-  }
-  if (info.quorum_key_id !== policy.quorumKeyId) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
-  }
-  if (info.quorum_key_epoch !== policy.quorumKeyEpoch) {
-    throw new DecryptionServiceError("QuorumKeyEpochMismatch");
-  }
-  if (info.quorum_public_key !== policy.quorumPublicKey) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
-  }
-  if (
-    info.supported_operations.length !== policy.allowedOperations.length ||
-    info.supported_operations.some(
-      (operation, index) => operation !== policy.allowedOperations[index],
-    )
-  ) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
-  }
-  if (
-    decodeDecimalU64(info.max_encrypted_request_bytes) !==
-      BigInt(policy.maxEncryptedRequestBytes) ||
-    decodeDecimalU64(info.max_encrypted_response_bytes) !==
-      BigInt(policy.maxEncryptedResponseBytes)
-  ) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
-  }
 }
 
 /** Namespace, threshold, and member keys on the pin. */

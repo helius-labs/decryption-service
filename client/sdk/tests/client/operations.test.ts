@@ -7,13 +7,12 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 import { policySigningDigest } from "../../src/attestation/release-policy.js";
 import { createDecryptionService } from "../../src/client/decryption.js";
-import { signP256Message, signP256Prehash } from "../../src/crypto/p256.js";
 import { qosDecrypt } from "../../src/crypto/qos.js";
 import { MAX_ENCRYPTED_REQUEST_BYTES, TVC_APP_PROOF_SCHEME } from "../../src/wire/constants.js";
-import { canonicalizeJsonValue } from "../../src/wire/jcs.js";
-import { decodeLowerHex, encodeLowerHex } from "../../src/wire/hex.js";
+import { canonicalizeJsonValue, decodeLowerHex, encodeLowerHex } from "../../src/wire/encoding.js";
+import type { ReleasePolicy } from "../../src/wire/protocol.js";
 import type { ReleaseTrust } from "../../src/wire/releases.js";
-import type { ReleasePolicy } from "../../src/wire/types.js";
+import { signP256Message, signP256Prehash } from "../support/p256.js";
 import { fixtureManifestSet } from "../support/manifest-set.js";
 
 const verifyBootProofMock = vi.hoisted(() => vi.fn());
@@ -77,23 +76,12 @@ function fixture() {
       keys: [{ keyId: "authority", publicKey: encodeLowerHex(p256.getPublicKey(authoritySecret, false)) }],
     },
   };
-  const sessionBoot = { ephemeralPublicKeyHex: ephemeralPublicKey, awsAttestationDocB64: "session-proof" };
-  const operationBoot = { ephemeralPublicKeyHex: ephemeralPublicKey, awsAttestationDocB64: "operation-proof" };
-  function ping(encryptedChallenge: string) {
-    const challengePayload = new TextDecoder().decode(
-      qosDecrypt(quorumEncryptionSecret, decodeLowerHex(encryptedChallenge)),
-    );
-    return {
-      version: 1,
-      tvc_app_proof: {
-        scheme: TVC_APP_PROOF_SCHEME,
-        public_key: ephemeralPublicKey,
-        proof_payload: challengePayload,
-        signature: encodeLowerHex(signP256Message(ephemeralSigningSecret, new TextEncoder().encode(challengePayload))),
-      },
-    };
-  }
-  return { release, sessionBoot, operationBoot, quorumEncryptionSecret, ephemeralPublicKey, ephemeralSigningSecret, ping };
+  const operationBoot = {
+    ephemeralPublicKeyHex: ephemeralPublicKey,
+    awsAttestationDocB64: "operation-proof",
+    qosManifestEnvelopeB64: "unused",
+  };
+  return { release, operationBoot, quorumEncryptionSecret, ephemeralPublicKey, ephemeralSigningSecret };
 }
 
 beforeEach(() => {

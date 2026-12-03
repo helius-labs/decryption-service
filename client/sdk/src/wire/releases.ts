@@ -3,9 +3,9 @@ import mainnet from "../../releases/mainnet.json";
 import mainnetTrust from "../../trust/mainnet.json";
 import { allowedPcrsAreValid } from "../attestation/release-policy.js";
 import { MAX_SAFE_INTEGER_BIGINT, MIN_MAINNET_THRESHOLD } from "./constants.js";
-import { decodeDecimalU64 } from "./decimal.js";
+import { decodeDecimalU64 } from "./encoding.js";
 import { DecryptionServiceError } from "./error.js";
-import type { Network, PinnedReleaseAuthorities, SignedReleasePolicy } from "./types.js";
+import type { Network, PinnedReleaseAuthorities, SignedReleasePolicy } from "./protocol.js";
 
 /** The signed release policy and its pinned release authorities. */
 export type ReleaseTrust = {
@@ -67,14 +67,6 @@ export const DECRYPTION_SERVICE_RELEASES = pinnedReleases({
     ? structuredClone({ releasePolicy: deployedMainnet, releaseAuthorities: pinnedMainnetTrust.releaseAuthorities })
     : null,
 });
-
-/** A caller can supply a new mainnet policy; the SDK supplies its independently pinned anchors. */
-export function releaseForConnection(network: Network, supplied?: ReleaseTrust): ReleaseTrust {
-  if (network === "devnet") return supplied ?? releaseFor(network);
-  const policy = supplied?.releasePolicy ?? deployedMainnet;
-  if (!policy) throw new DecryptionServiceError("ReleaseNotPinned", "mainnet policy is unavailable");
-  return bindMainnetRelease(policy, pinnedMainnetTrust);
-}
 
 /**
  * Resolves initial trust anchors for a connection that may also fetch dynamic policies from `policyUrl`.

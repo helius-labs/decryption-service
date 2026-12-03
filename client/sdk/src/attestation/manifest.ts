@@ -7,18 +7,54 @@ import {
   SEC1_UNCOMPRESSED_LEN,
   SHA384_LEN,
 } from "../wire/constants.js";
-import { decodeLowerHex, encodeLowerHex } from "../wire/hex.js";
-import { decodeDecimalU64 } from "../wire/decimal.js";
+import { decodeDecimalU64, decodeLowerHex, encodeLowerHex, parseStrictJson } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
-import { parseStrictJson } from "../wire/json.js";
-import type { ManifestSetPolicy, ReleasePolicy } from "../wire/types.js";
+import type { ManifestSetPolicy, ReleasePolicy } from "../wire/protocol.js";
 import { parseUncompressedSec1 } from "../crypto/p256.js";
 import { decodeBase64, type QosIdentityPcrs } from "./boot-proof.js";
-import { qosJsonHash } from "./qos-json.js";
-import type { TurnkeyBootProofWire } from "./turnkey.js";
+import type { BootProofWire } from "./turnkey.js";
 
 const td = new TextDecoder("utf-8", { fatal: true });
+const te = new TextEncoder();
 const IDENTITY_PCR_INDICES = [0, 1, 2, 3] as const;
+
+/**
+ * QOS canonical JSON. Integer numbers become decimal strings, null object
+ * fields are omitted, and object keys sort by UTF-16 code units.
+ */
+export function canonicalizeQosJson(value: unknown): string {
+  return qosJson(value);
+}
+
+export function qosJsonHash(value: unknown): Uint8Array {
+  return sha256(te.encode(canonicalizeQosJson(value)));
+}
+
+function qosJsonString(value: string): string {
+  if (/[\uD800-\uDFFF]/u.test(value)) throw new DecryptionServiceError("BootProofUnverified");
+  return JSON.stringify(value);
+}
+
+function qosJson(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new DecryptionServiceError("BootProofUnverified");
+    return JSON.stringify(String(value));
+  }
+  if (typeof value === "string") return qosJsonString(value);
+  if (Array.isArray(value)) {
+    return `[${value.map(qosJson).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record)
+      .filter((key) => record[key] !== null && record[key] !== undefined)
+      .sort();
+    return `{${keys.map((key) => `${qosJsonString(key)}:${qosJson(record[key])}`).join(",")}}`;
+  }
+  throw new DecryptionServiceError("BootProofUnverified");
+}
 
 export type ApprovedManifest = {
   readonly manifestSha256: string;
@@ -32,7 +68,7 @@ export type ApprovedManifest = {
  * attestation PCRs never mix across entries.
  */
 export function approvedManifest(
-  bootProof: TurnkeyBootProofWire,
+  bootProof: BootProofWire,
   policy: ReleasePolicy,
 ): ApprovedManifest {
   try {
@@ -43,19 +79,8 @@ export function approvedManifest(
   }
 }
 
-/**
- * Hash of the Boot Proof manifest when the pinned manifest set approved it.
- * The set, the Quorum key, the namespace, and allowed PCR0–3 tuples come from the policy.
- */
-export function approvedManifestSha256(
-  bootProof: TurnkeyBootProofWire,
-  policy: ReleasePolicy,
-): string {
-  return approvedManifest(bootProof, policy).manifestSha256;
-}
-
 function approvedDigest(
-  bootProof: TurnkeyBootProofWire,
+  bootProof: BootProofWire,
   policy: ReleasePolicy,
 ): { digest: Uint8Array; matchedPcrs: QosIdentityPcrs } {
   const envelope = parseStrictJson<unknown>(td.decode(decodeBase64(bootProof.qosManifestEnvelopeB64)));

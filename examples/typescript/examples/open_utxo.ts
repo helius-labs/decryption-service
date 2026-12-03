@@ -1,6 +1,6 @@
-import { localService, owner, sameBytes, utxoFor } from "../src/lib.js";
+import { hostedService, owner, sameBytes, utxoFor } from "../src/lib.js";
 
-const service = localService();
+const service = hostedService();
 const keys = await service.keys(await owner());
 try {
   const plaintext = new TextEncoder().encode("ten usdc");

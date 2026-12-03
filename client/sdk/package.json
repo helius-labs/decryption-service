@@ -28,14 +28,6 @@
       "types": "./dist/wire.d.ts",
       "import": "./dist/wire.js"
     },
-    "./release": {
-      "types": "./dist/release.d.ts",
-      "import": "./dist/release.js"
-    },
-    "./testing": {
-      "types": "./dist/testing.d.ts",
-      "import": "./dist/testing.js"
-    },
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -52,12 +44,12 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@humanwhocodes/momoa": "3.3.13",
     "@noble/ciphers": "1.2.1",
     "@noble/curves": "1.8.1",
     "@noble/hashes": "1.7.1",
     "@peculiar/x509": "1.12.3",
-    "@turnkey/crypto": "2.11.3",
-    "@turnkey/sdk-types": "1.5.1"
+    "cborg": "7.0.0"
   },
   "peerDependencies": {
     "@heliuslabs/spr": "^0.9.0-alpha",

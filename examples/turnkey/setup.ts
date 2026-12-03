@@ -1,12 +1,9 @@
 import "dotenv/config";
 
-import { readFile } from "node:fs/promises";
 import {
   assertIsFullySignedTransaction,
   assertIsTransactionWithinSizeLimit,
-  createKeyPairSignerFromBytes,
   createSignableMessage,
-  generateKeyPairSigner,
   getAddressEncoder,
   getSignatureFromTransaction,
   sendTransactionWithoutConfirmingFactory,
@@ -28,7 +25,6 @@ import { NullifierKeyProofAuthority, SignedTeePolicy } from "@heliuslabs/spr/cli
 import { ed25519DerivationMessage } from "@heliuslabs/spr/keypair";
 import type { AssetBalance } from "@heliuslabs/spr/transaction";
 import { createDecryptionService, type DecryptionServiceKeys, type Network } from "@heliuslabs/spr-decryption-service";
-import { createLocalDecryptionService } from "@heliuslabs/spr-decryption-service/testing";
 
 import { turnkeyClient, turnkeySigner, type OwnerSigner } from "./turnkey.js";
 
@@ -42,10 +38,6 @@ function env(name: string): string {
 }
 
 const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
-const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
-function loopback(url: string | URL | undefined): boolean {
-  return url !== undefined && ["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname);
-}
 
 function heliusUrl(network: Network, path: string): string {
   const url = new URL(path, `https://${network}.helius-rpc.com`);
@@ -54,43 +46,27 @@ function heliusUrl(network: Network, path: string): string {
 }
 
 function clientConfig(network: Network): SprClientConfig {
-  const proverUrl = process.env["ZOLANA_PROVER_URL"]?.trim() || heliusUrl(network, "/v1/spr");
-  const localProver = loopback(proverUrl);
   return {
     solanaRpcUrl: process.env["ZOLANA_ENDPOINT"]?.trim() || heliusUrl(network, "/"),
     indexerUrl: process.env["ZOLANA_INDEXER_URL"]?.trim() || heliusUrl(network, "/v1/spr"),
-    proverUrl,
-    ...(localProver ? {} : { proverTee: SignedTeePolicy.forNetwork(network) }),
+    proverUrl: process.env["ZOLANA_PROVER_URL"]?.trim() || heliusUrl(network, "/v1/spr"),
+    proverTee: SignedTeePolicy.forNetwork(network),
     proofDataSource: "client",
   };
 }
 
 export async function setup() {
   const network = process.env["SPR_NETWORK"]?.trim() || "devnet";
-  if (network !== "devnet") throw new Error("the example is limited to devnet and localnet");
-  const localEndpoint = process.env["DECRYPTION_SERVICE_LOCAL_ENDPOINT"]?.trim();
-  if (!localEndpoint && process.env["EXAMPLE_ACCEPT_PUBLIC_RECIPIENT"] !== "1") {
+  if (network !== "devnet") throw new Error("the example is limited to devnet");
+  if (process.env["EXAMPLE_ACCEPT_PUBLIC_RECIPIENT"] !== "1") {
     throw new Error("this flow publishes the recipient's Solana owner tag. Set EXAMPLE_ACCEPT_PUBLIC_RECIPIENT=1 to proceed");
   }
   const config = clientConfig(network);
-  if (localEndpoint && !loopback(config.solanaRpcUrl)) {
-    throw new Error("the local example requires loopback RPC");
-  }
   await initializePoseidon();
   const zolana = await createSprClient(config);
   const genesis = await zolana.solanaRpc.getGenesisHash().send();
-  if (genesis === MAINNET_GENESIS || (!localEndpoint && genesis !== DEVNET_GENESIS)) {
-    throw new Error("the example requires a Solana devnet or localnet RPC");
-  }
-  if (localEndpoint) {
-    const secret = JSON.parse(await readFile(env("TVC_SOLANA_KEYPAIR_PATH"), "utf8")) as number[];
-    const sender = await createKeyPairSignerFromBytes(new Uint8Array(secret));
-    return {
-      zolana,
-      sender,
-      recipient: await generateKeyPairSigner(),
-      service: createLocalDecryptionService({ network, endpoint: new URL(localEndpoint) }),
-    };
+  if (genesis !== DEVNET_GENESIS) {
+    throw new Error("the example requires a Solana devnet RPC");
   }
 
   const signer = turnkeySigner(

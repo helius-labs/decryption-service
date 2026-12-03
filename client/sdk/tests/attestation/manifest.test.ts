@@ -6,12 +6,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { sha256 } from "@noble/hashes/sha256";
 
-import { approvedManifest, approvedManifestSha256 } from "../../src/attestation/manifest.js";
-import { qosJsonHash } from "../../src/attestation/qos-json.js";
-import type { TurnkeyBootProofWire } from "../../src/attestation/turnkey.js";
+import { approvedManifest } from "../../src/attestation/manifest.js";
+import { qosJsonHash } from "../../src/attestation/manifest.js";
+import type { BootProofWire } from "../../src/attestation/turnkey.js";
 import type { QosIdentityPcrs } from "../../src/attestation/boot-proof.js";
-import type { ReleasePolicy } from "../../src/wire/types.js";
-import { encodeLowerHex } from "../../src/wire/hex.js";
+import { encodeLowerHex } from "../../src/wire/encoding.js";
+import type { ReleasePolicy } from "../../src/wire/protocol.js";
 
 const FIXTURE = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -68,10 +68,12 @@ function pcrsFor(envelope: Envelope): QosIdentityPcrs {
   return { 0: enclave.pcr0, 1: enclave.pcr1, 2: enclave.pcr2, 3: enclave.pcr3 };
 }
 
-function boot(envelope: unknown): TurnkeyBootProofWire {
+function boot(envelope: unknown): BootProofWire {
   return {
+    awsAttestationDocB64: "",
+    ephemeralPublicKeyHex: "",
     qosManifestEnvelopeB64: Buffer.from(JSON.stringify(envelope)).toString("base64"),
-  } as TurnkeyBootProofWire;
+  };
 }
 
 describe("QOS canonical JSON", () => {
@@ -103,7 +105,6 @@ describe("approved manifest", () => {
 
   it("accepts the fixture envelope the manifest set signed", () => {
     expect(encodeLowerHex(qosJsonHash(envelope.manifest))).toBe(MANIFEST_SHA256);
-    expect(approvedManifestSha256(boot(envelope), policy)).toBe(MANIFEST_SHA256);
     expect(approvedManifest(boot(envelope), policy)).toEqual({
       manifestSha256: MANIFEST_SHA256,
       matchedPcrs: pcrs,
@@ -142,13 +143,13 @@ describe("approved manifest", () => {
   it("rejects a mutated manifest, a missing signature, a foreign set, debug mode, and non-empty env", () => {
     const mutated = structuredClone(envelope);
     mutated.manifest.namespace.name = "other-namespace";
-    expect(() => approvedManifestSha256(boot(mutated), policy)).toThrow(
+    expect(() => approvedManifest(boot(mutated), policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
     const missing = structuredClone(envelope);
     missing.manifestSetApprovals = [];
-    expect(() => approvedManifestSha256(boot(missing), policy)).toThrow(
+    expect(() => approvedManifest(boot(missing), policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
@@ -157,41 +158,45 @@ describe("approved manifest", () => {
       ...foreign.manifestSet,
       members: foreign.manifestSet.members.map((member) => ({ ...member, alias: "someone-else" })),
     };
-    expect(() => approvedManifestSha256(boot(envelope), foreign)).toThrow(
+    expect(() => approvedManifest(boot(envelope), foreign)).toThrow(
       "BootProofUnverified: manifest",
     );
 
     const wrongVersion = structuredClone(envelope);
     wrongVersion.manifest.version = "v1";
-    expect(() => approvedManifestSha256(boot(wrongVersion), policy)).toThrow(
+    expect(() => approvedManifest(boot(wrongVersion), policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
     const debug = structuredClone(envelope);
     debug.manifest.pivot.debugMode = true;
-    expect(() => approvedManifestSha256(boot(debug), policy)).toThrow(
+    expect(() => approvedManifest(boot(debug), policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
     const withEnv = structuredClone(envelope);
     withEnv.manifest.pivot.env = { FOO: "bar" };
-    expect(() => approvedManifestSha256(boot(withEnv), policy)).toThrow(
+    expect(() => approvedManifest(boot(withEnv), policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
     const rawJson = JSON.stringify(envelope);
     const duplicateKeyJson = rawJson.replace('"version":"v2"', '"version":"v2","version":"v2"');
-    const duplicateBoot = {
+    const duplicateBoot: BootProofWire = {
+      awsAttestationDocB64: "",
+      ephemeralPublicKeyHex: "",
       qosManifestEnvelopeB64: Buffer.from(duplicateKeyJson).toString("base64"),
-    } as TurnkeyBootProofWire;
-    expect(() => approvedManifestSha256(duplicateBoot, policy)).toThrow(
+    };
+    expect(() => approvedManifest(duplicateBoot, policy)).toThrow(
       "BootProofUnverified: manifest",
     );
 
-    const invalidUtf8Boot = {
+    const invalidUtf8Boot: BootProofWire = {
+      awsAttestationDocB64: "",
+      ephemeralPublicKeyHex: "",
       qosManifestEnvelopeB64: Buffer.from([0xff, 0xfe, 0xfd]).toString("base64"),
-    } as TurnkeyBootProofWire;
-    expect(() => approvedManifestSha256(invalidUtf8Boot, policy)).toThrow(
+    };
+    expect(() => approvedManifest(invalidUtf8Boot, policy)).toThrow(
       "BootProofUnverified: manifest",
     );
   });

@@ -2,14 +2,14 @@
 
 import { describe, expect, it } from "vitest";
 
-import { encodeLowerHex } from "../../src/wire/hex.js";
+import { encodeLowerHex } from "../../src/wire/encoding.js";
 import {
   acceptViewGrantWindow,
   decryptMessage,
   MAX_VIEW_GRANT_MS,
   serviceRequestDigest,
   type ServiceRequest,
-} from "../../src/wire/decryption.js";
+} from "../../src/wire/protocol.js";
 
 // The same request and vectors as `wire/tests/unit/decryption_request_binding.rs`.
 const request: ServiceRequest = {

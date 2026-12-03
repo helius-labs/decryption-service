@@ -7,7 +7,12 @@ import {
   SHA256_LEN,
   SHA384_LEN,
 } from "../wire/constants.js";
-import { bytesEqual, decodeLowerHex, encodeLowerHex } from "../wire/hex.js";
+import {
+  bytesEqual,
+  canonicalizeJsonValue,
+  decodeLowerHex,
+  encodeLowerHex,
+} from "../wire/encoding.js";
 import {
   type CborValue,
   decodeAwsNitroAttestationCbor,
@@ -15,12 +20,12 @@ import {
 } from "./cbor.js";
 import {
   awsNitroRootValidityBoundsMs,
+  type BootProofWire,
   type CoseSign1,
-  type TurnkeyBootProofWire,
   verifyTurnkeyAwsAttestation,
 } from "./turnkey.js";
 
-import type { QosIdentityPcrs } from "../wire/types.js";
+import type { QosIdentityPcrs } from "../wire/protocol.js";
 export type { QosIdentityPcrs };
 
 const QOS_LIVE_MANIFEST_PCR_COMMITMENT_DOMAIN = "qos-live-manifest-pcr-commitment-v1";
@@ -34,7 +39,7 @@ const COSE_ALG_ES384 = -35;
 type VerifyBootProofInput = {
   /** Public key from a previously signature-checked App Proof. */
   ephemeralPublicKey: string;
-  bootProof: TurnkeyBootProofWire;
+  bootProof: BootProofWire;
   expectedManifestSha256: string;
   expectedPcrs: QosIdentityPcrs;
   /** Verifier clock. Rejects future attestations and validates the certificate chain now. */
@@ -123,15 +128,17 @@ export function computeQosLiveManifestCommitmentPcr(
     throw new DecryptionServiceError("BootProofUnverified");
   }
   const commitmentPreimage = new TextEncoder().encode(
-    `{"domain":"${QOS_LIVE_MANIFEST_PCR_COMMITMENT_DOMAIN}","ephemeralPublicKey":"${encodeLowerHex(
-      ephemeralPublicKey,
-    )}","manifestHash":"${encodeLowerHex(manifestDigest)}"}`,
+    canonicalizeJsonValue({
+      domain: QOS_LIVE_MANIFEST_PCR_COMMITMENT_DOMAIN,
+      ephemeralPublicKey: encodeLowerHex(ephemeralPublicKey),
+      manifestHash: encodeLowerHex(manifestDigest),
+    }),
   );
   const commitment = sha384(commitmentPreimage);
   return sha384.create().update(new Uint8Array(SHA384_LEN)).update(commitment).digest();
 }
 
-function decodeBootProof(bootProof: TurnkeyBootProofWire): DecodedBootProof {
+function decodeBootProof(bootProof: BootProofWire): DecodedBootProof {
   const decodedCose = decodeCbor(decodeBase64(bootProof.awsAttestationDocB64));
   if (!Array.isArray(decodedCose) || decodedCose.length !== COSE_SIGN1_LEN) {
     throw new DecryptionServiceError("BootProofUnverified");

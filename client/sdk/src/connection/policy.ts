@@ -5,31 +5,34 @@ import {
   DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
   MAX_RELEASE_POLICY_BYTES,
 } from "../wire/constants.js";
-import { decodeDecimalU64 } from "../wire/decimal.js";
+import {
+  assertExactObjectKeys,
+  canonicalizeJsonValue,
+  decodeDecimalU64,
+  parseStrictJson,
+} from "../wire/encoding.js";
 import { DecryptionServiceError, DecryptionServiceHttpError } from "../wire/error.js";
-import { canonicalizeJsonValue } from "../wire/jcs.js";
-import { assertExactObjectKeys, parseStrictJson } from "../wire/json.js";
-import { requireNetwork } from "../wire/network.js";
+import {
+  requireNetwork,
+  type Network,
+  type PinnedReleaseAuthorities,
+  type ReleasePolicy,
+  type SignedReleasePolicy,
+} from "../wire/protocol.js";
 import { bindMainnetRelease, type MainnetTrust } from "../wire/releases.js";
-import type {
-  Network,
-  PinnedReleaseAuthorities,
-  ReleasePolicy,
-  SignedReleasePolicy,
-} from "../wire/types.js";
 import {
   checkPolicyMonotonicity,
   verifySignedReleasePolicy,
   verifySignedReleasePolicyIgnoringExpiry,
 } from "../attestation/release-policy.js";
 import {
+  awaitWithSignal,
   createDefaultTransport,
   fetchWithSignal,
   httpError,
   readBoundedText,
   type DecryptionServiceTransport,
 } from "./http.js";
-import { awaitWithSignal } from "./request.js";
 
 const SIGNED_RELEASE_POLICY_KEYS = ["policy", "authoritySetId", "signatures"] as const;
 const RELEASE_POLICY_KEYS = [
@@ -137,8 +140,6 @@ function isTransientFetchError(error: unknown, signal?: AbortSignal): boolean {
  */
 export type PolicyStore = {
   readonly nowMs: () => bigint;
-  generation(): number;
-  isStale(now?: bigint): boolean;
   requireCurrent(now?: bigint): SignedReleasePolicy;
   getCurrentPolicy(signal?: AbortSignal): Promise<SignedReleasePolicy>;
   tryReactiveRefresh(signal?: AbortSignal): Promise<SignedReleasePolicy | null>;
@@ -174,7 +175,6 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
     : null;
   let lastFetchMs: bigint | null = null;
   let lastReactiveRefreshMs: bigint | null = null;
-  let policyGeneration = 0;
 
   if (best) {
     if (mainnetTrust) {
@@ -248,11 +248,7 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
               if (best) {
                 checkPolicyMonotonicity(best.policy, fetched.policy);
               }
-              const nextBest = structuredClone(fetched);
-              if (!best || canonicalizeJsonValue(best) !== canonicalizeJsonValue(nextBest)) {
-                policyGeneration += 1;
-              }
-              best = nextBest;
+              best = structuredClone(fetched);
               lastFetchMs = nowMs();
               return best;
             })
@@ -292,8 +288,6 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
 
   return {
     nowMs,
-    generation: () => policyGeneration,
-    isStale,
     requireCurrent,
 
     async getCurrentPolicy(signal?: AbortSignal): Promise<SignedReleasePolicy> {

@@ -2,8 +2,6 @@ import js from "@eslint/js";
 import tsPlugin from "@typescript-eslint/eslint-plugin";
 import tsParser from "@typescript-eslint/parser";
 
-const TURNKEY_PROOF_SEAM = "client/sdk/src/attestation/turnkey.ts";
-
 export default [
   {
     ignores: ["**/dist/**", "**/node_modules/**"],
@@ -14,7 +12,6 @@ export default [
       "client/sdk/**/*.{ts,tsx}",
       "examples/turnkey/**/*.{ts,tsx}",
       "examples/typescript/**/*.{ts,tsx}",
-      "xtask/*.ts",
     ],
     languageOptions: {
       parser: tsParser,
@@ -37,7 +34,7 @@ export default [
             {
               group: ["@turnkey/*", "@turnkey/*/**"],
               message:
-                "@turnkey/* imports are only allowed in the TVC Turnkey proof seam.",
+                "@turnkey/* imports are banned in client/sdk; only examples/turnkey may import @turnkey/sdk-server.",
             },
           ],
         },
@@ -49,13 +46,7 @@ export default [
     },
   },
   {
-    files: [TURNKEY_PROOF_SEAM],
-    rules: {
-      "no-restricted-imports": "off",
-    },
-  },
-  {
-    files: ["examples/turnkey/turnkey.ts", "xtask/release-api.ts"],
+    files: ["examples/turnkey/turnkey.ts"],
     rules: {
       "no-restricted-imports": "off",
     },

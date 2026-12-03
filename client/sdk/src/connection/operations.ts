@@ -1,22 +1,46 @@
-import { parseQosP256Public, qosDecrypt, qosEncrypt } from "../crypto/qos.js";
 import { verifyP256Message } from "../crypto/p256.js";
-import { SERVICE_PROOF_TYPE } from "../wire/decryption.js";
-import { resultDigest } from "../wire/digest.js";
-import { DecryptionServiceError } from "../wire/error.js";
-import { bytesEqual, encodeLowerHex, requireHex } from "../wire/hex.js";
-import { canonicalizeJsonValue, isRfc8785 } from "../wire/jcs.js";
-import { assertExactObjectKeys, parseStrictJson } from "../wire/json.js";
-import { API_VERSION, QOS_ENVELOPE_OVERHEAD, QOS_P256_PUBLIC_LEN,
-  RAW_P256_SIGNATURE_LEN, SHA256_LEN, TVC_APP_PROOF_KEYS, TVC_APP_PROOF_SCHEME,
+import { parseQosP256Public, qosDecrypt, qosEncrypt } from "../crypto/qos.js";
+import type { BootProofWire } from "../attestation/turnkey.js";
+import {
+  API_VERSION,
+  QOS_ENVELOPE_OVERHEAD,
+  QOS_P256_PUBLIC_LEN,
+  RAW_P256_SIGNATURE_LEN,
+  SHA256_LEN,
+  TVC_APP_PROOF_KEYS,
+  TVC_APP_PROOF_SCHEME,
 } from "../wire/constants.js";
-import type { OperationKind } from "../wire/types.js";
-import type { TurnkeyAppProofWire, TurnkeyBootProofWire } from "../attestation/turnkey.js";
-import { sendOperation, type EncryptedRequestWire } from "./backend.js";
-import type { ConnectedTvcRuntime, ServiceTarget } from "./connect.js";
-import { awaitWithSignal } from "./request.js";
+import {
+  assertExactObjectKeys,
+  bytesEqual,
+  canonicalizeJsonValue,
+  encodeLowerHex,
+  isRfc8785,
+  parseStrictJson,
+  requireHex,
+} from "../wire/encoding.js";
+import { DecryptionServiceError } from "../wire/error.js";
+import {
+  resultDigest,
+  SERVICE_PROOF_TYPE,
+  type OperationKind,
+} from "../wire/protocol.js";
+import {
+  awaitWithSignal,
+  endpointUrl,
+  fetchWithSignal,
+  httpError,
+  readBoundedText,
+  type DecryptionServiceTransport,
+} from "./http.js";
+import type { DecryptionServiceSession, ServiceTarget } from "./session.js";
 
 const te = new TextEncoder();
 const td = new TextDecoder("utf-8", { fatal: true });
+const MAX_BOOT_PROOF_BYTES = 512n * 1024n;
+const HTTP_TOO_MANY_REQUESTS = 429;
+const HTTP_SERVER_ERROR_MIN = 500;
+
 const ENCRYPTED_RESPONSE_KEYS = [
   "version",
   "request_id",
@@ -34,6 +58,13 @@ const OPERATION_PROOF_KEYS = [
   "result_digest",
   "operation",
 ] as const;
+
+export type EncryptedRequestWire = {
+  readonly version: number;
+  readonly quorum_key_id: string;
+  readonly quorum_key_epoch: string;
+  readonly ciphertext: string;
+};
 
 type EncryptedResponse = {
   version: number;
@@ -56,18 +87,6 @@ type OperationProofPayload = {
   operation: OperationKind;
 };
 
-export function requireCurrentReleasePolicy(
-  window: {
-    readonly releasePolicyValidFromMs: bigint;
-    readonly releasePolicyExpiresAtMs: bigint;
-  },
-  nowMs: bigint,
-): void {
-  if (nowMs < window.releasePolicyValidFromMs || nowMs > window.releasePolicyExpiresAtMs) {
-    throw new DecryptionServiceError("ExpiredRequest");
-  }
-}
-
 /** One request, complete and signed, and what its answer must prove. */
 export type Exchange = {
   readonly request: Readonly<{ request_id: string }>;
@@ -76,6 +95,61 @@ export type Exchange = {
   readonly responseSecret: Uint8Array;
   readonly operation: OperationKind;
 };
+
+function operationHttpErrorCode(status: number): string {
+  if (status === HTTP_TOO_MANY_REQUESTS) return "OperationRateLimited";
+  if (status >= HTTP_SERVER_ERROR_MIN) return "OperationUnavailable";
+  return "OperationRejected";
+}
+
+/** Posts one encrypted operation to `POST /v1/decryption/operations`. */
+export async function sendOperation(
+  target: {
+    readonly endpoint: URL;
+    readonly apiKey: string;
+  },
+  request: EncryptedRequestWire,
+  transport: DecryptionServiceTransport,
+  maxAnswerBytes: bigint,
+  signal?: AbortSignal,
+): Promise<{ responseText: string; bootProof: BootProofWire }> {
+  const url = endpointUrl(target.endpoint, "/v1/decryption/operations");
+  const body = canonicalizeJsonValue(request);
+  if (!target.apiKey.trim()) {
+    throw new DecryptionServiceError("InvalidServiceConfig");
+  }
+  const response = await fetchWithSignal(
+    transport,
+    url,
+    {
+      method: "POST",
+      redirect: "error",
+      headers: { "content-type": "application/json", "x-api-key": target.apiKey },
+      body,
+    },
+    signal,
+  );
+  if (!response.ok) {
+    throw httpError(response, operationHttpErrorCode(response.status));
+  }
+  const text = await readBoundedText(response, maxAnswerBytes + MAX_BOOT_PROOF_BYTES, signal);
+  const answer = parseStrictJson<{ response: unknown; bootProof: unknown }>(
+    text,
+    ["response", "bootProof"],
+  );
+  const responseText = JSON.stringify(answer.response);
+  if (BigInt(te.encode(responseText).length) > maxAnswerBytes) {
+    throw new DecryptionServiceError("ResponseTooLarge");
+  }
+  if (
+    answer.bootProof === null ||
+    typeof answer.bootProof !== "object" ||
+    Array.isArray(answer.bootProof)
+  ) {
+    throw new DecryptionServiceError("BootProofUnverified", "decode");
+  }
+  return { responseText, bootProof: answer.bootProof as BootProofWire };
+}
 
 function encryptedRequest(
   target: ServiceTarget,
@@ -89,12 +163,10 @@ function encryptedRequest(
   };
 }
 
-/** The size of the request the enclave receives, including anything the backend adds. */
 function enclaveRequestBytes(request: EncryptedRequestWire): number {
   return te.encode(canonicalizeJsonValue(request)).length;
 }
 
-/** The advertised request ceiling covers the entire UTF-8 HTTP body. */
 function checkRequestSize(target: ServiceTarget, bytes: number): void {
   if (BigInt(bytes) > target.maxEncryptedRequestBytes) {
     throw new DecryptionServiceError("RequestTooLarge");
@@ -105,34 +177,22 @@ function checkRequestSize(target: ServiceTarget, bytes: number): void {
  * Refuses a request too large to send before anyone signs it, so a caller can
  * split the batch. `signed` is the request with its signature at full width.
  */
-export function checkSignedRequestSize(
-  context: ConnectedTvcRuntime,
-  signed: object,
-): void {
+export function checkSignedRequestSize(target: ServiceTarget, signed: object): void {
   const ciphertextBytes =
     te.encode(canonicalizeJsonValue(signed)).length + QOS_ENVELOPE_OVERHEAD;
   checkRequestSize(
-    context.target,
-    enclaveRequestBytes(encryptedRequest(context.target, "")) + 2 * ciphertextBytes,
+    target,
+    enclaveRequestBytes(encryptedRequest(target, "")) + 2 * ciphertextBytes,
   );
 }
 
-function asAppProof(proof: EncryptedResponse["tvc_app_proof"]): TurnkeyAppProofWire {
-  return {
-    scheme: TVC_APP_PROOF_SCHEME,
-    publicKey: proof.public_key,
-    proofPayload: proof.proof_payload,
-    signature: proof.signature,
-  };
-}
-
 async function verifyOperationProof(
-  context: ConnectedTvcRuntime,
+  session: DecryptionServiceSession,
   exchange: Exchange,
   response: EncryptedResponse,
   encryptedResult: Uint8Array,
+  bootProof: BootProofWire,
   signal?: AbortSignal,
-  bootProof?: TurnkeyBootProofWire,
 ): Promise<void> {
   assertExactObjectKeys(response.tvc_app_proof, TVC_APP_PROOF_KEYS, "InvalidCanonicalJson");
   const proof = response.tvc_app_proof;
@@ -145,10 +205,7 @@ async function verifyOperationProof(
     te.encode(proof.proof_payload),
     requireHex(proof.signature, RAW_P256_SIGNATURE_LEN),
   );
-  const verified = bootProof === undefined
-    ? context.trustVerifier.verifyOperationAppProof(asAppProof(proof), signal)
-    : context.trustVerifier.verifyOperationAppProof(asAppProof(proof), signal, bootProof);
-  await awaitWithSignal(verified, signal);
+  await awaitWithSignal(session.verifyReplyTrust(proof.public_key, bootProof, signal), signal);
   const payload = parseStrictJson<OperationProofPayload>(
     proof.proof_payload,
     OPERATION_PROOF_KEYS,
@@ -167,29 +224,33 @@ async function verifyOperationProof(
 
 /**
  * Encrypts the request to the Quorum key, sends it, and opens the answer once
- * its App Proof names this request and its result. The caller owns the response secret.
+ * its App Proof and Boot Proof authenticate this request and its result.
  */
 export async function sealedExchange(
-  context: ConnectedTvcRuntime,
+  session: DecryptionServiceSession,
+  target: ServiceTarget,
   exchange: Exchange,
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
   const quorum = parseQosP256Public(
-    requireHex(context.target.quorumPublicKey, QOS_P256_PUBLIC_LEN),
+    requireHex(target.quorumPublicKey, QOS_P256_PUBLIC_LEN),
   );
-  const ciphertext = await qosEncrypt(
+  const ciphertext = qosEncrypt(
     quorum.encryption,
     te.encode(canonicalizeJsonValue(exchange.request)),
   );
-  const encrypted = encryptedRequest(context.target, encodeLowerHex(ciphertext));
-  checkRequestSize(context.target, enclaveRequestBytes(encrypted));
+  const encrypted = encryptedRequest(target, encodeLowerHex(ciphertext));
+  checkRequestSize(target, enclaveRequestBytes(encrypted));
   // The ciphertext is hex, so it cannot exceed twice the byte ceiling;
   // RESPONSE_ENVELOPE_SLACK covers the surrounding JSON and App Proof.
-  const maxResponseBytes = context.target.maxEncryptedResponseBytes;
+  const maxResponseBytes = target.maxEncryptedResponseBytes;
   const { responseText, bootProof } = await sendOperation(
-    context.backend, encrypted, context.transport,
-    maxResponseBytes * 2n + RESPONSE_ENVELOPE_SLACK, signal,
+    session,
+    encrypted,
+    session.transport,
+    maxResponseBytes * 2n + RESPONSE_ENVELOPE_SLACK,
+    signal,
   );
   const response = parseStrictJson<EncryptedResponse>(responseText, ENCRYPTED_RESPONSE_KEYS);
   if (
@@ -205,7 +266,7 @@ export async function sealedExchange(
   if (BigInt(encryptedResult.length) > maxResponseBytes) {
     throw new DecryptionServiceError("ResponseTooLarge");
   }
-  await verifyOperationProof(context, exchange, response, encryptedResult, signal, bootProof);
+  await verifyOperationProof(session, exchange, response, encryptedResult, bootProof, signal);
   let plaintext: string;
   try {
     plaintext = td.decode(qosDecrypt(exchange.responseSecret, encryptedResult));

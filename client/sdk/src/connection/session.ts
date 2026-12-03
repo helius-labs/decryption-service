@@ -1,106 +1,232 @@
-import { awaitWithSignal } from "./request.js";
-import {
-  connectAndVerifyTvc,
-  type ConnectedTvcRuntime,
-  type DecryptionServiceConnectionConfig,
-} from "./connect.js";
-import { createPolicyStore, type PolicyStore } from "./policy.js";
+import { sha256 } from "@noble/hashes/sha256";
 
-/**
- * The client's one verified connection, made on first use. Verification runs
- * again once the release policy's validity window no longer holds, and after
- * `forget` or `reset`; nothing else replaces it.
- */
-export type DecryptionServiceSession = {
-  /** The verified connection, verifying first when there is none or it no longer holds. */
-  context(signal: AbortSignal): Promise<ConnectedTvcRuntime>;
-  /** Drops `context` if it is still the current one, so the next call verifies again. */
-  forget(context: ConnectedTvcRuntime): void;
-  /** Drops the current connection and any verification in flight, so the next call verifies anew. */
-  reset(): void;
+import {
+  isVerifiedBootProofValidAt,
+  verifyBootProof,
+  type VerifiedBootProof,
+} from "../attestation/boot-proof.js";
+import { approvedManifest } from "../attestation/manifest.js";
+import { policySigningDigest } from "../attestation/release-policy.js";
+import type { BootProofWire } from "../attestation/turnkey.js";
+import { encodeLowerHex } from "../wire/encoding.js";
+import { DecryptionServiceError } from "../wire/error.js";
+import type { Network, ReleasePolicy } from "../wire/protocol.js";
+import {
+  awaitWithSignal,
+  createDefaultTransport,
+  type DecryptionServiceTransport,
+} from "./http.js";
+import type { PolicyStore } from "./policy.js";
+
+const MAX_VERIFIED_BOOT_CACHE_ENTRIES = 64;
+const te = new TextEncoder();
+
+/** Request fields derived from the active signed release policy. */
+export type ServiceTarget = {
+  readonly network: Network;
+  readonly quorumKeyId: string;
+  readonly quorumKeyEpoch: string;
+  readonly quorumPublicKey: string;
+  readonly maxEncryptedRequestBytes: bigint;
+  readonly maxEncryptedResponseBytes: bigint;
 };
 
-/** Whether the connection's release policy is still in force and not due for a CDN refresh. */
-function holds(context: ConnectedTvcRuntime): boolean {
-  if (context.isPolicyStale?.()) return false;
-  const now = context.nowMs();
-  return now >= context.releasePolicyValidFromMs && now <= context.releasePolicyExpiresAtMs;
-}
+/** Transport, policy target, and Boot Proof verification state for one client instance. */
+export type DecryptionServiceSession = {
+  readonly endpoint: URL;
+  /** Sent as `x-api-key`. */
+  readonly apiKey: string;
+  readonly transport: DecryptionServiceTransport;
+  nowMs(): bigint;
+  currentTarget(signal?: AbortSignal): Promise<ServiceTarget>;
+  requirePolicyWindow(now?: bigint): void;
+  verifyReplyTrust(
+    ephemeralPublicKey: string,
+    bootProof: BootProofWire,
+    signal?: AbortSignal,
+  ): Promise<void>;
+};
 
-export function sessionFromConnector(
-  connect: (signal: AbortSignal) => Promise<ConnectedTvcRuntime>,
-): DecryptionServiceSession {
-  let active: ConnectedTvcRuntime | null = null;
-  type Flight = { controller: AbortController; promise: Promise<ConnectedTvcRuntime>; users: number };
-  let pending: Flight | null = null;
-
+export function serviceTargetFromPolicy(policy: ReleasePolicy): ServiceTarget {
   return {
-    async context(signal): Promise<ConnectedTvcRuntime> {
-      let flight: Flight | undefined;
-      try {
-        signal.throwIfAborted();
-        if (active && holds(active)) return active;
-        active = null;
-        if (!pending) {
-          const controller = new AbortController();
-          const current: Flight = { controller, users: 0, promise: Promise.resolve().then(async () => {
-            controller.signal.throwIfAborted();
-            const context = await connect(controller.signal);
-            // An abandoned connector may ignore cancellation and finish after its
-            // replacement, and a reset one must not become current.
-            controller.signal.throwIfAborted();
-            if (pending === current) active = context;
-            return context;
-          }).finally(() => { if (pending === current) pending = null; }) };
-          pending = current;
-        }
-        flight = pending;
-        flight.users += 1;
-        return await awaitWithSignal(flight.promise, signal);
-      } finally {
-        if (flight && --flight.users === 0 && pending === flight) {
-          pending = null;
-          // One cancelled caller must not cancel another caller's verification.
-          flight.controller.abort(signal.reason);
-        }
-      }
-    },
-
-    forget(context): void {
-      if (active === context) active = null;
-    },
-
-    reset(): void {
-      active = null;
-      pending = null;
-    },
+    network: policy.network,
+    quorumKeyId: policy.quorumKeyId,
+    quorumKeyEpoch: policy.quorumKeyEpoch,
+    quorumPublicKey: policy.quorumPublicKey,
+    maxEncryptedRequestBytes: BigInt(policy.maxEncryptedRequestBytes),
+    maxEncryptedResponseBytes: BigInt(policy.maxEncryptedResponseBytes),
   };
 }
 
-export function createDecryptionServiceSession(config: DecryptionServiceConnectionConfig): DecryptionServiceSession {
-  // Own one PolicyStore lazily across all reconnections so monotonic high-water marks
-  // learned from CDN fetches never reset across session.forget() or TTL expiry.
-  let sharedStore: PolicyStore | undefined = config.policyStore;
-  // Single-flighted: concurrent first calls share one verification.
-  return sessionFromConnector((signal) => {
-    if (!sharedStore && config.release) {
-      sharedStore = createPolicyStore({
-        network: config.network,
-        initialPolicy: config.release.releasePolicy,
-        releaseAuthorities: config.release.releaseAuthorities,
-        mainnetTrust: null,
-        ...(config.policyUrl ? { policyUrl: config.policyUrl } : {}),
-        ...(config.policyCacheTtlMs !== undefined ? { cacheTtlMs: config.policyCacheTtlMs } : {}),
-        ...(config.policyRefreshCooldownMs !== undefined
-          ? { refreshCooldownMs: config.policyRefreshCooldownMs }
-          : {}),
-        ...(config.transport ? { transport: config.transport } : {}),
-        ...(config.nowMs ? { nowMs: config.nowMs } : {}),
-      });
+function isPolicyMismatchBootError(error: unknown): boolean {
+  return (
+    error instanceof DecryptionServiceError &&
+    error.code === "BootProofUnverified" &&
+    (error.message.endsWith(": manifest") || error.message.endsWith(": bindings"))
+  );
+}
+
+function isVerifiedBootBounds(value: unknown): value is VerifiedBootProof {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<VerifiedBootProof>;
+  return (
+    typeof candidate.attestationTimestampMs === "bigint" &&
+    typeof candidate.rootNotBeforeMs === "bigint" &&
+    typeof candidate.rootNotAfterMs === "bigint"
+  );
+}
+
+function bootProofCacheDigest(proof: BootProofWire): string | null {
+  if (
+    typeof proof.awsAttestationDocB64 !== "string" ||
+    typeof proof.ephemeralPublicKeyHex !== "string" ||
+    (proof.qosManifestEnvelopeB64 !== undefined && typeof proof.qosManifestEnvelopeB64 !== "string")
+  ) {
+    return null;
+  }
+  const hasher = sha256.create();
+  for (const field of [
+    proof.awsAttestationDocB64,
+    proof.ephemeralPublicKeyHex,
+    proof.qosManifestEnvelopeB64,
+  ]) {
+    if (field === undefined) {
+      hasher.update(Uint8Array.of(0));
+    } else {
+      const bytes = te.encode(field);
+      const len = new Uint8Array(4);
+      new DataView(len.buffer).setUint32(0, bytes.length, false);
+      hasher.update(Uint8Array.of(1));
+      hasher.update(len);
+      hasher.update(bytes);
     }
-    const effectiveConfig: DecryptionServiceConnectionConfig = sharedStore
-      ? { ...config, policyStore: sharedStore }
-      : config;
-    return connectAndVerifyTvc(effectiveConfig, signal);
-  });
+  }
+  return encodeLowerHex(hasher.digest());
+}
+
+/**
+ * Attested session backed by a monotonic `PolicyStore` and a bounded
+ * `(policy, ephemeralKey, bootProofDigest)` verification cache that survives
+ * CDN policy refreshes and transient HTTP errors.
+ */
+export function createAttestedSession(config: {
+  readonly endpoint: URL;
+  readonly apiKey: string;
+  readonly policyStore: PolicyStore;
+  readonly transport?: DecryptionServiceTransport;
+}): DecryptionServiceSession {
+  const { endpoint, apiKey, policyStore } = config;
+  const transport = config.transport ?? createDefaultTransport();
+  const policyDigests = new WeakMap<ReleasePolicy, string>();
+  const verifiedBootCache = new Map<string, VerifiedBootProof>();
+
+  const policyDigestHex = (policy: ReleasePolicy): string => {
+    let digest = policyDigests.get(policy);
+    if (digest === undefined) {
+      digest = encodeLowerHex(policySigningDigest(policy));
+      policyDigests.set(policy, digest);
+    }
+    return digest;
+  };
+
+  const cacheKeyFor = (
+    policy: ReleasePolicy,
+    ephemeralPublicKey: string,
+    bootProof: BootProofWire,
+  ): string | null => {
+    const bDigest = bootProofCacheDigest(bootProof);
+    if (bDigest === null) return null;
+    return `${policyDigestHex(policy)}:${ephemeralPublicKey}:${bDigest}`;
+  };
+
+  const rememberVerifiedBoot = (key: string | null, verified: unknown): void => {
+    if (key === null || !isVerifiedBootBounds(verified)) return;
+    if (!verifiedBootCache.has(key) && verifiedBootCache.size >= MAX_VERIFIED_BOOT_CACHE_ENTRIES) {
+      verifiedBootCache.clear();
+    }
+    verifiedBootCache.set(key, verified);
+  };
+
+  const verifyAgainstPolicy = async (
+    ephemeralPublicKey: string,
+    proof: BootProofWire,
+    policy: ReleasePolicy,
+    verificationNow: bigint,
+    signal?: AbortSignal,
+  ) => {
+    const { manifestSha256, matchedPcrs } = approvedManifest(proof, policy);
+    return awaitWithSignal(
+      verifyBootProof({
+        ephemeralPublicKey,
+        bootProof: proof,
+        expectedManifestSha256: manifestSha256,
+        expectedPcrs: matchedPcrs,
+        nowMs: verificationNow,
+      }),
+      signal,
+    );
+  };
+
+  return {
+    endpoint,
+    apiKey,
+    transport,
+    nowMs: () => policyStore.nowMs(),
+
+    async currentTarget(signal?: AbortSignal): Promise<ServiceTarget> {
+      const active = await policyStore.getCurrentPolicy(signal);
+      return serviceTargetFromPolicy(active.policy);
+    },
+
+    requirePolicyWindow(now?: bigint): void {
+      policyStore.requireCurrent(now);
+    },
+
+    async verifyReplyTrust(
+      ephemeralPublicKey: string,
+      bootProof: BootProofWire,
+      signal?: AbortSignal,
+    ): Promise<void> {
+      signal?.throwIfAborted();
+      const verificationNow = policyStore.nowMs();
+      const current = policyStore.requireCurrent(verificationNow);
+      const cacheKey = cacheKeyFor(current.policy, ephemeralPublicKey, bootProof);
+      if (cacheKey !== null) {
+        const cached = verifiedBootCache.get(cacheKey);
+        if (cached !== undefined && isVerifiedBootProofValidAt(cached, verificationNow)) {
+          return;
+        }
+      }
+      try {
+        const verified = await verifyAgainstPolicy(
+          ephemeralPublicKey,
+          bootProof,
+          current.policy,
+          verificationNow,
+          signal,
+        );
+        rememberVerifiedBoot(cacheKey, verified);
+      } catch (error) {
+        if (!isPolicyMismatchBootError(error)) throw error;
+        const updated = await policyStore.tryReactiveRefresh(signal);
+        if (!updated) throw error;
+        const refreshNow = policyStore.nowMs();
+        const updatedKey = cacheKeyFor(updated.policy, ephemeralPublicKey, bootProof);
+        if (updatedKey !== null) {
+          const cached = verifiedBootCache.get(updatedKey);
+          if (cached !== undefined && isVerifiedBootProofValidAt(cached, refreshNow)) {
+            return;
+          }
+        }
+        const verified = await verifyAgainstPolicy(
+          ephemeralPublicKey,
+          bootProof,
+          updated.policy,
+          refreshNow,
+          signal,
+        );
+        rememberVerifiedBoot(updatedKey, verified);
+      }
+    },
+  };
 }

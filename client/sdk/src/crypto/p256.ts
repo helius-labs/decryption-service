@@ -48,11 +48,6 @@ function parseRawLowS(signature: Uint8Array) {
   return sig;
 }
 
-export function signP256Prehash(secret: Uint8Array, digest: Uint8Array): Uint8Array {
-  const sig = p256.sign(digest, secret, { lowS: true, prehash: false });
-  return sig.toCompactRawBytes();
-}
-
 export function verifyP256Prehash(
   publicSec1: Uint8Array,
   digest: Uint8Array,
@@ -63,10 +58,6 @@ export function verifyP256Prehash(
   if (!p256.verify(sig, digest, publicSec1, { prehash: false })) {
     throw new DecryptionServiceError("InvalidSignature");
   }
-}
-
-export function signP256Message(secret: Uint8Array, message: Uint8Array): Uint8Array {
-  return signP256Prehash(secret, sha256(message));
 }
 
 export function verifyP256Message(

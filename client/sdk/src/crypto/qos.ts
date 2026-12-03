@@ -1,6 +1,5 @@
 import { gcm } from "@noble/ciphers/aes";
 import { p256 } from "@noble/curves/p256";
-import { encryptToQuorumKey } from "../attestation/turnkey.js";
 import { hmac } from "@noble/hashes/hmac";
 import { sha512 } from "@noble/hashes/sha512";
 import {
@@ -136,8 +135,14 @@ export function qosEncryptWith(
 export function qosEncrypt(
   receiverEncryptionSec1: Uint8Array,
   plaintext: Uint8Array,
-): Promise<Uint8Array> {
-  return encryptToQuorumKey(receiverEncryptionSec1, plaintext);
+): Uint8Array {
+  const ephemeralSecret = p256.utils.randomPrivateKey();
+  const nonce = crypto.getRandomValues(new Uint8Array(AES_GCM_NONCE_LEN));
+  try {
+    return qosEncryptWith(receiverEncryptionSec1, plaintext, ephemeralSecret, nonce);
+  } finally {
+    ephemeralSecret.fill(0);
+  }
 }
 
 export function qosDecrypt(

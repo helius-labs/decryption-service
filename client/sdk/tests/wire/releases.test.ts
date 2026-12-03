@@ -6,13 +6,12 @@ import { fileURLToPath } from "node:url";
 import { p256 } from "@noble/curves/p256";
 import { describe, expect, it } from "vitest";
 
-import { assertExactObjectKeys } from "../../src/wire/json.js";
-import { signP256Prehash } from "../../src/crypto/p256.js";
+import { assertExactObjectKeys, encodeLowerHex } from "../../src/wire/encoding.js";
+import { signP256Prehash } from "../support/p256.js";
 import { policySigningDigest, verifySignedReleasePolicy } from "../../src/attestation/release-policy.js";
 import { MAX_ENCRYPTED_REQUEST_BYTES } from "../../src/wire/constants.js";
-import { encodeLowerHex } from "../../src/wire/hex.js";
+import type { Network, ReleasePolicy } from "../../src/wire/protocol.js";
 import { DECRYPTION_SERVICE_RELEASES as RELEASES, releaseFor, type ReleaseTrust } from "../../src/wire/releases.js";
-import type { Network, ReleasePolicy } from "../../src/wire/types.js";
 import { fixtureManifestSet } from "../support/manifest-set.js";
 
 const RELEASES_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../releases");

@@ -10,7 +10,7 @@ import {
   decodeAwsNitroAttestationCbor,
   decodeCbor,
 } from "../../src/attestation/cbor.js";
-import { decodeLowerHex, encodeLowerHex } from "../../src/wire/hex.js";
+import { decodeLowerHex, encodeLowerHex } from "../../src/wire/encoding.js";
 
 type AcceptVector = { name: string; hex: string; kind: string; value: unknown };
 type RejectVector = { name: string; hex: string; ts_error: string };

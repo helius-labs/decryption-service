@@ -23,7 +23,7 @@ import {
   MANIFEST_DIGEST,
   NOW_MS,
 } from "./boot-proof.testkit.js";
-import { encodeLowerHex } from "../../src/wire/hex.js";
+import { encodeLowerHex } from "../../src/wire/encoding.js";
 
 async function generateTestCert(options: {
   notBefore: Date;

@@ -11,9 +11,6 @@ importers:
       '@eslint/js':
         specifier: ^10.0.1
         version: 10.0.1(eslint@10.15.0(jiti@2.7.0))
-      '@turnkey/sdk-server':
-        specifier: 8.3.0
-        version: 8.3.0(bufferutil@4.1.0)(typescript@5.9.3)(utf-8-validate@6.0.6)
       '@types/node':
         specifier: ^24.0.0
         version: 24.13.3
@@ -32,6 +29,9 @@ importers:
 
   client/sdk:
     dependencies:
+      '@humanwhocodes/momoa':
+        specifier: 3.3.13
+        version: 3.3.13
       '@noble/ciphers':
         specifier: 1.2.1
         version: 1.2.1
@@ -44,12 +44,9 @@ importers:
       '@peculiar/x509':
         specifier: 1.12.3
         version: 1.12.3
-      '@turnkey/crypto':
-        specifier: 2.11.3
-        version: 2.11.3
-      '@turnkey/sdk-types':
-        specifier: 1.5.1
-        version: 1.5.1
+      cborg:
+        specifier: 7.0.0
+        version: 7.0.0
     devDependencies:
       '@heliuslabs/spr':
         specifier: 0.9.0-alpha
@@ -367,6 +364,10 @@ packages:
   '@humanwhocodes/module-importer@1.0.1':
     resolution: {integrity: sha512-bxveV4V8v5Yb4ncFTT3rPSgZBOpCkjfK0y4oVVVJwIuDVBRMDXrPyXRL988i5ap9m9bnyEEjWfm5WkBmtffLfA==}
     engines: {node: '>=12.22'}
+
+  '@humanwhocodes/momoa@3.3.13':
+    resolution: {integrity: sha512-AbKq3EW41+HY6pNMJgAOrz68iyiTTf0Nr1JRHHfuG5zwniJ9Dw8J3U7oa1I2ptpqYwmEf1sXKOGK6lbdZ9eqmg==}
+    engines: {node: '>=18'}
 
   '@humanwhocodes/retry@0.4.3':
     resolution: {integrity: sha512-bV0Tgo9K4hfPCek+aMAn81RppFKv2ySDQeMoSZuvTASywNTnVJCArCZE2FWqpvIatKu7VMRLWlR1EazvVhDyhQ==}
@@ -1146,10 +1147,6 @@ packages:
     resolution: {integrity: sha512-0KHdrNwUYoMuYQKATQhefZeYoml9QdDqf2GvTLpy1wfjquegyn4LT2mKzshTDcDvHDeMlzxvaVg7oi2YA9WpIA==}
     engines: {node: '>=18.0.0'}
 
-  '@turnkey/crypto@2.11.3':
-    resolution: {integrity: sha512-CCAYGTHv3s0aTpXZVq6cEi7pouG3aYtPmbsIxRUVfSDVaiY/Yp4zeGKc5dIZjTp5KmIvIr5Oo/ojewRza8iypA==}
-    engines: {node: '>=18.0.0'}
-
   '@turnkey/crypto@2.12.0':
     resolution: {integrity: sha512-9myhmHnAgkuOLu2ClATMqwNow6a0GHIiKsKCjwO6/fpB0SiLsCtgm3FGwZpBDOlzuB+UmnaIQlfh4aPrHnS0HQ==}
     engines: {node: '>=18.0.0'}
@@ -1164,10 +1161,6 @@ packages:
 
   '@turnkey/sdk-server@8.3.0':
     resolution: {integrity: sha512-xRI/GP+z0i0Q5QqOGpFRQj/eJLw4oyWDRyclQzsFDZe5TJtjROEQyFsvfHTUu6n2mrLKK6MEwH2Ws/mqw0WcmQ==}
-    engines: {node: '>=18.0.0'}
-
-  '@turnkey/sdk-types@1.5.1':
-    resolution: {integrity: sha512-d1A62/4vtaLhtULCML01qeJLKqHCMVLweGWBQ8jTygMuv68/ojtQYeTLl/9o0X9IU08LwQHFBndS4/pa5ZSwRg==}
     engines: {node: '>=18.0.0'}
 
   '@turnkey/sdk-types@1.6.0':
@@ -1377,6 +1370,10 @@ packages:
 
   cborg@6.1.3:
     resolution: {integrity: sha512-Kb/wD/AFuVcqvVjR+HYNOjNiuhVJ2C+RWxQE2Yqq2WVlVkRjdvVLkkM6QsL3NMsBRh+rgNc+aXmcraA+X0HObQ==}
+    hasBin: true
+
+  cborg@7.0.0:
+    resolution: {integrity: sha512-YYXJ+ozY26INm46oz2P+iOww/LhrfgPz2CuHaskDcitt0rKyh6LlWhNCfMlxxcdD+k7m0TspkRvcPPXAGYzZ8w==}
     hasBin: true
 
   chai@6.3.0:
@@ -2310,6 +2307,8 @@ snapshots:
 
   '@humanwhocodes/module-importer@1.0.1': {}
 
+  '@humanwhocodes/momoa@3.3.13': {}
+
   '@humanwhocodes/retry@0.4.3': {}
 
   '@isaacs/nonrecursive-glob-match@1.1.0': {}
@@ -3141,17 +3140,6 @@ snapshots:
       '@turnkey/encoding': 0.6.0
       sha256-uint8array: 0.10.7
 
-  '@turnkey/crypto@2.11.3':
-    dependencies:
-      '@noble/ciphers': 1.3.0
-      '@noble/curves': 1.9.0
-      '@noble/hashes': 1.8.0
-      '@peculiar/x509': 1.12.3
-      '@turnkey/encoding': 0.6.0
-      '@turnkey/sdk-types': 1.5.1
-      borsh: 2.0.0
-      cbor-js: 0.1.0
-
   '@turnkey/crypto@2.12.0':
     dependencies:
       '@noble/ciphers': 1.3.0
@@ -3192,8 +3180,6 @@ snapshots:
       - typescript
       - utf-8-validate
       - zod
-
-  '@turnkey/sdk-types@1.5.1': {}
 
   '@turnkey/sdk-types@1.6.0': {}
 
@@ -3433,6 +3419,8 @@ snapshots:
   cbor-js@0.1.0: {}
 
   cborg@6.1.3: {}
+
+  cborg@7.0.0: {}
 
   chai@6.3.0: {}
 

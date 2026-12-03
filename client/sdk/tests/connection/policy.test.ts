@@ -14,7 +14,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { checkPolicyMonotonicity, policySigningDigest } from "../../src/attestation/release-policy.js";
 import { createDecryptionService, resolvePolicyUrl } from "../../src/client/decryption.js";
 import { createPolicyStore, defaultPolicyUrl, requireHttpsPolicyUrl } from "../../src/connection/policy.js";
-import { signP256Message, signP256Prehash } from "../../src/crypto/p256.js";
+import { signP256Message, signP256Prehash } from "../support/p256.js";
 import { qosDecrypt, qosEncrypt } from "../../src/crypto/qos.js";
 import {
   API_VERSION,
@@ -24,19 +24,24 @@ import {
   MAX_RELEASE_POLICY_BYTES,
   TVC_APP_PROOF_SCHEME,
 } from "../../src/wire/constants.js";
-import { SERVICE_PROOF_TYPE, serviceRequestDigest, type ServiceRequest } from "../../src/wire/decryption.js";
-import { resultDigest } from "../../src/wire/digest.js";
+import {
+  canonicalizeJsonValue,
+  decodeLowerHex,
+  encodeLowerHex,
+} from "../../src/wire/encoding.js";
 import { DecryptionServiceError } from "../../src/wire/error.js";
-import { decodeLowerHex, encodeLowerHex } from "../../src/wire/hex.js";
-import { canonicalizeJsonValue } from "../../src/wire/jcs.js";
+import {
+  resultDigest,
+  SERVICE_PROOF_TYPE,
+  serviceRequestDigest,
+  type Network,
+  type PinnedReleaseAuthorities,
+  type QosIdentityPcrs,
+  type ReleasePolicy,
+  type ServiceRequest,
+  type SignedReleasePolicy,
+} from "../../src/wire/protocol.js";
 import type { MainnetTrust } from "../../src/wire/releases.js";
-import type {
-  Network,
-  PinnedReleaseAuthorities,
-  QosIdentityPcrs,
-  ReleasePolicy,
-  SignedReleasePolicy,
-} from "../../src/wire/types.js";
 import { fixtureManifestSet } from "../support/manifest-set.js";
 
 const verifyBootProofMock = vi.hoisted(() => vi.fn());
@@ -422,7 +427,7 @@ describe("end-to-end reactive refresh on Boot Proof mismatch", () => {
       },
       pivot: { debugMode: false, env: {} },
     };
-    const { qosJsonHash } = await import("../../src/attestation/qos-json.js");
+    const { qosJsonHash } = await import("../../src/attestation/manifest.js");
     const manifestHash = qosJsonHash(customManifest);
     const approvalSig = p256.sign(sha256(manifestHash), operatorSignSecret, { lowS: true }).toCompactRawBytes();
     const customEnvelopeB64 = Buffer.from(JSON.stringify({

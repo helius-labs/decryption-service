@@ -7,7 +7,7 @@ import { setup } from "../setup.js";
 
 const MAINNET = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
-const LOCALNET = "11111111111111111111111111111111";
+const OTHER = "11111111111111111111111111111111";
 
 function setEnv(t: TestContext, values: Record<string, string | undefined>): void {
   for (const [name, value] of Object.entries(values)) {
@@ -24,30 +24,26 @@ function setEnv(t: TestContext, values: Record<string, string | undefined>): voi
 test("the demonstration refuses mainnet before contacting any service", async (t) => {
   setEnv(t, { SPR_NETWORK: "mainnet" });
   const fetch = t.mock.method(globalThis, "fetch", () => assert.fail("unexpected network request"));
-  await assert.rejects(setup(), /limited to devnet and localnet/);
+  await assert.rejects(setup(), /limited to devnet/);
   assert.equal(fetch.mock.callCount(), 0);
 });
 
 const cases = [
-  { name: "rejects mainnet genesis on hosted devnet", genesis: MAINNET, local: false, error: /requires a Solana devnet or localnet RPC/ },
-  { name: "rejects unexpected genesis on hosted devnet", genesis: LOCALNET, local: false, error: /requires a Solana devnet or localnet RPC/ },
-  { name: "rejects mainnet genesis on loopback", genesis: MAINNET, local: true, error: /requires a Solana devnet or localnet RPC/ },
-  { name: "accepts hosted devnet genesis before loading Turnkey credentials", genesis: DEVNET, local: false, error: /set TURNKEY_ORGANIZATION_ID/ },
-  { name: "accepts localnet genesis before loading the local keypair", genesis: LOCALNET, local: true, error: /set TVC_SOLANA_KEYPAIR_PATH/ },
+  { name: "rejects mainnet genesis on hosted devnet", genesis: MAINNET, error: /requires a Solana devnet RPC/ },
+  { name: "rejects unexpected genesis on hosted devnet", genesis: OTHER, error: /requires a Solana devnet RPC/ },
+  { name: "accepts hosted devnet genesis before loading Turnkey credentials", genesis: DEVNET, error: /set TURNKEY_ORGANIZATION_ID/ },
 ];
 
-for (const { name, genesis, local, error } of cases) {
+for (const { name, genesis, error } of cases) {
   test(name, async (t) => {
-    const rpc = local ? "http://127.0.0.1:8899/" : "https://rpc.example/";
+    const rpc = "https://rpc.example/";
     setEnv(t, {
       SPR_NETWORK: "devnet",
       EXAMPLE_ACCEPT_PUBLIC_RECIPIENT: "1",
       ZOLANA_ENDPOINT: rpc,
-      ZOLANA_INDEXER_URL: "http://127.0.0.1:8080/",
-      ZOLANA_PROVER_URL: "http://127.0.0.1:8081/",
-      DECRYPTION_SERVICE_LOCAL_ENDPOINT: local ? "http://127.0.0.1:8082/" : undefined,
+      ZOLANA_INDEXER_URL: "https://indexer.example/",
+      ZOLANA_PROVER_URL: "https://prover.example/",
       TURNKEY_ORGANIZATION_ID: undefined,
-      TVC_SOLANA_KEYPAIR_PATH: undefined,
     });
     const fetch = t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       assert.equal(String(input), rpc);

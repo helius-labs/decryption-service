@@ -3,7 +3,7 @@
 import { p256 } from "@noble/curves/p256";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_CLOCK_SKEW_MS } from "../../src/wire/constants.js";
-import { encodeLowerHex } from "../../src/wire/hex.js";
+import { encodeLowerHex } from "../../src/wire/encoding.js";
 import {
   appProof,
   bootProof,

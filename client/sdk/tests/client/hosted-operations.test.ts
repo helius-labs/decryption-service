@@ -9,7 +9,7 @@ import { expect, it } from "vitest";
 import { createDecryptionService } from "../../src/client/decryption.js";
 import type { DecryptionServiceTransport } from "../../src/connection/http.js";
 import { qosDecrypt } from "../../src/crypto/qos.js";
-import { decodeLowerHex } from "../../src/wire/hex.js";
+import { decodeLowerHex } from "../../src/wire/encoding.js";
 import type { ReleaseTrust } from "../../src/wire/releases.js";
 
 const endpoint = process.env["SPR_E2E_ENDPOINT"];
