@@ -13,6 +13,22 @@ pub fn encode_lower_hex(bytes: &[u8]) -> String {
     ::hex::encode(bytes)
 }
 
+pub(crate) fn push_lower_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+}
+
+pub(crate) fn push_lower_hex_str(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+}
+
 pub fn decode_lower_hex(input: &str) -> Result<Vec<u8>, TvcError> {
     if !input
         .bytes()

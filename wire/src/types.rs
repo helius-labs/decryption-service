@@ -268,13 +268,6 @@ pub fn parse_qos_ping_challenge(json: &str) -> Result<QosPingChallenge, TvcError
 /// constructing an intermediate `serde_json::Value` DOM tree.
 pub fn jcs_serialize_encrypted_response(response: &EncryptedResponse) -> Result<String, TvcError> {
     use std::io::Write;
-    fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for &b in bytes {
-            out.push(HEX[(b >> 4) as usize]);
-            out.push(HEX[(b & 0x0f) as usize]);
-        }
-    }
 
     let proof = &response.tvc_app_proof;
     let capacity = 256
@@ -286,20 +279,20 @@ pub fn jcs_serialize_encrypted_response(response: &EncryptedResponse) -> Result<
     let mut out = Vec::with_capacity(capacity);
     // Alphabetical keys: encrypted_result, request_id, tvc_app_proof, version
     out.extend_from_slice(b"{\"encrypted_result\":\"");
-    push_hex(&mut out, &response.encrypted_result);
+    encoding::push_lower_hex(&mut out, &response.encrypted_result);
     out.extend_from_slice(b"\",\"request_id\":\"");
-    push_hex(&mut out, &response.request_id);
+    encoding::push_lower_hex(&mut out, &response.request_id);
     // AppProof alphabetical keys: proof_payload, public_key, scheme, signature
     out.extend_from_slice(b"\",\"tvc_app_proof\":{\"proof_payload\":");
     serde_json::to_writer(&mut out, &proof.proof_payload)
         .map_err(|_| TvcError::new(crate::error::ErrorCode::InvalidCanonicalJson))?;
     out.extend_from_slice(b",\"public_key\":\"");
-    push_hex(&mut out, &proof.public_key);
+    encoding::push_lower_hex(&mut out, &proof.public_key);
     out.extend_from_slice(b"\",\"scheme\":");
     serde_json::to_writer(&mut out, &proof.scheme)
         .map_err(|_| TvcError::new(crate::error::ErrorCode::InvalidCanonicalJson))?;
     out.extend_from_slice(b",\"signature\":\"");
-    push_hex(&mut out, &proof.signature);
+    encoding::push_lower_hex(&mut out, &proof.signature);
     out.extend_from_slice(b"\"},\"version\":");
     write!(&mut out, "{}", response.version)
         .map_err(|_| TvcError::new(crate::error::ErrorCode::InvalidCanonicalJson))?;
