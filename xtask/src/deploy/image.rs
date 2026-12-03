@@ -5,7 +5,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use anyhow::{ensure, Context, Result};
-use spr_decryption_wire::types::Network;
+use spr_decryption_wire::protocol::Network;
 
 use super::tvc::PIVOT_PATH;
 use crate::config::{

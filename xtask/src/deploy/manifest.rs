@@ -1,5 +1,5 @@
 //! Authenticated Turnkey deployment manifest verification, production trust binding,
-//! and live enclave `/v1/info` + attestation verification.
+//! and live enclave attestation verification over `POST /v1/decryption/operations`.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,22 +8,20 @@ use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use qos_core::protocol::services::boot::manifest::{canonical_json_hash, ManifestV2};
 use qos_p256::P256Public;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use spr_decryption_wire::constants::{
-    API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES, MIN_MAINNET_THRESHOLD,
+use serde::Deserialize;
+use spr_decryption_client::operator::{verify_live_replica, LiveReplicaCheck};
+use spr_decryption_client::ReqwestTransport;
+use spr_decryption_wire::constants::{MIN_MAINNET_THRESHOLD, SHA256_LEN};
+use spr_decryption_wire::encoding::{decode_lower_hex_array, encode_lower_hex};
+use spr_decryption_wire::policy::{
+    MainnetTrust, ManifestSetMember, ManifestSetPolicy, SignedReleasePolicy,
 };
-use spr_decryption_wire::decryption_service::SERVICE_PROOF_TYPE;
-use spr_decryption_wire::encoding::hex as wire_hex;
-use spr_decryption_wire::release::MainnetTrust;
-use spr_decryption_wire::types::{
-    ManifestSetMember, ManifestSetPolicy, Network, OperationKind, ServiceInfo, SignedReleasePolicy,
-};
+use spr_decryption_wire::protocol::{Network, OperationKind};
 
 use super::tvc::{expected_pivot_args, Descriptor, POLL_INTERVAL};
 use crate::config::{app_config, lower_hex, read_json, ReleaseContext, SHA256_HEX_LEN};
 use crate::policy::load_mainnet_trust_file;
-use crate::tools::{bridge, capture_check, verify_live, Credentials};
+use crate::tools::Credentials;
 
 pub(crate) const OPERATIONS: [OperationKind; 2] = [
     OperationKind::ServicePublicKeys,
@@ -60,27 +58,18 @@ struct Manifest {
     manifest: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub(crate) struct Approved {
     pub(crate) manifest_digest: String,
     pub(crate) executable_digest: String,
-    #[serde(with = "wire_hex")]
     pub(crate) quorum_public_key: Vec<u8>,
     pub(crate) namespace: String,
     pub(crate) manifest_set: ManifestSetPolicy,
-    #[serde(skip_serializing)]
     pub(crate) manifest_nonce: u32,
-    #[serde(skip_serializing)]
     pub(crate) share_set_threshold: u32,
-    #[serde(skip_serializing)]
     pub(crate) qos_version: String,
-    #[serde(skip_serializing)]
     pub(crate) pivot_args: Vec<String>,
-    #[serde(skip_serializing)]
     pub(crate) container_url: String,
-    #[serde(skip_serializing)]
-    pub(crate) release_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +115,6 @@ struct VerifyCommonArgs<'a> {
     expected_args: &'a [String],
     quorum_public_key: &'a [u8],
     container_url: String,
-    release_id: String,
 }
 
 impl TurnkeyDeployment {
@@ -171,7 +159,6 @@ impl TurnkeyDeployment {
             expected_args: &descriptor.pivot_args,
             quorum_public_key,
             container_url,
-            release_id: extract_release_id(&descriptor.pivot_args).unwrap_or_default(),
         })?;
         ensure!(
             approved.executable_digest == descriptor.expected_pivot_digest,
@@ -215,7 +202,6 @@ impl TurnkeyDeployment {
             expected_args: &expected_args,
             quorum_public_key,
             container_url,
-            release_id,
         })
     }
 
@@ -250,8 +236,8 @@ impl TurnkeyDeployment {
             "approved manifest does not match the configured Quorum public key"
         );
         Ok(Approved {
-            manifest_digest: hex::encode(canonical_json_hash(&manifest)),
-            executable_digest: hex::encode(manifest.pivot.hash),
+            manifest_digest: encode_lower_hex(&canonical_json_hash(&manifest)),
+            executable_digest: encode_lower_hex(&manifest.pivot.hash),
             quorum_public_key: args.quorum_public_key.to_vec(),
             namespace: manifest.namespace.name.clone(),
             manifest_set: ManifestSetPolicy {
@@ -271,7 +257,6 @@ impl TurnkeyDeployment {
             qos_version: self.qos_version.clone(),
             pivot_args: manifest.pivot.args,
             container_url: args.container_url,
-            release_id: args.release_id,
         })
     }
 
@@ -282,8 +267,8 @@ impl TurnkeyDeployment {
             deploy_id: self.id.clone(),
             container_url: self.container_url().unwrap_or("<none>").to_owned(),
             qos_version: self.qos_version.clone(),
-            executable_digest: hex::encode(manifest.pivot.hash),
-            manifest_digest: hex::encode(canonical_json_hash(&manifest)),
+            executable_digest: encode_lower_hex(&manifest.pivot.hash),
+            manifest_digest: encode_lower_hex(&canonical_json_hash(&manifest)),
             manifest_nonce: manifest.namespace.nonce,
             pivot_args: manifest.pivot.args,
             manifest_set_threshold: manifest.manifest_set.threshold,
@@ -311,28 +296,9 @@ fn extract_release_id(args: &[String]) -> Option<String> {
         .map(|pair| pair[1].clone())
 }
 
-pub(crate) fn check_live_info_matches_deployment(
-    release: &ReleaseContext<'_>,
-    info: &ServiceInfo,
-    approved: &Approved,
-) -> Result<()> {
-    ensure!(
-        info.version == API_VERSION
-            && info.proof_type == SERVICE_PROOF_TYPE
-            && info.network == release.network()
-            && info.security_domain_id == release.app.security_domain_id
-            && info.quorum_key_id == release.app.quorum_key_id
-            && info.quorum_key_epoch == release.app.quorum_key_epoch
-            && info.supported_operations == OPERATIONS
-            && info.max_encrypted_request_bytes == MAX_ENCRYPTED_REQUEST_BYTES
-            && info.max_encrypted_response_bytes == MAX_ENCRYPTED_RESPONSE_BYTES
-            && hex::encode(info.manifest_digest) == approved.manifest_digest
-            && hex::encode(info.executable_digest) == approved.executable_digest
-            && info.quorum_public_key == approved.quorum_public_key
-            && (approved.release_id.is_empty() || info.release_id == approved.release_id),
-        "/v1/info does not match the approved deployment manifest"
-    );
-    Ok(())
+fn decode_sha256_hex(value: &str, label: &str) -> Result<[u8; SHA256_LEN]> {
+    decode_lower_hex_array(&value.to_ascii_lowercase())
+        .map_err(|_| anyhow::anyhow!("{label} must be {SHA256_LEN} bytes of hex"))
 }
 
 impl ReleaseContext<'_> {
@@ -369,10 +335,7 @@ impl ReleaseContext<'_> {
         deploy_id: &str,
         credentials: &Credentials,
     ) -> Result<TurnkeyDeployment> {
-        serde_json::from_slice(&capture_check(
-            &mut credentials.bridge(&["deployment", deploy_id]),
-        )?)
-        .context("decode authenticated Turnkey deployment")
+        credentials.get_tvc_deployment(deploy_id)
     }
 
     pub(crate) fn quorum_public_key(&self) -> Result<Vec<u8>> {
@@ -409,28 +372,19 @@ impl ReleaseContext<'_> {
         deployment.approve_live(self, deploy_id, &credentials.organization_id, &quorum_key)
     }
 
-    pub(crate) fn live_info(&self) -> Result<ServiceInfo> {
-        let output = capture_check(&mut bridge(&["info", &self.app.endpoint]))?;
-        serde_json::from_slice(&output).context("decode live discovery")
-    }
-
-    pub(crate) fn verify_live_attestation(
-        &self,
-        credentials: &Credentials,
-        info: &ServiceInfo,
-        approved: &Approved,
-    ) -> Result<()> {
-        check_live_info_matches_deployment(self, info, approved)?;
-        verify_live(
-            credentials,
-            &json!({
-                "endpoint": self.app.endpoint,
-                "info": info,
-                "approved": approved,
-                "qosIdentityPcrs": &self.config.qos_identity_pcrs,
-                "turnkeyTrustRootId": self.config.turnkey_trust_root_id,
-            }),
-        )?;
+    pub(crate) fn verify_live_attestation(&self, approved: &Approved) -> Result<()> {
+        let transport = ReqwestTransport::new().context("build live attestation HTTP client")?;
+        let check = LiveReplicaCheck {
+            endpoint: &self.app.endpoint,
+            quorum_key_id: &self.app.quorum_key_id,
+            quorum_key_epoch: self.app.quorum_key_epoch,
+            quorum_public_key: &approved.quorum_public_key,
+            manifest_digest: decode_sha256_hex(&approved.manifest_digest, "manifest_digest")?,
+            executable_digest: decode_sha256_hex(&approved.executable_digest, "executable_digest")?,
+            qos_identity_pcrs: self.config.qos_identity_pcrs,
+            turnkey_trust_root_id: &self.config.turnkey_trust_root_id,
+        };
+        verify_live_replica(&check, &transport).context("live attestation did not verify")?;
         println!(
             "verified live manifest {} at {}",
             approved.manifest_digest, self.app.endpoint
@@ -438,26 +392,14 @@ impl ReleaseContext<'_> {
         Ok(())
     }
 
-    pub(super) fn verify_live_cutover(
-        &self,
-        credentials: &Credentials,
-        approved: &Approved,
-    ) -> Result<()> {
+    pub(super) fn verify_live_cutover(&self, approved: &Approved) -> Result<()> {
         let deadline = Instant::now() + CUTOVER_PROPAGATION_TIMEOUT;
         loop {
-            let err = match self.live_info() {
-                Ok(info) => match check_live_info_matches_deployment(self, &info, approved) {
-                    Ok(()) => {
-                        return self.verify_live_attestation(credentials, &info, approved);
-                    }
-                    Err(err) => err,
-                },
-                Err(err) => err,
-            };
-            if Instant::now() >= deadline {
-                return Err(err);
+            match self.verify_live_attestation(approved) {
+                Ok(()) => return Ok(()),
+                Err(err) if Instant::now() >= deadline => return Err(err),
+                Err(_) => thread::sleep(POLL_INTERVAL),
             }
-            thread::sleep(POLL_INTERVAL);
         }
     }
 }

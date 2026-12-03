@@ -1,32 +1,30 @@
-//! Wire types and cryptographic primitives for the attested decryption service.
+//! Wire types, strict encoding, policy verification, and crypto primitives
+//! for the attested decryption service.
 
 #![forbid(unsafe_code)]
 
-pub mod body_limit;
 pub mod constants;
 pub mod crypto;
-pub mod decryption_service;
-pub mod digest;
 pub mod encoding;
 pub mod error;
-pub mod release;
-pub mod types;
+pub mod policy;
+pub mod protocol;
 
 pub use constants::{
     default_policy_url, DEFAULT_DEVNET_POLICY_URL, DEFAULT_MAINNET_POLICY_URL,
     DEFAULT_POLICY_CDN_ORIGIN,
 };
 pub use error::{ErrorCode, TvcError};
-pub use release::{
+pub use policy::{
     check_policy_monotonicity, policy_signing_digest, sign_release_policy,
     verify_signed_release_policy, verify_signed_release_policy_ignoring_expiry, IdentityPcrs,
-    MainnetTrust, PinnedReleaseAuthorities, ReleaseAuthorityKey,
+    MainnetTrust, ManifestSetMember, ManifestSetPolicy, PinnedReleaseAuthorities,
+    ReleaseAuthorityKey, ReleaseAuthoritySignature, ReleasePolicy, SignedReleasePolicy,
 };
-pub use types::{
-    AppProof, DecryptItem, DecryptLabel, EncryptedRequest, EncryptedResponse, HealthResponse,
-    HealthStatus, KdfMode, ManifestSetMember, ManifestSetPolicy, Network, OperationKind,
-    OperationProofPayload, QosPingChallenge, QosPingRequest, QosPingResponse,
-    ReleaseAuthoritySignature, ReleasePolicy, ServiceInfo, SignedReleasePolicy,
+pub use protocol::{
+    AppProof, DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedRequest, EncryptedResponse,
+    KdfMode, Network, OperationKind, OperationProofPayload, ServiceOperation, ServiceRequest,
+    ServiceResult, ViewGrant,
 };
 
 #[cfg(test)]

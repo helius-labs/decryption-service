@@ -3,8 +3,7 @@
   "files": {
     "canonical-u64.json": "adf29d66e4dd4509698b0eb48d17da07130cbbb9249779cd85bf245291fa10ec",
     "digests.json": "4d97104cd260d056ce40ade440c79dd6448b1f655df0c59b80ddedb970dd4d44",
-    "discovery-binding.json": "543830e0dbb1c15577e25c4692d44f46a05fcf27cc6c594262de64fa712f3dc1",
-    "http-skeleton.json": "3b1b963750080c3997f3945e7751c33063aae8e9df8cec69f285ec6f12f40955",
+    "http-skeleton.json": "8be14d0cfc075033014b3f407dc0b30fe27a85561f95c71d1e8d961ce1451819",
     "jcs-object-sort.json": "58d5e81815ffd1c39ec0cd3a3fda05ca50901875a13821ff05756f8f92a5783e",
     "json-reject.json": "3108301e4d4e0f648add6e0e9bc1b835b7ea1921ac24ff0b7f7e2a1cd5f79640",
     "p256-signatures.json": "dd4ca4b508d49f6e3e5b8b4c85a1eb84d4dc9a1314c354e489031750636fd502",

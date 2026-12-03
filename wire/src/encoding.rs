@@ -13,54 +13,24 @@ pub fn encode_lower_hex(bytes: &[u8]) -> String {
     ::hex::encode(bytes)
 }
 
-pub(crate) fn push_lower_hex(out: &mut Vec<u8>, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize]);
-        out.push(HEX[(b & 0x0f) as usize]);
-    }
-}
-
-pub(crate) fn push_lower_hex_str(out: &mut String, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-}
-
 pub fn decode_lower_hex(input: &str) -> Result<Vec<u8>, TvcError> {
-    if !input
-        .bytes()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if input.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(TvcError::new(ErrorCode::InvalidHex));
     }
     ::hex::decode(input).map_err(|_| TvcError::new(ErrorCode::InvalidHex))
 }
 
 pub fn decode_lower_hex_array<const N: usize>(input: &str) -> Result<[u8; N], TvcError> {
-    let bytes = decode_lower_hex(input)?;
-    bytes
+    decode_lower_hex(input)?
         .try_into()
         .map_err(|_| TvcError::new(ErrorCode::InvalidHex))
 }
 
-pub fn encode_decimal_u64(value: u64) -> String {
-    value.to_string()
-}
-
 pub fn decode_decimal_u64(input: &str) -> Result<u64, TvcError> {
-    if input.is_empty() {
-        return Err(TvcError::new(ErrorCode::InvalidDecimal));
-    }
-    if input.as_bytes()[0] == b'+' || input.as_bytes()[0] == b'-' {
-        return Err(TvcError::new(ErrorCode::InvalidDecimal));
-    }
-    if input.len() > 1 && input.as_bytes()[0] == b'0' {
-        return Err(TvcError::new(ErrorCode::InvalidDecimal));
-    }
-    if !input.bytes().all(|b| b.is_ascii_digit()) {
+    if input.is_empty()
+        || (input.len() > 1 && input.as_bytes()[0] == b'0')
+        || !input.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(TvcError::new(ErrorCode::InvalidDecimal));
     }
     input
@@ -68,8 +38,7 @@ pub fn decode_decimal_u64(input: &str) -> Result<u64, TvcError> {
         .map_err(|_| TvcError::new(ErrorCode::InvalidDecimal))
 }
 
-/// `#[serde(with = "hex")]`: binary fields as lowercase hex strings, alone,
-/// optional, or in an array.
+/// `#[serde(with = "hex")]`: binary fields as lowercase hex strings.
 pub mod hex {
     use serde::de::{self, Deserialize, Deserializer};
     use serde::ser::Serializer;
@@ -109,21 +78,6 @@ pub mod hex {
         }
     }
 
-    impl Hex for Option<Vec<u8>> {
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            match self {
-                Some(bytes) => serializer.serialize_some(&encode_lower_hex(bytes)),
-                None => serializer.serialize_none(),
-            }
-        }
-
-        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            Option::<String>::deserialize(deserializer)?
-                .map(|value| decode_lower_hex(&value).map_err(de::Error::custom))
-                .transpose()
-        }
-    }
-
     impl Hex for Vec<Vec<u8>> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             serializer.collect_seq(self.iter().map(|value| encode_lower_hex(value)))
@@ -136,19 +90,6 @@ pub mod hex {
                 .collect()
         }
     }
-
-    impl<const N: usize> Hex for Vec<[u8; N]> {
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.collect_seq(self.iter().map(|value| encode_lower_hex(value)))
-        }
-
-        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            Vec::<String>::deserialize(deserializer)?
-                .iter()
-                .map(|value| decode_lower_hex_array(value).map_err(de::Error::custom))
-                .collect()
-        }
-    }
 }
 
 /// `#[serde(with = "decimal_u64")]`: a `u64` as a canonical decimal string.
@@ -156,10 +97,10 @@ pub mod decimal_u64 {
     use serde::de::{self, Deserialize, Deserializer};
     use serde::ser::Serializer;
 
-    use super::{decode_decimal_u64, encode_decimal_u64};
+    use super::decode_decimal_u64;
 
     pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&encode_decimal_u64(*value))
+        serializer.serialize_str(&value.to_string())
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
@@ -264,15 +205,10 @@ pub(crate) fn parse_strict_value(input: &str) -> Result<Value, TvcError> {
     Ok(value)
 }
 
-/// Deserialize a typed value from an already-validated JSON DOM tree, preserving
-/// strict error classification.
-pub fn from_strict_value<T: DeserializeOwned>(value: Value) -> Result<T, TvcError> {
-    serde_json::from_value(value).map_err(|error| TvcError::new(classify_json_error(&error)))
-}
-
 /// Parse JSON, rejecting duplicate keys, unknown fields (via serde), and trailing data.
 pub fn parse_strict_json<T: DeserializeOwned>(input: &str) -> Result<T, TvcError> {
-    from_strict_value(parse_strict_value(input)?)
+    serde_json::from_value(parse_strict_value(input)?)
+        .map_err(|error| TvcError::new(classify_json_error(&error)))
 }
 
 pub fn to_canonical_value<T: Serialize>(value: &T) -> Result<Value, TvcError> {
@@ -337,40 +273,19 @@ fn append_jcs(out: &mut Vec<u8>, value: &Value) -> Result<(), TvcError> {
     Ok(())
 }
 
-/// RFC 8785 JSON Canonicalization Scheme over a JSON value, pre-sizing the output buffer.
-pub fn canonicalize_json_value_with_capacity(
-    value: &Value,
-    capacity: usize,
-) -> Result<String, TvcError> {
-    let mut out = Vec::with_capacity(capacity);
-    append_jcs(&mut out, value)?;
-    String::from_utf8(out).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))
-}
-
 /// RFC 8785 JSON Canonicalization Scheme over a JSON value.
 pub fn canonicalize_json_value(value: &Value) -> Result<String, TvcError> {
-    canonicalize_json_value_with_capacity(value, 0)
-}
-
-pub fn canonicalize_json_str(input: &str) -> Result<String, TvcError> {
-    canonicalize_json_value_with_capacity(&parse_strict_value(input)?, input.len())
+    let mut out = Vec::new();
+    append_jcs(&mut out, value)?;
+    String::from_utf8(out).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))
 }
 
 pub fn jcs_serialize<T: Serialize>(value: &T) -> Result<String, TvcError> {
     canonicalize_json_value(&to_canonical_value(value)?)
 }
 
-/// Parse strict JSON and verify it is already in RFC 8785 canonical form in one pass,
-/// returning the parsed `Value` so callers do not need to re-parse the input string.
-pub fn parse_strict_canonical_value(input: &str) -> Result<Value, TvcError> {
-    let value = parse_strict_value(input)?;
-    let canonical = canonicalize_json_value_with_capacity(&value, input.len())?;
-    if canonical != input {
-        return Err(TvcError::new(ErrorCode::InvalidCanonicalJson));
-    }
-    Ok(value)
-}
-
 pub fn is_rfc8785(input: &str) -> bool {
-    parse_strict_canonical_value(input).is_ok()
+    parse_strict_value(input)
+        .and_then(|value| canonicalize_json_value(&value))
+        .is_ok_and(|canonical| canonical == input)
 }

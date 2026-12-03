@@ -1,13 +1,27 @@
-//! JSON response builders, Boot Proof response splicing, and HTTP error mapping.
+//! JSON response builders and HTTP error mapping.
 
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use http::{Response, StatusCode};
 use http_body_util::Full;
+use serde::Serialize;
+use serde_json::value::RawValue;
 
 use crate::error::{OperationError, PublicError};
 
 pub(crate) type ResponseBody = Full<Bytes>;
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OperatedBody<'a> {
+    response: &'a RawValue,
+    boot_proof: &'a RawValue,
+}
 
 fn status_code(error: PublicError) -> StatusCode {
     match error {
@@ -21,8 +35,10 @@ fn status_code(error: PublicError) -> StatusCode {
 }
 
 pub(crate) fn error(error: PublicError) -> Response<ResponseBody> {
-    let name: &'static str = error.into();
-    let body = format!("{{\"error\":\"{name}\"}}");
+    let body = serde_json::to_vec(&ErrorBody {
+        error: error.as_str(),
+    })
+    .expect("ErrorBody serialization");
     if error == PublicError::RateLimited {
         return Response::builder()
             .status(status_code(error))
@@ -54,20 +70,15 @@ pub(crate) fn ok_no_store(body: impl Into<Bytes>) -> Response<ResponseBody> {
         .expect("static ok_no_store response headers")
 }
 
-/// Splices a pre-serialized `EncryptedResponse` and pre-serialized `BootProof`
-/// into the `{"response":...,"bootProof":...}` payload without re-parsing either.
-pub(crate) fn compose_operated(response_json: &str, boot_proof_json: &[u8]) -> Vec<u8> {
-    const PREFIX: &[u8] = br#"{"response":"#;
-    const MIDDLE: &[u8] = br#","bootProof":"#;
-    let mut out = Vec::with_capacity(
-        PREFIX.len() + response_json.len() + MIDDLE.len() + boot_proof_json.len() + 1,
-    );
-    out.extend_from_slice(PREFIX);
-    out.extend_from_slice(response_json.as_bytes());
-    out.extend_from_slice(MIDDLE);
-    out.extend_from_slice(boot_proof_json);
-    out.push(b'}');
-    out
+/// Serializes `{"response":<jcs EncryptedResponse>,"bootProof":<BootProof>}`
+/// without re-parsing either pre-serialized JSON value.
+pub(crate) fn compose_operated(response_json: String, boot_proof: &RawValue) -> Vec<u8> {
+    let response = RawValue::from_string(response_json).expect("valid JSON response");
+    serde_json::to_vec(&OperatedBody {
+        response: &response,
+        boot_proof,
+    })
+    .expect("OperatedBody serialization")
 }
 
 fn json(status: StatusCode, body: impl Into<Bytes>) -> Response<ResponseBody> {

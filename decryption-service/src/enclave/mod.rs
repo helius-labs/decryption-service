@@ -17,8 +17,7 @@ use qos_core::protocol::services::boot::PivotConfigV2;
 use qos_core::{EPHEMERAL_KEY_FILE, MANIFEST_FILE, QUORUM_FILE};
 use qos_nsm::{Nsm, NsmProvider};
 use qos_p256::P256Pair;
-use spr_decryption_wire::encoding::jcs_serialize;
-use spr_decryption_wire::types::{HealthResponse, HealthStatus, ServiceInfo};
+use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
 use crate::enclave::attestation::build_boot_proof;
@@ -27,33 +26,24 @@ use crate::enclave::release::Release;
 use crate::http::limits::{ConcurrencyLimits, InFlightLimiter};
 use crate::ops::keys::{self, MASTER_SEED_LEN};
 
-/// A running release: advertised discovery metadata, QOS keys, cached Quorum
+/// A running release: measured launch configuration, QOS keys, cached Quorum
 /// master seed, self-attested Nitro Boot Proof, NSM-anchored clock, and admission limits.
 pub struct Service {
-    pub(crate) info: ServiceInfo,
-    pub(crate) health_json: Option<String>,
-    pub(crate) info_json: Option<String>,
+    pub(crate) release: Release,
     pub(crate) ephemeral: P256Pair,
     pub(crate) quorum: P256Pair,
     pub(crate) master_seed: Zeroizing<[u8; MASTER_SEED_LEN]>,
-    pub(crate) boot_proof: Option<String>,
+    pub(crate) boot_proof: Option<Arc<RawValue>>,
     pub(crate) clock: EnclaveClock,
     pub(crate) limits: InFlightLimiter,
 }
 
 impl Service {
-    #[cfg(any(feature = "local-dev", test))]
-    pub(crate) fn new(info: ServiceInfo, ephemeral: P256Pair, quorum: P256Pair) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(release: Release, ephemeral: P256Pair, quorum: P256Pair) -> Self {
         let master_seed = keys::master_seed(&quorum);
-        let health_json = jcs_serialize(&HealthResponse {
-            status: HealthStatus::Healthy,
-        })
-        .ok();
-        let info_json = jcs_serialize(&info).ok();
         Self {
-            info,
-            health_json,
-            info_json,
+            release,
             ephemeral,
             quorum,
             master_seed,
@@ -63,16 +53,10 @@ impl Service {
         }
     }
 
-    #[cfg(feature = "local-dev")]
-    pub(crate) fn new_local(info: ServiceInfo, ephemeral: P256Pair, quorum: P256Pair) -> Self {
-        let mut service = Self::new(info, ephemeral, quorum);
-        service.boot_proof = Some("null".to_owned());
-        service
-    }
-
     #[cfg(test)]
     pub(crate) fn with_test_boot_proof(mut self) -> Self {
-        self.boot_proof = Some("null".to_owned());
+        let null = RawValue::from_string("null".to_owned()).expect("valid JSON");
+        self.boot_proof = Some(Arc::from(null));
         self
     }
 
@@ -94,9 +78,9 @@ impl Service {
         self
     }
 
-    /// Loads the QOS keys from canonical paths, binds discovery to the approved
-    /// manifest, requests this replica's Nitro Boot Proof from `/dev/nsm`, and
-    /// anchors the enclave clock to NSM.
+    /// Loads the QOS keys from canonical paths, verifies the approved manifest,
+    /// requests this replica's Nitro Boot Proof from `/dev/nsm`, and anchors the
+    /// enclave clock to NSM.
     ///
     /// `argv` is `std::env::args().skip(1)` and must equal the manifest's pivot arguments.
     pub fn load(release: Release) -> io::Result<Self> {
@@ -161,21 +145,13 @@ impl Service {
             clock_max_staleness,
         )?);
 
-        let info = release.service_info(manifest_digest, manifest.pivot.hash, &quorum);
-        let health_json = jcs_serialize(&HealthResponse {
-            status: HealthStatus::Healthy,
-        })
-        .ok();
-        let info_json = jcs_serialize(&info).ok();
         let master_seed = keys::master_seed(&quorum);
         Ok(Self {
-            info,
-            health_json,
-            info_json,
+            release,
             ephemeral,
             quorum,
             master_seed,
-            boot_proof: Some(boot_proof.json),
+            boot_proof: Some(Arc::from(boot_proof.json)),
             clock: EnclaveClock::nsm(clock),
             limits: InFlightLimiter::new(ConcurrencyLimits::default()),
         })

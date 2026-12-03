@@ -3,7 +3,7 @@
 use std::io::Cursor;
 
 use serde_json::json;
-use spr_decryption_wire::types::Network;
+use spr_decryption_wire::protocol::Network;
 
 use crate::deploy::{
     check_candidate_nonce, confirm_operator_approval, format_review_diff, image_digest,

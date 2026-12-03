@@ -4,14 +4,10 @@ use http::{Request, StatusCode};
 use qos_p256::P256Pair;
 use solana_pubkey::Pubkey;
 use spr_decryption_wire::constants::API_VERSION;
-use spr_decryption_wire::crypto::public_key_uncompressed;
-use spr_decryption_wire::decryption_service::{
-    decrypt_message, service_request_digest, DecryptedOutputs, ServiceOperation, ServiceRequest,
-    ServiceResult, SERVICE_PROOF_TYPE,
-};
 use spr_decryption_wire::encoding::{jcs_serialize, parse_strict_json};
-use spr_decryption_wire::types::{
-    DecryptItem, DecryptLabel, EncryptedRequest, Network, ServiceInfo,
+use spr_decryption_wire::protocol::{
+    decrypt_message, service_request_digest, DecryptItem, DecryptLabel, DecryptedOutputs,
+    EncryptedRequest, Network, ServiceOperation, ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
 };
 use spr_keypair::viewing_key::random_salt;
 use spr_keypair::{NullifierKey, ViewingKey, X25519Pubkey};
@@ -29,8 +25,11 @@ fn recipient_signer() -> SigningKey {
     SigningKey::from_bytes(&[5; 32])
 }
 
-fn response_public_key(secret: &[u8; 32]) -> p256::PublicKey {
-    p256::SecretKey::from_slice(secret).unwrap().public_key()
+fn response_public_key_bytes(secret: &[u8; 32]) -> Vec<u8> {
+    testing::response_key(secret)
+        .public_key()
+        .to_bytes()
+        .to_vec()
 }
 
 fn other(network: Network) -> Network {
@@ -45,8 +44,7 @@ fn service_with_quorum_seed_and_network(quorum_seed: u8, network: Network) -> Se
     let ephemeral = P256Pair::generate().unwrap();
     let mut release = testing::release();
     release.network = network;
-    let info = release.service_info([0x22; 32], [0x33; 32], &quorum);
-    Service::new(info, ephemeral, quorum)
+    Service::new(release, ephemeral, quorum)
 }
 
 fn service_with_quorum_seed(quorum_seed: u8) -> Service {
@@ -58,20 +56,18 @@ fn service() -> Service {
 }
 
 fn request(service: &Service, operation: ServiceOperation) -> ServiceRequest {
-    let info = &service.info;
     ServiceRequest {
         version: API_VERSION,
         request_id: [0x77; 32],
-        quorum_key_id: info.quorum_key_id.clone(),
-        quorum_key_epoch: info.quorum_key_epoch,
-        client_response_public_key: public_key_uncompressed(&response_public_key(&RESPONSE_SECRET))
-            .to_vec(),
+        quorum_key_id: service.release.quorum_key_id.clone(),
+        quorum_key_epoch: service.release.quorum_key_epoch,
+        client_response_public_key: response_public_key_bytes(&RESPONSE_SECRET),
         operation,
     }
 }
 
 fn envelope(service: &Service, request: &ServiceRequest) -> EncryptedRequest {
-    testing::encrypt_request(&service.info, &jcs_serialize(request).unwrap())
+    testing::encrypt_request(service, &jcs_serialize(request).unwrap())
 }
 
 /// Opens an answer as a client does.

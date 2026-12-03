@@ -1,4 +1,5 @@
-//! Independently pinned release-policy signatures.
+//! Release-policy wire types, pinned mainnet trust anchors, threshold
+//! signature verification, and monotonicity checks.
 //!
 //! Signatures cover `RELEASE_POLICY_DOMAIN || 0x00 || JCS(policy)` with
 //! 64-byte raw low-S P-256. Empty signatures fail closed. Duplicate and
@@ -14,11 +15,12 @@ use crate::constants::{
     MAX_SAFE_INTEGER, MIN_MAINNET_THRESHOLD, QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN,
     SEC1_UNCOMPRESSED_LEN, SHA256_LEN, SHA384_LEN,
 };
-use crate::crypto::{parse_uncompressed_sec1, sign_p256_prehash, verify_p256_prehash};
-use crate::digest::release_policy_digest;
+use crate::crypto::{
+    parse_uncompressed_sec1, release_policy_digest, sign_p256_prehash, verify_p256_prehash,
+};
 use crate::encoding::{decimal_u64, hex, jcs_serialize};
 use crate::error::{ErrorCode, TvcError};
-use crate::types::{ManifestSetPolicy, Network, ReleasePolicy, SignedReleasePolicy};
+use crate::protocol::{Network, OperationKind};
 
 /// Pinned Nitro PCR0–PCR3 values identifying a QOS enclave image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -32,6 +34,90 @@ pub struct IdentityPcrs {
     pub pcr2: [u8; SHA384_LEN],
     #[serde(rename = "3", with = "hex")]
     pub pcr3: [u8; SHA384_LEN],
+}
+
+/// One manifest-set member: alias and QOS public key (`encrypt || sign`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManifestSetMember {
+    pub alias: String,
+    #[serde(with = "hex")]
+    pub public_key: Vec<u8>,
+}
+
+/// The operators who may approve a manifest. The client pins this set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManifestSetPolicy {
+    pub threshold: u32,
+    pub members: Vec<ManifestSetMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReleasePolicy {
+    pub version: u8,
+    pub network: Network,
+    #[serde(with = "hex")]
+    pub security_domain_id: [u8; SHA256_LEN],
+    /// QOS namespace name. A manifest for any other namespace is rejected.
+    pub namespace: String,
+    pub manifest_set: ManifestSetPolicy,
+    /// Manifests below this nonce are rejected. The floor starts at zero.
+    #[serde(with = "decimal_u64")]
+    pub minimum_manifest_nonce: u64,
+    /// Allowed QOS Nitro identity PCR0–3 tuples (`1..=2`, distinct).
+    pub allowed_qos_identity_pcrs: Vec<IdentityPcrs>,
+    pub quorum_key_id: String,
+    #[serde(with = "decimal_u64")]
+    pub quorum_key_epoch: u64,
+    #[serde(with = "hex")]
+    pub quorum_public_key: Vec<u8>,
+    pub allowed_operations: Vec<OperationKind>,
+    pub max_encrypted_request_bytes: u32,
+    pub max_encrypted_response_bytes: u32,
+    pub turnkey_trust_root_id: String,
+    #[serde(with = "decimal_u64")]
+    pub valid_from_ms: u64,
+    #[serde(with = "decimal_u64")]
+    pub expires_at_ms: u64,
+    #[serde(with = "decimal_u64")]
+    pub revocation_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReleaseAuthoritySignature {
+    pub key_id: String,
+    #[serde(with = "hex")]
+    pub signature: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignedReleasePolicy {
+    pub policy: ReleasePolicy,
+    pub authority_set_id: String,
+    pub signatures: Vec<ReleaseAuthoritySignature>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReleaseAuthorityKey {
+    pub key_id: String,
+    #[serde(with = "hex")]
+    pub public_key: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PinnedReleaseAuthorities {
+    pub authority_set_id: String,
+    pub threshold: u8,
+    pub keys: Vec<ReleaseAuthorityKey>,
+    /// Policies below the epoch are revoked.
+    #[serde(with = "decimal_u64")]
+    pub minimum_revocation_epoch: u64,
 }
 
 /// Pinned mainnet trust root shared by client verification and release tooling.
@@ -115,25 +201,6 @@ impl MainnetTrust {
         }
         Ok(())
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReleaseAuthorityKey {
-    pub key_id: String,
-    #[serde(with = "hex")]
-    pub public_key: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PinnedReleaseAuthorities {
-    pub authority_set_id: String,
-    pub threshold: u8,
-    pub keys: Vec<ReleaseAuthorityKey>,
-    /// Policies below the epoch are revoked.
-    #[serde(with = "decimal_u64")]
-    pub minimum_revocation_epoch: u64,
 }
 
 pub fn policy_signing_digest(policy: &ReleasePolicy) -> Result<[u8; SHA256_LEN], TvcError> {

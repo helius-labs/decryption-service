@@ -1,29 +1,23 @@
 //! Indexer page sizing against the 10 MiB body cap (INV-07).
 
-use spr_decryption_wire::body_limit::{encrypted_request_http_len, max_inner_len, qos_frame_len};
 use spr_decryption_wire::constants::{
     API_VERSION, EMPTY_RECIPIENT_CIPHERTEXT_LEN, QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN,
     SEC1_UNCOMPRESSED_LEN, TVC_APP_PROOF_SCHEME, UTXOS_PER_SIGNATURE,
 };
-use spr_decryption_wire::decryption_service::{
-    parse_service_request, ServiceOperation, ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
-    X25519_PUBLIC_KEY_LEN,
-};
 use spr_decryption_wire::encoding::jcs_serialize;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-use spr_decryption_wire::types::{
-    AppProof, DecryptItem, DecryptLabel, EncryptedResponse, KdfMode, OperationKind,
-    OperationProofPayload,
+use spr_decryption_wire::protocol::{
+    encrypted_request_http_len, max_inner_len, parse_service_request, qos_frame_len, AppProof,
+    DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedResponse, KdfMode, OperationKind,
+    OperationProofPayload, ServiceOperation, ServiceRequest, ServiceResult, NULLIFIER_SECRET_LEN,
+    SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
 };
 use spr_keypair::constants::{BLINDING_LEN, SALT_LEN};
 use spr_keypair::x25519::X25519_PUBKEY_LEN as SPR_X25519_PUBLIC_KEY_LEN;
 
 #[test]
 fn key_lengths_match_spr_keypair() {
-    assert_eq!(
-        spr_decryption_wire::decryption_service::NULLIFIER_SECRET_LEN,
-        BLINDING_LEN
-    );
+    assert_eq!(NULLIFIER_SECRET_LEN, BLINDING_LEN);
     assert_eq!(X25519_PUBLIC_KEY_LEN, SPR_X25519_PUBLIC_KEY_LEN);
 }
 
@@ -60,8 +54,8 @@ pub fn page_decrypt_request() -> ServiceRequest {
 
 /// Canonical result for the same page: 50-byte plaintexts and the nullifier secret.
 fn page_decrypt_result() -> ServiceResult {
-    ServiceResult::Decrypt(spr_decryption_wire::decryption_service::DecryptedOutputs {
-        nullifier_secret: [0; spr_decryption_wire::decryption_service::NULLIFIER_SECRET_LEN],
+    ServiceResult::Decrypt(DecryptedOutputs {
+        nullifier_secret: [0; NULLIFIER_SECRET_LEN],
         plaintexts: vec![vec![0; EMPTY_RECIPIENT_CIPHERTEXT_LEN]; UTXOS_PER_SIGNATURE],
     })
 }

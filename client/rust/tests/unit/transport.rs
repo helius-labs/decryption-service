@@ -135,16 +135,10 @@ fn maps_http_error_statuses_and_rejects_malformed_api_key_headers() {
             Expected::RateLimited(None),
         ),
         (
-            "/v1/ping",
+            "/v1/decryption/operations",
             400,
             None,
-            Expected::Protocol(ErrorCode::BootProofUnverified),
-        ),
-        (
-            "/v1/info",
-            404,
-            None,
-            Expected::Protocol(ErrorCode::DiscoveryUntrusted),
+            Expected::Protocol(ErrorCode::TurnkeyEvidenceInvalid),
         ),
         ("/v1/decryption/operations", 503, None, Expected::Transport),
     ];

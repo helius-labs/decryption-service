@@ -14,7 +14,7 @@ pub(crate) enum OperationError {
 }
 
 /// Unauthenticated public HTTP errors serialized as `{"error":"<Variant>"}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicError {
     RequestTooLarge,
     MethodNotAllowed,
@@ -22,6 +22,19 @@ pub enum PublicError {
     RateLimited,
     Unavailable,
     InvalidRequest,
+}
+
+impl PublicError {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::RequestTooLarge => "RequestTooLarge",
+            Self::MethodNotAllowed => "MethodNotAllowed",
+            Self::NotFound => "NotFound",
+            Self::RateLimited => "RateLimited",
+            Self::Unavailable => "Unavailable",
+            Self::InvalidRequest => "InvalidRequest",
+        }
+    }
 }
 
 impl From<OperationError> for PublicError {

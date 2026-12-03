@@ -7,13 +7,23 @@ use base64::Engine as _;
 use qos_nsm::nitro::unsafe_attestation_doc_from_der;
 use qos_nsm::types::{NsmRequest, NsmResponse};
 use qos_nsm::NsmProvider;
+use serde::Serialize;
+use serde_json::value::RawValue;
 use spr_decryption_wire::constants::{QOS_P256_PUBLIC_LEN, SHA256_LEN};
 use spr_decryption_wire::encoding::encode_lower_hex;
 
-/// Pre-serialized Boot Proof JSON (`{"awsAttestationDocB64":...,"ephemeralPublicKeyHex":...,"qosManifestEnvelopeB64":...}`)
-/// alongside the hypervisor-signed timestamp from the attestation document.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BootProofWire {
+    aws_attestation_doc_b64: String,
+    ephemeral_public_key_hex: String,
+    qos_manifest_envelope_b64: String,
+}
+
+/// Pre-serialized Boot Proof JSON alongside the hypervisor-signed timestamp from
+/// the attestation document.
 pub(crate) struct BootProofBundle {
-    pub json: String,
+    pub json: Box<RawValue>,
     pub attestation_timestamp_ms: u64,
 }
 
@@ -71,15 +81,13 @@ pub(crate) fn build_boot_proof(
         ));
     }
 
-    let aws_attestation_doc_b64 = STANDARD.encode(&document);
-    let ephemeral_public_key_hex = encode_lower_hex(ephemeral_public_key);
-    let qos_manifest_envelope_b64 = STANDARD.encode(manifest_envelope_bytes);
-
-    // Base64 and lowercase hex contain no JSON-escapable characters, and keys
-    // are emitted in canonical alphabetical order matching the client contract.
-    let json = format!(
-        r#"{{"awsAttestationDocB64":"{aws_attestation_doc_b64}","ephemeralPublicKeyHex":"{ephemeral_public_key_hex}","qosManifestEnvelopeB64":"{qos_manifest_envelope_b64}"}}"#,
-    );
+    let serialized = serde_json::to_string(&BootProofWire {
+        aws_attestation_doc_b64: STANDARD.encode(&document),
+        ephemeral_public_key_hex: encode_lower_hex(ephemeral_public_key),
+        qos_manifest_envelope_b64: STANDARD.encode(manifest_envelope_bytes),
+    })
+    .map_err(io::Error::other)?;
+    let json = RawValue::from_string(serialized).map_err(io::Error::other)?;
 
     Ok(BootProofBundle {
         json,

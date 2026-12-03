@@ -115,12 +115,8 @@ authorities signs the policy digest with P-256. The client enforces the
 policy's validity window and revocation floor. See
 [Client verification](../docs/spec.md#client-verification).
 
-- `GET /v1/info` is for the release tool and the local testkit. A wallet does not read it.
-- `POST /v1/ping` takes `version` and `encrypted_challenge`. The decrypted
-  JSON has `type = spr.decryption_service.qos_ping.v1`, `version`, and a random 32-byte
-  `challenge`. The response contains `version` and an App Proof on the
-  exact challenge JSON.
-- `GET /health` reports process readiness.
+- `POST /v1/decryption/operations` executes `PublicKeys` or `Decrypt` and splices the replica's self-attested Boot Proof alongside `EncryptedResponse`.
+- `GET /health` reports process readiness (`{"status":"Healthy"}`).
 
 ## Fixtures
 

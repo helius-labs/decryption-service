@@ -6,8 +6,8 @@ use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 use spr_decryption_wire::constants::default_policy_url;
-use spr_decryption_wire::release::IdentityPcrs;
-use spr_decryption_wire::types::{Network, ReleasePolicy, SignedReleasePolicy};
+use spr_decryption_wire::policy::{IdentityPcrs, ReleasePolicy, SignedReleasePolicy};
+use spr_decryption_wire::protocol::Network;
 use zeroize::Zeroizing;
 
 use super::ceremony::{
@@ -171,8 +171,7 @@ impl ReleaseContext<'_> {
             .context("no live deployment found for configured app")?;
         let approved = self.approved_live_deployment(&live_id, &credentials)?;
         check_policy_accepts_deployment(policy, &approved, &self.config.qos_identity_pcrs)?;
-        let info = self.live_info()?;
-        self.verify_live_attestation(&credentials, &info, &approved)
+        self.verify_live_attestation(&approved)
     }
 
     pub(crate) fn policy_propose(&self, args: &PolicyProposeArgs) -> Result<()> {
@@ -183,8 +182,7 @@ impl ReleaseContext<'_> {
         let live_id = live_deployment_id(&self.app.app_id)?
             .context("no live deployment found; promote a deployment before proposing a policy")?;
         let approved = self.approved_live_deployment(&live_id, &credentials)?;
-        let info = self.live_info()?;
-        self.verify_live_attestation(&credentials, &info, &approved)?;
+        self.verify_live_attestation(&approved)?;
 
         let extra_qos_pcrs: Option<IdentityPcrs> =
             args.extra_qos_pcrs.as_deref().map(read_json).transpose()?;

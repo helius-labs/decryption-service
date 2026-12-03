@@ -75,13 +75,6 @@ impl ReqwestTransport {
         api_key: Option<&str>,
         max_bytes: usize,
     ) -> Result<Vec<u8>, ClientError> {
-        let failure = if url.ends_with("/v1/ping") {
-            ErrorCode::BootProofUnverified
-        } else if url.ends_with("/v1/info") {
-            ErrorCode::DiscoveryUntrusted
-        } else {
-            ErrorCode::TurnkeyEvidenceInvalid
-        };
         let mut request = self
             .client
             .post(url)
@@ -96,7 +89,7 @@ impl ReqwestTransport {
         read(
             request.send().map_err(|_| ClientError::Transport)?,
             max_bytes,
-            failure,
+            ErrorCode::TurnkeyEvidenceInvalid,
         )
     }
 }

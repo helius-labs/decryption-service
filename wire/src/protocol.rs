@@ -1,18 +1,21 @@
-//! The decryption service: requests, results and the messages an owner signs.
+//! Encrypted operations, decryption requests/results, view grants, off-chain
+//! authorization messages, and request body sizing.
+
+use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::body_limit::{ensure_within_body, ensure_within_body_len};
-use crate::constants::SHA256_LEN;
-use crate::digest::domain_separated_hash;
+use crate::constants::{
+    API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, QOS_ENVELOPE_OVERHEAD, SHA256_LEN,
+};
+use crate::crypto::domain_separated_hash;
 use crate::encoding::{
-    self, canonicalize_json_value, canonicalize_json_value_with_capacity, decimal_u64,
-    encode_lower_hex, hex,
+    self, canonicalize_json_value, decimal_u64, encode_lower_hex, hex, jcs_serialize,
 };
 use crate::error::{ErrorCode, TvcError};
-use crate::types::{DecryptItem, Network, OperationKind};
 
 pub const SERVICE_PROOF_TYPE: &str = "spr.decryption_service.v1";
 pub const SERVICE_REQUEST_DIGEST_DOMAIN: &[u8] = b"SPR_DECRYPTION_SERVICE_REQUEST_V1";
@@ -39,6 +42,118 @@ const OFFCHAIN_SIGNER_COUNT: u8 = 1;
 /// Solana off-chain message v0 prefix: magic, version, domain, format, signer count, signer, length.
 const OFFCHAIN_HEADER_LEN: usize =
     OFFCHAIN_MESSAGE_MAGIC.len() + 1 + SHA256_LEN + 1 + 1 + ADDRESS_LEN + size_of::<u16>();
+
+/// The Solana network the release serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum Network {
+    Devnet,
+    Mainnet,
+}
+
+impl Network {
+    /// The wire name, which is also the Zolana network name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Devnet => "devnet",
+            Self::Mainnet => "mainnet",
+        }
+    }
+}
+
+impl Display for Network {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Operation named in the release policy and in the App Proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum OperationKind {
+    ServicePublicKeys,
+    ServiceDecrypt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum DecryptLabel {
+    Transfer,
+    RingDeposit,
+}
+
+/// Key schedule for one recipient ciphertext. The ciphertext bytes do not carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum KdfMode {
+    /// HKDF-SHA256 and AES-256-CTR. This schedule is outside the proof.
+    HkdfSha256Ctr,
+}
+
+/// One ciphertext to open with a viewing key the enclave holds. The client decodes the output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecryptItem {
+    #[serde(with = "hex")]
+    pub ciphertext: Vec<u8>,
+    /// The sender's ephemeral X25519 viewing key from the transaction or deposit.
+    #[serde(with = "hex")]
+    pub ephemeral_viewing_public_key: Vec<u8>,
+    #[serde(with = "hex")]
+    pub salt: Vec<u8>,
+    /// Zero for a ring deposit, which carries one envelope.
+    #[serde(with = "decimal_u64")]
+    pub slot_index: u64,
+    pub label: DecryptLabel,
+    pub kdf: KdfMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptedRequest {
+    pub version: u8,
+    pub quorum_key_id: String,
+    #[serde(with = "decimal_u64")]
+    pub quorum_key_epoch: u64,
+    #[serde(with = "hex")]
+    pub ciphertext: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppProof {
+    pub scheme: String,
+    #[serde(with = "hex")]
+    pub public_key: Vec<u8>,
+    pub proof_payload: String,
+    #[serde(with = "hex")]
+    pub signature: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptedResponse {
+    pub version: u8,
+    #[serde(with = "hex")]
+    pub request_id: [u8; SHA256_LEN],
+    #[serde(with = "hex")]
+    pub encrypted_result: Vec<u8>,
+    pub tvc_app_proof: AppProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationProofPayload {
+    pub r#type: String,
+    pub version: u8,
+    #[serde(with = "hex")]
+    pub request_id: [u8; SHA256_LEN],
+    #[serde(with = "hex")]
+    pub request_digest: [u8; SHA256_LEN],
+    #[serde(with = "hex")]
+    pub result_digest: [u8; SHA256_LEN],
+    pub operation: OperationKind,
+}
 
 /// The plaintext of an `EncryptedRequest` to the decryption service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,96 +242,54 @@ pub struct DecryptedOutputs {
 }
 
 impl std::fmt::Debug for DecryptedOutputs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.write_str("DecryptedOutputs(..)")
     }
 }
 
-pub fn parse_service_request(json: &str) -> Result<ServiceRequest, TvcError> {
-    ensure_within_body(json)?;
-    encoding::parse_strict_json(json)
+/// Bytes of a QOS frame around `plaintext_len` bytes.
+pub fn qos_frame_len(plaintext_len: usize) -> usize {
+    plaintext_len + QOS_ENVELOPE_OVERHEAD
 }
 
-/// Parse a `ServiceRequest` and compute [`service_request_digest`] from an already
-/// RFC-8785-validated JSON `Value` in a single pass, avoiding re-parsing and re-building
-/// an intermediate `Value` tree.
-pub fn parse_service_request_and_digest_from_canonical(
-    mut value: serde_json::Value,
-    plaintext_len: usize,
-) -> Result<(ServiceRequest, [u8; SHA256_LEN]), TvcError> {
-    ensure_within_body_len(plaintext_len)?;
-
-    let digest = if let Some(operation) = value
-        .get_mut("operation")
-        .and_then(|operation| operation.as_object_mut())
-    {
-        let removed_sig = operation.remove("signature");
-        let removed_null_grant = match operation.get("grant") {
-            Some(serde_json::Value::Null) => operation.remove("grant"),
-            _ => None,
-        };
-        let canonical = canonicalize_json_value_with_capacity(&value, plaintext_len)?;
-        let digest = domain_separated_hash(SERVICE_REQUEST_DIGEST_DOMAIN, canonical.as_bytes());
-        if let Some(operation) = value
-            .get_mut("operation")
-            .and_then(|operation| operation.as_object_mut())
-        {
-            if let Some(sig) = removed_sig {
-                operation.insert("signature".to_owned(), sig);
-            }
-            if let Some(grant) = removed_null_grant {
-                operation.insert("grant".to_owned(), grant);
-            }
-        }
-        Some(digest)
-    } else {
-        None
+/// HTTP body of an `EncryptedRequest` whose ciphertext is a QOS frame of `inner_len`.
+pub fn encrypted_request_http_len(
+    inner_len: usize,
+    quorum_key_id: &str,
+    quorum_key_epoch: u64,
+) -> Result<usize, TvcError> {
+    let empty = EncryptedRequest {
+        version: API_VERSION,
+        quorum_key_id: quorum_key_id.to_owned(),
+        quorum_key_epoch,
+        ciphertext: Vec::new(),
     };
-
-    let request: ServiceRequest = encoding::from_strict_value(value)?;
-    let digest = match digest {
-        Some(digest) => digest,
-        None => service_request_digest(&request)?,
-    };
-    Ok((request, digest))
+    let wrapper = jcs_serialize(&empty)?.len();
+    let hex_len = qos_frame_len(inner_len)
+        .checked_mul(2)
+        .ok_or_else(|| TvcError::new(ErrorCode::RequestTooLarge))?;
+    wrapper
+        .checked_add(hex_len)
+        .ok_or_else(|| TvcError::new(ErrorCode::RequestTooLarge))
 }
 
-/// Serialize a [`ServiceResult`] directly into RFC 8785 canonical JSON without
-/// constructing an intermediate `serde_json::Value` DOM tree.
-pub fn jcs_serialize_service_result(result: &ServiceResult) -> String {
-    match result {
-        ServiceResult::PublicKeys {
-            viewing_public_key,
-            nullifier_public_key,
-        } => {
-            // Alphabetical keys: nullifier_public_key, type, viewing_public_key
-            let mut out = String::with_capacity(200);
-            out.push_str("{\"nullifier_public_key\":\"");
-            encoding::push_lower_hex_str(&mut out, nullifier_public_key);
-            out.push_str("\",\"type\":\"PublicKeys\",\"viewing_public_key\":\"");
-            encoding::push_lower_hex_str(&mut out, viewing_public_key);
-            out.push_str("\"}");
-            out
-        }
-        ServiceResult::Decrypt(outputs) => {
-            // Alphabetical keys: nullifier_secret, plaintexts, type
-            let hex_bytes: usize = outputs.plaintexts.iter().map(|v| v.len() * 2 + 3).sum();
-            let mut out = String::with_capacity(128 + hex_bytes);
-            out.push_str("{\"nullifier_secret\":\"");
-            encoding::push_lower_hex_str(&mut out, &outputs.nullifier_secret);
-            out.push_str("\",\"plaintexts\":[");
-            for (i, item) in outputs.plaintexts.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push('"');
-                encoding::push_lower_hex_str(&mut out, item);
-                out.push('"');
-            }
-            out.push_str("],\"type\":\"Decrypt\"}");
-            out
-        }
+/// Largest canonical inner JSON whose encrypted HTTP body fits in the cap.
+pub fn max_inner_len() -> Result<usize, TvcError> {
+    static LEN: OnceLock<usize> = OnceLock::new();
+    if let Some(len) = LEN.get() {
+        return Ok(*len);
     }
+    let wrapper = encrypted_request_http_len(0, "", u64::MAX)?;
+    let cap = usize::try_from(MAX_ENCRYPTED_REQUEST_BYTES).expect("the body cap fits in usize");
+    let len = cap.saturating_sub(wrapper) / 2;
+    Ok(*LEN.get_or_init(|| len))
+}
+
+pub fn parse_service_request(json: &str) -> Result<ServiceRequest, TvcError> {
+    if json.len() > max_inner_len()? {
+        return Err(TvcError::new(ErrorCode::RequestTooLarge));
+    }
+    encoding::parse_strict_json(json)
 }
 
 /// `H(SERVICE_REQUEST_DIGEST_DOMAIN, JCS(request))`, without a `Decrypt`'s signature.

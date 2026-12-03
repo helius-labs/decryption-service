@@ -5,22 +5,19 @@ use std::collections::HashSet;
 
 use anyhow::{ensure, Context, Result};
 use p256::ecdsa::SigningKey;
-use p256::elliptic_curve::Generate;
 use serde::{Deserialize, Serialize};
 use spr_decryption_wire::constants::{
     API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_ALLOWED_QOS_IDENTITY_PCRS,
     MAX_ENCRYPTED_POLICY_BYTES, MAX_SAFE_INTEGER,
 };
 use spr_decryption_wire::crypto::{public_key_uncompressed, verify_p256_prehash};
-use spr_decryption_wire::encoding::hex as wire_hex;
-use spr_decryption_wire::release::{
+use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex, hex as wire_hex};
+use spr_decryption_wire::policy::{
     check_policy_monotonicity, policy_signing_digest, sign_release_policy,
     verify_signed_release_policy, IdentityPcrs, MainnetTrust, PinnedReleaseAuthorities,
-    ReleaseAuthorityKey,
+    ReleaseAuthorityKey, ReleaseAuthoritySignature, ReleasePolicy, SignedReleasePolicy,
 };
-use spr_decryption_wire::types::{
-    Network, ReleaseAuthoritySignature, ReleasePolicy, SignedReleasePolicy,
-};
+use spr_decryption_wire::protocol::Network;
 use zeroize::Zeroizing;
 
 use crate::deploy::{Approved, OPERATIONS};
@@ -229,7 +226,7 @@ pub(crate) fn build_policy_proposal(input: PolicyProposalInput<'_>) -> Result<Po
             .context("proposed policy violates monotonicity against previous policy")?;
     }
 
-    let digest = hex::encode(policy_signing_digest(&policy)?);
+    let digest = encode_lower_hex(&policy_signing_digest(&policy)?);
     Ok(PolicyProposal {
         digest,
         authority_set_id,
@@ -243,14 +240,15 @@ pub(crate) fn sign_policy_proposal(
     secret_key_hex: &str,
 ) -> Result<PolicySignatureFragment> {
     let expected_digest = policy_signing_digest(&proposal.policy)?;
-    let expected_hex = hex::encode(expected_digest);
+    let expected_hex = encode_lower_hex(&expected_digest);
     ensure!(
         proposal.digest == expected_hex,
         "proposal digest mismatch: expected {expected_hex}, got {}",
         proposal.digest
     );
     let raw = Zeroizing::new(
-        hex::decode(secret_key_hex.trim()).context("decode 32-byte hex P-256 secret key")?,
+        decode_lower_hex(&secret_key_hex.trim().to_ascii_lowercase())
+            .context("decode 32-byte hex P-256 secret key")?,
     );
     ensure!(
         raw.len() == 32,
@@ -277,7 +275,7 @@ pub(crate) fn sign_policy_proposal(
 }
 
 pub(crate) fn assemble_signed_policy(input: AssembleInput<'_>) -> Result<SignedReleasePolicy> {
-    let expected_hex = hex::encode(policy_signing_digest(&input.proposal.policy)?);
+    let expected_hex = encode_lower_hex(&policy_signing_digest(&input.proposal.policy)?);
     ensure!(
         input.proposal.digest == expected_hex,
         "proposal digest mismatch: expected {expected_hex}, got {}",
@@ -369,9 +367,12 @@ pub(crate) fn devnet_sign(
         policy.network == Network::Devnet,
         "mainnet requires independent release authorities"
     );
-    let signing_key =
-        SigningKey::try_generate().map_err(|_| anyhow::anyhow!("generate devnet signing key"))?;
-    let secret = Zeroizing::new(signing_key.to_bytes().into());
+    let (secret, signing_key) = loop {
+        let candidate = qos_p256::bytes_os_rng::<32>();
+        if let Ok(key) = SigningKey::from_slice(candidate.as_ref()) {
+            break (candidate, key);
+        }
+    };
     let public = p256::PublicKey::from(signing_key.verifying_key());
     let authority_set_id = format!("{}-{}", policy.quorum_key_id, policy.valid_from_ms);
     let key_id = format!("{}-authority-1", policy.quorum_key_id);

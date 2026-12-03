@@ -7,14 +7,12 @@ dynamic policy ceremonies.
 
 ## Prerequisites
 
-1. Run `just setup build-ts` from the repo root (needed for live Boot Proof
-   verification through `xtask/release-api.ts`).
-2. Authenticate `tvc` locally (`tvc login`) with your Turnkey organization
+1. Authenticate `tvc` locally (`tvc login`) with your Turnkey organization
    profile, or set `TVC_ORG_ID`, `TVC_API_KEY_PUBLIC`, and
    `TVC_API_KEY_PRIVATE`. Operator keys and Quorum shares are Turnkey-hosted
    (`hostedOperators` and `quorumThreshold` in
    [release.json](../decryption-service/deploy/release.json)).
-3. Have Docker (for measuring `/tvc_app` and `--reproduce`) and `gh` (for SLSA
+2. Have Docker (for measuring `/tvc_app` and `--reproduce`) and `gh` (for SLSA
    v1 provenance verification on mainnet) installed.
 
 GitHub Actions builds and attests the single reproducible enclave image
@@ -94,9 +92,10 @@ cargo xtask promote --network mainnet --deploy-id "$id" [--policy "$active_polic
   `manifestSet`, `minimumManifestNonce`, and QOS `PCR0–3` tuple (pass
   `--allow-bootstrap` on Day-0 before the first policy ceremony).
 - Calls `tvc app set-live-deploy --deploy-id "$id"`.
-- Immediately verifies live `/v1/info`, `/v1/ping`, and Nitro Boot Proof
-  matching `$id`'s manifest digest. Fails loudly with the exact `rollback`
-  command if any live check fails.
+- Immediately posts an encrypted `PublicKeys` check to `POST /v1/decryption/operations`
+  and verifies the App Proof, decrypted response, self-served `ManifestV2`, and AWS
+  Nitro Boot Proof matching `$id`'s manifest digest. Fails loudly with the exact
+  `rollback` command if any live check fails.
 
 ### 4. Rollback
 
@@ -148,7 +147,8 @@ cargo xtask policy propose --network mainnet \
   --out policy-proposal.json
 ```
 
-Verifies live `/v1/info`, `/v1/ping`, and Nitro Boot Proof on the live enclave,
+Verifies live attestation over `POST /v1/decryption/operations` (App Proof,
+self-served `ManifestV2`, and AWS Nitro Boot Proof) on the live enclave,
 checks `MainnetTrust` bounds and strict monotonicity against the previous
 policy, and emits `policy-proposal.json` with the canonical signing digest.
 
@@ -227,12 +227,13 @@ Reports remaining lifetime and warning/critical status (`< 14d` warning,
 
 ## Timeouts & Limits
 
-- Live discovery (`/v1/info`) and ping responses are capped at 64 KiB each.
-- Discovery has a 10-second timeout; a single 30-second deadline covers ping,
-  Boot Proof lookup, and Nitro attestation verification.
+- Turnkey API queries (`get_tvc_deployment`) forbid redirects, cap responses at
+  4 MiB, and time out after 60 seconds.
+- Live attestation checks (`POST /v1/decryption/operations`) enforce HTTPS,
+  forbid redirects, and bound response sizes and timeouts via `spr-decryption-client`.
 - Subprocess release checks (`gh attestation verify`, `tvc app list`,
-  `tvc deploy get-status`, live verification) are capped at 4 MiB output and
-  killed and reaped after 60 seconds.
+  `tvc deploy get-status`) are capped at 4 MiB output and killed and reaped
+  after 60 seconds.
 - Interactive `tvc deploy approve` and `--reproduce` local Docker builds inherit
   stdio without the 60-second check cap.
 
@@ -244,4 +245,4 @@ Reports remaining lifetime and warning/critical status (`< 14d` warning,
 - `src/config.rs` — Declarative `release.json` / `*.app.json` loading, `ReleaseContext`, and JSON/hex helpers.
 - `src/deploy/` — OCI image & SLSA provenance (`image.rs`), Turnkey `tvc` CLI state machine (`tvc.rs`), `ManifestV2` + live enclave verification (`manifest.rs`), and `stage`/`review`/`promote`/`rollback`/`devnet` commands (`commands.rs`).
 - `src/policy/` — Policy file loading & compatibility gates (`store.rs`), offline proposal/signing/assembly/expiry (`ceremony.rs`), and `policy` commands (`commands.rs`).
-- `src/tools.rs` — Bounded, timeout-reaped subprocess runners and the `xtask/release-api.ts` bridge.
+- `src/tools.rs` — Bounded, timeout-reaped subprocess runners and pure-Rust P-256 `X-Stamp` Turnkey API queries.

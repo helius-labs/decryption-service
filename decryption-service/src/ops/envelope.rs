@@ -1,36 +1,34 @@
 //! QOS P-256 request opening, response sealing, and low-S ephemeral App Proof signing.
 
-use p256::ecdsa::Signature;
 use qos_p256::encrypt::P256EncryptPublic;
 use qos_p256::P256Pair;
 use spr_decryption_wire::constants::{
     API_VERSION, MAX_ENCRYPTED_RESPONSE_BYTES, SHA256_LEN, TVC_APP_PROOF_SCHEME,
 };
-use spr_decryption_wire::decryption_service::{
-    jcs_serialize_service_result, ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
-};
-use spr_decryption_wire::digest::result_digest;
-use spr_decryption_wire::encoding::{jcs_serialize, parse_strict_canonical_value};
-use spr_decryption_wire::types::{
-    jcs_serialize_encrypted_response, parse_encrypted_request, AppProof, EncryptedResponse,
-    OperationProofPayload, ServiceInfo,
+use spr_decryption_wire::crypto::{normalize_p256_low_s, result_digest};
+use spr_decryption_wire::encoding::{is_rfc8785, jcs_serialize, parse_strict_json};
+use spr_decryption_wire::protocol::{
+    parse_service_request, AppProof, EncryptedRequest, EncryptedResponse, OperationProofPayload,
+    ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
 };
 use zeroize::Zeroizing;
 
+use crate::enclave::release::Release;
 use crate::error::OperationError;
 
-/// Opens a request's QOS envelope, validates RFC 8785 canonical JSON in one pass,
-/// and returns the parsed JSON value along with the canonical plaintext byte length.
-pub(crate) fn open_envelope_canonical(
-    info: &ServiceInfo,
+/// Opens a request's QOS envelope, verifies its plaintext is RFC 8785 canonical JSON,
+/// and parses the inner [`ServiceRequest`].
+pub(crate) fn open_envelope(
+    release: &Release,
     quorum: &P256Pair,
     body: &[u8],
-) -> Result<(serde_json::Value, usize), OperationError> {
+) -> Result<ServiceRequest, OperationError> {
     let body = std::str::from_utf8(body).map_err(|_| OperationError::Invalid)?;
-    let encrypted = parse_encrypted_request(body).map_err(|_| OperationError::Invalid)?;
+    let encrypted: EncryptedRequest =
+        parse_strict_json(body).map_err(|_| OperationError::Invalid)?;
     if encrypted.version != API_VERSION
-        || encrypted.quorum_key_id != info.quorum_key_id
-        || encrypted.quorum_key_epoch != info.quorum_key_epoch
+        || encrypted.quorum_key_id != release.quorum_key_id
+        || encrypted.quorum_key_epoch != release.quorum_key_epoch
     {
         return Err(OperationError::Invalid);
     }
@@ -40,9 +38,10 @@ pub(crate) fn open_envelope_canonical(
             .map_err(|_| OperationError::Invalid)?,
     );
     let plaintext = std::str::from_utf8(&plaintext).map_err(|_| OperationError::Invalid)?;
-    let plaintext_len = plaintext.len();
-    let value = parse_strict_canonical_value(plaintext).map_err(|_| OperationError::Invalid)?;
-    Ok((value, plaintext_len))
+    if !is_rfc8785(plaintext) {
+        return Err(OperationError::Invalid);
+    }
+    parse_service_request(plaintext).map_err(|_| OperationError::Invalid)
 }
 
 /// Seals `result` to the client's response key and signs the App Proof with the
@@ -54,7 +53,7 @@ pub(crate) fn seal_response(
     response_key: &P256EncryptPublic,
     result: &ServiceResult,
 ) -> Result<String, OperationError> {
-    let plaintext = Zeroizing::new(jcs_serialize_service_result(result));
+    let plaintext = Zeroizing::new(jcs_serialize(result).map_err(|_| OperationError::Unavailable)?);
     let encrypted_result = response_key
         .encrypt(plaintext.as_bytes())
         .map_err(|_| OperationError::Unavailable)?;
@@ -72,7 +71,7 @@ pub(crate) fn seal_response(
     })
     .map_err(|_| OperationError::Unavailable)?;
     let signature = sign_ephemeral_low_s(ephemeral, proof_payload.as_bytes())?;
-    jcs_serialize_encrypted_response(&EncryptedResponse {
+    jcs_serialize(&EncryptedResponse {
         version: API_VERSION,
         request_id: request.request_id,
         encrypted_result,
@@ -94,6 +93,7 @@ pub(crate) fn sign_ephemeral_low_s(
     let raw = ephemeral
         .sign(message)
         .map_err(|_| OperationError::Unavailable)?;
-    let signature = Signature::from_slice(&raw).map_err(|_| OperationError::Unavailable)?;
-    Ok(signature.normalize_s().to_bytes().to_vec())
+    normalize_p256_low_s(&raw)
+        .map(|sig| sig.to_vec())
+        .map_err(|_| OperationError::Unavailable)
 }

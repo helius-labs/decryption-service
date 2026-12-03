@@ -5,6 +5,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex};
 
 use super::*;
 
@@ -50,7 +51,7 @@ fn vectors() -> CborVectors {
 }
 
 fn decode_hex(hex_str: &str) -> Cbor {
-    decode_cbor(&hex::decode(hex_str).unwrap()).unwrap()
+    decode_cbor(&decode_lower_hex(hex_str).unwrap()).unwrap()
 }
 
 #[test]
@@ -61,7 +62,7 @@ fn decodes_the_attestation_subset() {
             "int" => Cbor::Int(case.value.as_i64().unwrap()),
             "bool" => Cbor::Bool(case.value.as_bool().unwrap()),
             "null" => Cbor::Null,
-            "bytes" => Cbor::Bytes(hex::decode(case.value.as_str().unwrap()).unwrap()),
+            "bytes" => Cbor::Bytes(decode_lower_hex(case.value.as_str().unwrap()).unwrap()),
             "text" => Cbor::Text(case.value.as_str().unwrap().to_owned()),
             "int_array" => Cbor::Array(
                 case.value
@@ -88,7 +89,7 @@ fn decodes_the_attestation_subset() {
 #[test]
 fn accepts_outer_cose_tag_and_bounded_nitro_indefinite_root_map() {
     let nitro = vectors().nitro_root;
-    let nitro_root = hex::decode(&nitro.accept_hex).unwrap();
+    let nitro_root = decode_lower_hex(&nitro.accept_hex).unwrap();
     assert!(decode_cbor(&nitro_root).is_err());
     let Cbor::Map(entries) = decode_nitro_cbor(&nitro_root).unwrap() else {
         panic!("expected root map");
@@ -97,7 +98,7 @@ fn accepts_outer_cose_tag_and_bounded_nitro_indefinite_root_map() {
 
     for case in nitro.reject {
         assert!(
-            decode_nitro_cbor(&hex::decode(&case.hex).unwrap()).is_err(),
+            decode_nitro_cbor(&decode_lower_hex(&case.hex).unwrap()).is_err(),
             "expected Nitro root rejection for {}",
             case.name
         );
@@ -108,7 +109,7 @@ fn accepts_outer_cose_tag_and_bounded_nitro_indefinite_root_map() {
 fn rejects_non_minimal_arguments_trailing_bytes_duplicates_floats_depth_and_utf8() {
     for case in vectors().reject {
         assert!(
-            decode_cbor(&hex::decode(&case.hex).unwrap()).is_err(),
+            decode_cbor(&decode_lower_hex(&case.hex).unwrap()).is_err(),
             "expected rejection for shared vector {}",
             case.name
         );
@@ -125,7 +126,7 @@ fn rejects_huge_container_lengths_without_allocating() {
     assert_eq!(huge.len(), 2);
     for case in huge {
         assert!(
-            decode_cbor(&hex::decode(&case.hex).unwrap()).is_err(),
+            decode_cbor(&decode_lower_hex(&case.hex).unwrap()).is_err(),
             "expected rejection for {}",
             case.name
         );
@@ -136,8 +137,8 @@ fn rejects_huge_container_lengths_without_allocating() {
 fn cose_sig_structure_matches_the_canonical_vector() {
     let cose = vectors().cose_sig_structure;
     let encoded = encode_cose_sig_structure(
-        &hex::decode(&cose.protected_hex).unwrap(),
-        &hex::decode(&cose.payload_hex).unwrap(),
+        &decode_lower_hex(&cose.protected_hex).unwrap(),
+        &decode_lower_hex(&cose.payload_hex).unwrap(),
     );
-    assert_eq!(hex::encode(&encoded), cose.expected_hex);
+    assert_eq!(encode_lower_hex(&encoded), cose.expected_hex);
 }

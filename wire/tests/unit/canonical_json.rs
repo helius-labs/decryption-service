@@ -1,9 +1,7 @@
 //! Canonical hex JSON encoding tests for wire requests and decrypted results (INV-11).
 
-use crate::decryption_service::{DecryptedOutputs, ServiceResult};
-use crate::types::EncryptedRequest;
-
 use crate::encoding::parse_strict_json;
+use crate::protocol::{DecryptedOutputs, EncryptedRequest, ServiceResult};
 
 #[test]
 fn results_encode_plaintexts_as_lowercase_hex_strings() {

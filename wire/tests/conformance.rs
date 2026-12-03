@@ -3,26 +3,31 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::SecretKey;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::crypto::{
     parse_uncompressed_sec1, sign_p256_prehash, verify_p256_prehash,
 };
 use spr_decryption_wire::encoding::{
-    canonicalize_json_str, decode_decimal_u64, decode_lower_hex, parse_strict_json,
+    canonicalize_json_value, decode_decimal_u64, decode_lower_hex, parse_strict_json,
 };
 use spr_decryption_wire::error::ErrorCode;
 mod fixtures;
 mod page;
 
-use fixtures::{
-    bind_discovery_to_policy, reject_double_hashed_signature, verify_fixtures, write_fixtures,
-};
-use spr_decryption_wire::release::{check_policy_monotonicity, verify_signed_release_policy};
-use spr_decryption_wire::types::{HealthResponse, Network, ServiceInfo};
-use spr_decryption_wire::{PinnedReleaseAuthorities, ReleasePolicy, SignedReleasePolicy};
+use fixtures::{reject_double_hashed_signature, verify_fixtures, write_fixtures};
+use spr_decryption_wire::policy::{check_policy_monotonicity, verify_signed_release_policy};
+use spr_decryption_wire::protocol::Network;
+use spr_decryption_wire::{PinnedReleaseAuthorities, SignedReleasePolicy};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HealthBody {
+    #[expect(dead_code)]
+    status: String,
+}
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures")
@@ -47,11 +52,14 @@ fn regenerate_content_addressed_fixtures() {
 
 #[test]
 fn jcs_sorts_keys_and_round_trips() {
-    let canonical = canonicalize_json_str(r#"{"b":1,"a":2}"#).unwrap();
+    let canonical =
+        canonicalize_json_value(&serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap()).unwrap();
     assert_eq!(canonical, r#"{"a":2,"b":1}"#);
-    let unicode = canonicalize_json_str(r#"{"\ue000":1,"𝄞":"\u001B"}"#).unwrap();
+    let unicode =
+        canonicalize_json_value(&serde_json::from_str(r#"{"\ue000":1,"𝄞":"\u001B"}"#).unwrap())
+            .unwrap();
     assert_eq!(unicode, "{\"𝄞\":\"\\u001b\",\"\u{e000}\":1}");
-    assert!(canonicalize_json_str(r#"{"x":"\ud800"}"#).is_err());
+    assert!(serde_json::from_str::<serde_json::Value>(r#"{"x":"\ud800"}"#).is_err());
 }
 
 #[test]
@@ -78,10 +86,9 @@ fn canonical_u64_rejects_leading_zeros_and_signs() {
 
 #[test]
 fn unknown_and_duplicate_json_fields_are_rejected() {
-    let unknown = parse_strict_json::<HealthResponse>(r#"{"status":"Healthy","extra":true}"#);
+    let unknown = parse_strict_json::<HealthBody>(r#"{"status":"Healthy","extra":true}"#);
     assert_eq!(unknown.unwrap_err().code, ErrorCode::UnknownJsonField);
-    let duplicate =
-        parse_strict_json::<HealthResponse>(r#"{"status":"Healthy","status":"Healthy"}"#);
+    let duplicate = parse_strict_json::<HealthBody>(r#"{"status":"Healthy","status":"Healthy"}"#);
     assert_eq!(duplicate.unwrap_err().code, ErrorCode::DuplicateJsonField);
 }
 
@@ -129,8 +136,6 @@ fn health_does_not_leak_deployment_details() {
     assert_eq!(value["health_body"], r#"{"status":"Healthy"}"#);
     assert_eq!(value["health_has_release_id"], false);
     assert_eq!(value["health_status"], 200);
-    let info: ServiceInfo = parse_strict_json(value["info_body"].as_str().unwrap()).unwrap();
-    assert_eq!(info.version, API_VERSION);
 }
 
 #[test]
@@ -155,27 +160,7 @@ fn sign_prehash_is_stable_for_test_scalar() {
     let _ = SecretKey::from_slice(sk.as_slice())
         .unwrap()
         .public_key()
-        .to_sec1_point(false);
-}
-
-#[test]
-fn discovery_binding_matches_fixture() {
-    verify_committed_fixtures();
-    let body = std::fs::read_to_string(fixtures_dir().join("discovery-binding.json")).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let policy: ReleasePolicy = serde_json::from_value(value["policy"].clone()).unwrap();
-    let info: ServiceInfo = serde_json::from_value(value["info"].clone()).unwrap();
-    bind_discovery_to_policy(&info, &policy).unwrap();
-    for case in value["cases"].as_array().unwrap() {
-        let mutated: ServiceInfo = serde_json::from_value(case["info"].clone()).unwrap();
-        let error = bind_discovery_to_policy(&mutated, &policy).unwrap_err();
-        assert_eq!(
-            error.code.as_str(),
-            case["error"].as_str().unwrap(),
-            "{}",
-            case["name"]
-        );
-    }
+        .to_encoded_point(false);
 }
 
 #[test]

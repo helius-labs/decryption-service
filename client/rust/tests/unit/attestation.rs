@@ -8,7 +8,7 @@ use crate::ClientError;
 #[test]
 fn pinned_aws_root_matches_the_fingerprint_and_signs_itself() {
     let der = pinned_root_der().unwrap();
-    assert_eq!(hex::encode(Sha256::digest(der)), AWS_ROOT_SHA256);
+    assert_eq!(encode_lower_hex(&Sha256::digest(der)), AWS_ROOT_SHA256);
     let root_cert_der = CertificateDer::from(der);
     anchor_from_trusted_cert(&root_cert_der).unwrap();
     let root = Certificate::from_der(der).unwrap();
@@ -177,9 +177,8 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
         canonical_json_hash, VersionedManifestEnvelope,
     };
     use spr_decryption_wire::constants::{API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID};
-    use spr_decryption_wire::types::{
-        ManifestSetMember, ManifestSetPolicy, Network, ReleasePolicy,
-    };
+    use spr_decryption_wire::policy::{ManifestSetMember, ManifestSetPolicy, ReleasePolicy};
+    use spr_decryption_wire::protocol::Network;
 
     let bytes = include_bytes!(
         "../../../../decryption-service/tests/fixtures/qos-0.12.1-manifest-envelope.json"
@@ -711,9 +710,24 @@ fn synthetic_boot_with_timestamp(
     pcr0: &[u8; SHA384_LEN],
     timestamp_ms: u64,
 ) -> BootProof {
+    use ciborium_ll::{simple, Encoder, Header};
+
     let live = live_manifest_pcr(manifest, ephemeral);
     let zeros = [0u8; SHA384_LEN];
-    let mut pcr_body = Vec::new();
+
+    let mut payload = Vec::new();
+    let mut enc = Encoder::from(&mut payload);
+    enc.push(Header::Map(Some(9))).unwrap();
+    enc.text("module_id", None).unwrap();
+    enc.text("enclave", None).unwrap();
+    enc.text("digest", None).unwrap();
+    enc.text("SHA384", None).unwrap();
+    enc.text("timestamp", None).unwrap();
+    enc.push(Header::Positive(timestamp_ms)).unwrap();
+    enc.text("nonce", None).unwrap();
+    enc.push(Header::Simple(simple::NULL)).unwrap();
+    enc.text("pcrs", None).unwrap();
+    enc.push(Header::Map(Some(PCR_COUNT))).unwrap();
     for index in 0..PCR_COUNT {
         let value = if index == 0 {
             pcr0.as_slice()
@@ -722,84 +736,31 @@ fn synthetic_boot_with_timestamp(
         } else {
             zeros.as_slice()
         };
-        pcr_body.extend(cbor_unsigned(index as u64));
-        pcr_body.extend(cbor_bytes(value));
+        enc.push(Header::Positive(index as u64)).unwrap();
+        enc.bytes(value, None).unwrap();
     }
-    let mut fields = Vec::new();
-    for (name, value) in [
-        ("module_id", cbor_text("enclave")),
-        ("digest", cbor_text("SHA384")),
-        ("timestamp", cbor_unsigned(timestamp_ms)),
-        ("nonce", vec![0xf6]),
-        ("pcrs", cbor_container(5, PCR_COUNT as u64, pcr_body)),
-        ("user_data", cbor_bytes(manifest)),
-        ("public_key", cbor_bytes(ephemeral)),
-        ("certificate", cbor_bytes(&[0])),
-        ("cabundle", cbor_container(4, 1, cbor_bytes(&[0]))),
-    ] {
-        fields.extend(cbor_text(name));
-        fields.extend(value);
-    }
-    let payload = cbor_container(5, 9, fields);
-    let cose = cbor_container(
-        4,
-        4,
-        [
-            cbor_bytes(&[0xa1, 0x01, 0x38, 0x22]),
-            cbor_container(5, 0, Vec::new()),
-            cbor_bytes(&payload),
-            cbor_bytes(&[0]),
-        ]
-        .concat(),
-    );
+    enc.text("user_data", None).unwrap();
+    enc.bytes(manifest, None).unwrap();
+    enc.text("public_key", None).unwrap();
+    enc.bytes(ephemeral, None).unwrap();
+    enc.text("certificate", None).unwrap();
+    enc.bytes(&[0], None).unwrap();
+    enc.text("cabundle", None).unwrap();
+    enc.push(Header::Array(Some(1))).unwrap();
+    enc.bytes(&[0], None).unwrap();
+
+    let mut attestation = Vec::new();
+    let mut cose = Encoder::from(&mut attestation);
+    cose.push(Header::Tag(18)).unwrap();
+    cose.push(Header::Array(Some(4))).unwrap();
+    cose.bytes(&[0xa1, 0x01, 0x38, 0x22], None).unwrap();
+    cose.push(Header::Map(Some(0))).unwrap();
+    cose.bytes(&payload, None).unwrap();
+    cose.bytes(&[0], None).unwrap();
+
     BootProof {
-        attestation: [vec![0xd2], cose].concat(),
+        attestation,
         ephemeral_public_key: *ephemeral,
         manifest_envelope: Vec::new(),
     }
-}
-
-fn cbor_unsigned(value: u64) -> Vec<u8> {
-    cbor_head(0, value)
-}
-
-fn cbor_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut out = cbor_head(2, bytes.len() as u64);
-    out.extend_from_slice(bytes);
-    out
-}
-
-fn cbor_text(text: &str) -> Vec<u8> {
-    let mut out = cbor_head(3, text.len() as u64);
-    out.extend_from_slice(text.as_bytes());
-    out
-}
-
-fn cbor_container(major: u8, len: u64, body: Vec<u8>) -> Vec<u8> {
-    let mut out = cbor_head(major, len);
-    out.extend(body);
-    out
-}
-
-fn cbor_head(major: u8, argument: u64) -> Vec<u8> {
-    let prefix = major << 5;
-    if argument < 24 {
-        return vec![prefix | argument as u8];
-    }
-    if argument <= u64::from(u8::MAX) {
-        return vec![prefix | 24, argument as u8];
-    }
-    if argument <= u64::from(u16::MAX) {
-        let mut out = vec![prefix | 25];
-        out.extend_from_slice(&(argument as u16).to_be_bytes());
-        return out;
-    }
-    if argument <= u64::from(u32::MAX) {
-        let mut out = vec![prefix | 26];
-        out.extend_from_slice(&(argument as u32).to_be_bytes());
-        return out;
-    }
-    let mut out = vec![prefix | 27];
-    out.extend_from_slice(&argument.to_be_bytes());
-    out
 }

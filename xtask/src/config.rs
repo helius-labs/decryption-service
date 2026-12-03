@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use spr_decryption_wire::constants::{MIN_MAINNET_THRESHOLD, SHA256_LEN};
 use spr_decryption_wire::encoding::{decimal_u64, hex as wire_hex};
-use spr_decryption_wire::release::IdentityPcrs;
-use spr_decryption_wire::types::Network;
+use spr_decryption_wire::policy::IdentityPcrs;
+use spr_decryption_wire::protocol::Network;
 
 const APP: &str = "decryption-service";
 const DEPLOY_DIR: &str = "decryption-service/deploy";

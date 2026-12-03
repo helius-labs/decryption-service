@@ -38,25 +38,8 @@ fn a_request_is_bound_to_the_quorum_key() {
 }
 
 #[tokio::test]
-async fn the_router_advertises_the_operations_and_serves_them() {
+async fn the_router_serves_operations() {
     let service = std::sync::Arc::new(service().with_test_boot_proof());
-    let response = testing::send(
-        &service,
-        Request::get("/v1/info")
-            .body(testing::empty_body())
-            .unwrap(),
-    )
-    .await;
-    let info: ServiceInfo = parse_strict_json(&testing::body(response).await).unwrap();
-    assert_eq!(
-        info.supported_operations,
-        [
-            spr_decryption_wire::types::OperationKind::ServicePublicKeys,
-            spr_decryption_wire::types::OperationKind::ServiceDecrypt
-        ]
-    );
-    assert_eq!(info.proof_type, SERVICE_PROOF_TYPE);
-
     let request = public_keys(&service, &recipient_signer());
     let body = jcs_serialize(&envelope(&service, &request)).unwrap();
     let response = testing::send(

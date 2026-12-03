@@ -1,22 +1,146 @@
 //! Live hosted operations end-to-end test, ignored without SPR_E2E_* env vars (INV-13, INV-18, INV-28).
 
-#[path = "common/mod.rs"]
-mod support;
+use std::sync::Mutex;
 
+use ed25519_dalek::Signer;
+use qos_p256::encrypt::P256EncryptPair;
 use serde::Deserialize;
 use spr_decryption_wire::encoding::parse_strict_json;
-use spr_decryption_wire::release::PinnedReleaseAuthorities;
-use spr_decryption_wire::SignedReleasePolicy;
+use spr_decryption_wire::policy::{PinnedReleaseAuthorities, SignedReleasePolicy};
+use spr_decryption_wire::protocol::{DecryptLabel, EncryptedResponse};
+use spr_keypair::{random_salt, ShieldedAddress, ViewingKey};
 
-use spr_decryption_client::{OperationsClient, OperationsConfig, ReqwestTransport};
+use spr_decryption_client::{
+    ClientError, OperationsClient, OperationsConfig, OwnerSigner, ReqwestTransport, Transport, Utxo,
+};
 
-use support::{one_utxo, replay, Key, Tape};
+struct Key(ed25519_dalek::SigningKey);
+
+impl Key {
+    fn from_seed(seed: u8) -> Self {
+        Self(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+    }
+}
+
+impl OwnerSigner for Key {
+    fn pubkey(&self) -> [u8; 32] {
+        self.0.verifying_key().to_bytes()
+    }
+
+    fn sign_offchain(&self, message: &[u8]) -> Result<[u8; 64], ClientError> {
+        Ok(self.0.sign(message).to_bytes())
+    }
+}
+
+fn one_utxo(address: &ShieldedAddress) -> (Utxo, Vec<u8>) {
+    let sender = ViewingKey::new();
+    let salt = random_salt();
+    let plaintext = b"ten usdc".to_vec();
+    let ciphertext = sender
+        .encrypt_slot(&address.viewing_pubkey, &plaintext, salt, 0)
+        .expect("encrypt one UTXO");
+    let utxo = Utxo {
+        ciphertext,
+        ephemeral_viewing_public_key: *sender.pubkey().as_bytes(),
+        salt: salt.to_vec(),
+        slot_index: 0,
+        label: DecryptLabel::Transfer,
+    };
+    (utxo, plaintext)
+}
+
+#[derive(Clone)]
+struct Post {
+    url: String,
+    body: String,
+    response: Vec<u8>,
+}
+
+struct Tape<T> {
+    inner: T,
+    posts: Mutex<Vec<Post>>,
+}
+
+impl<T> Tape<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            posts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn posts(&self) -> Vec<Post> {
+        self.posts.lock().expect("tape").clone()
+    }
+
+    fn record(&self, url: &str, body: &str, response: &[u8]) {
+        self.posts.lock().expect("tape").push(Post {
+            url: url.to_owned(),
+            body: body.to_owned(),
+            response: response.to_vec(),
+        });
+    }
+}
+
+impl<T: Transport> Transport for &Tape<T> {
+    fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
+        self.inner.get(url, max_bytes)
+    }
+
+    fn post(&self, url: &str, body: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
+        let response = self.inner.post(url, body, max_bytes)?;
+        self.record(url, body, &response);
+        Ok(response)
+    }
+
+    fn post_with_api_key(
+        &self,
+        url: &str,
+        api_key: &str,
+        body: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ClientError> {
+        let response = self
+            .inner
+            .post_with_api_key(url, api_key, body, max_bytes)?;
+        self.record(url, body, &response);
+        Ok(response)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Pin {
     release_policy: SignedReleasePolicy,
     release_authorities: PinnedReleaseAuthorities,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationAnswer {
+    response: EncryptedResponse,
+}
+
+fn encrypted_response(body: &[u8]) -> EncryptedResponse {
+    let text = std::str::from_utf8(body).expect("utf-8 response");
+    parse_strict_json::<OperationAnswer>(text)
+        .expect("operation answer")
+        .response
+}
+
+/// Sends the captured request again. The enclave seals each reply with a fresh nonce, so the
+/// bytes differ, and a key that was not in the request cannot open either reply.
+fn replay<T: Transport>(tape: &Tape<T>, post: &Post, api_key: &str) {
+    let again = tape
+        .inner
+        .post_with_api_key(&post.url, api_key, &post.body, 16 * 1024 * 1024)
+        .expect("replay");
+    let first = encrypted_response(&post.response);
+    let second = encrypted_response(&again);
+    assert_eq!(first.request_id, second.request_id);
+    let stranger = P256EncryptPair::generate();
+    assert!(stranger.decrypt(&first.encrypted_result).is_err());
+    assert!(stranger.decrypt(&second.encrypted_result).is_err());
 }
 
 #[test]
@@ -51,7 +175,7 @@ fn operations_open_one_utxo() {
         .into_iter()
         .rfind(|post| post.url.ends_with("/v1/decryption/operations"))
         .expect("decrypt request");
-    replay(&tape, &decrypt, Some(&api_key));
+    replay(&tape, &decrypt, &api_key);
 
     let mut other_keys = client.keys(&other).expect("other keys");
     let wrong = other_keys

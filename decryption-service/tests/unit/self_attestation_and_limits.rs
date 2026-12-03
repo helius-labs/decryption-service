@@ -17,12 +17,11 @@ use qos_nsm::types::{NsmErrorCode, NsmRequest, NsmResponse};
 use qos_nsm::{nitro, NsmProvider};
 use qos_p256::P256Pair;
 use spr_decryption_wire::constants::API_VERSION;
-use spr_decryption_wire::decryption_service::{
-    decrypt_message, service_request_digest, view_grant_digest, view_grant_message,
-    ServiceOperation, ServiceRequest, ViewGrant,
-};
 use spr_decryption_wire::encoding::{encode_lower_hex, jcs_serialize, parse_strict_json};
-use spr_decryption_wire::types::EncryptedResponse;
+use spr_decryption_wire::protocol::{
+    decrypt_message, service_request_digest, view_grant_digest, view_grant_message,
+    EncryptedResponse, ServiceOperation, ServiceRequest, ViewGrant,
+};
 
 use crate::enclave::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS};
 use crate::enclave::Service;
@@ -75,8 +74,8 @@ fn public_keys_body(service: &Service, response_secret: &[u8; 32]) -> String {
     let request = ServiceRequest {
         version: API_VERSION,
         request_id: [0x33; 32],
-        quorum_key_id: service.info.quorum_key_id.clone(),
-        quorum_key_epoch: service.info.quorum_key_epoch,
+        quorum_key_id: service.release.quorum_key_id.clone(),
+        quorum_key_epoch: service.release.quorum_key_epoch,
         client_response_public_key: testing::response_key(response_secret)
             .public_key()
             .to_bytes()
@@ -86,7 +85,7 @@ fn public_keys_body(service: &Service, response_secret: &[u8; 32]) -> String {
         },
     };
     let plaintext = jcs_serialize(&request).unwrap();
-    let encrypted = testing::encrypt_request(&service.info, &plaintext);
+    let encrypted = testing::encrypt_request(service, &plaintext);
     jcs_serialize(&encrypted).unwrap()
 }
 
@@ -99,8 +98,8 @@ fn decrypt_body(
     let mut request = ServiceRequest {
         version: API_VERSION,
         request_id: [0x44; 32],
-        quorum_key_id: service.info.quorum_key_id.clone(),
-        quorum_key_epoch: service.info.quorum_key_epoch,
+        quorum_key_id: service.release.quorum_key_id.clone(),
+        quorum_key_epoch: service.release.quorum_key_epoch,
         client_response_public_key: testing::response_key(response_secret)
             .public_key()
             .to_bytes()
@@ -115,7 +114,7 @@ fn decrypt_body(
     let digest = service_request_digest(&request).unwrap();
     let message = decrypt_message(
         &signer.verifying_key().to_bytes(),
-        service.info.network,
+        service.release.network,
         &digest,
     );
     let ServiceOperation::Decrypt { signature, .. } = &mut request.operation else {
@@ -123,7 +122,7 @@ fn decrypt_body(
     };
     *signature = signer.sign(&message).to_bytes();
     let plaintext = jcs_serialize(&request).unwrap();
-    let encrypted = testing::encrypt_request(&service.info, &plaintext);
+    let encrypted = testing::encrypt_request(service, &plaintext);
     jcs_serialize(&encrypted).unwrap()
 }
 
@@ -137,9 +136,9 @@ fn signed_grant(
     let mut grant = ViewGrant {
         owner: base58(owner),
         grantee: base58(grantee),
-        network: service.info.network,
-        quorum_key_id: service.info.quorum_key_id.clone(),
-        quorum_key_epoch: service.info.quorum_key_epoch,
+        network: service.release.network,
+        quorum_key_id: service.release.quorum_key_id.clone(),
+        quorum_key_epoch: service.release.quorum_key_epoch,
         not_before_ms,
         expiry_ms,
         signature: [0; 64],
@@ -200,9 +199,13 @@ async fn decryption_operations_bundles_verified_self_attested_boot_proof() {
         .unwrap();
     let doc =
         nitro::attestation_doc_from_der(&doc_bytes, &root_ca, MOCK_SECONDS_SINCE_EPOCH).unwrap();
+    let expected_manifest_digest = spr_decryption_wire::encoding::decode_lower_hex_array::<32>(
+        "016748a03b94269ade9b75c7b4231a2940cc3c85aabade226a956ea80ab374b0",
+    )
+    .unwrap();
     assert_eq!(
         doc.user_data.as_deref().map(Vec::as_slice),
-        Some(service.info.manifest_digest.as_slice())
+        Some(expected_manifest_digest.as_slice())
     );
     assert_eq!(
         doc.public_key.as_deref().map(Vec::as_slice),
@@ -226,8 +229,7 @@ async fn decryption_operations_bundles_verified_self_attested_boot_proof() {
 async fn unattested_service_fails_closed_on_decryption_operations() {
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let info = testing::release().service_info([0x22; 32], [0x33; 32], &quorum);
-    let service = Arc::new(Service::new(info, ephemeral, quorum));
+    let service = Arc::new(Service::new(testing::release(), ephemeral, quorum));
     let body = public_keys_body(&service, &[0x77; 32]);
 
     let hosted = testing::send(
@@ -287,9 +289,8 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
 
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let info = testing::release().service_info([0x22; 32], [0x33; 32], &quorum);
     let service = Arc::new(
-        Service::new(info, ephemeral, quorum)
+        Service::new(testing::release(), ephemeral, quorum)
             .with_test_boot_proof()
             .with_clock(EnclaveClock::nsm(Arc::clone(&clock))),
     );
@@ -349,9 +350,8 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
 
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let info = testing::release().service_info([0x22; 32], [0x33; 32], &quorum);
     let stale_service = Arc::new(
-        Service::new(info, ephemeral, quorum)
+        Service::new(testing::release(), ephemeral, quorum)
             .with_test_boot_proof()
             .with_clock(EnclaveClock::nsm(stale_clock)),
     );
@@ -464,15 +464,13 @@ async fn concurrency_limits_isolate_projects_and_enforce_global_cap() {
     assert_eq!(limited_global.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited_global.headers()[RETRY_AFTER], "1");
 
-    // Health and info stay responsive while operations are saturated.
-    for path in ["/health", "/v1/info"] {
-        let probe = testing::send(
-            &service,
-            Request::get(path).body(testing::empty_body()).unwrap(),
-        )
-        .await;
-        assert_eq!(probe.status(), StatusCode::OK, "{path}");
-    }
+    // Health stays responsive while operations are saturated.
+    let probe = testing::send(
+        &service,
+        Request::get("/health").body(testing::empty_body()).unwrap(),
+    )
+    .await;
+    assert_eq!(probe.status(), StatusCode::OK);
 
     // Dropping permits restores admission immediately.
     drop(p_a1);

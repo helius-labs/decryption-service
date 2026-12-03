@@ -5,11 +5,12 @@ use p256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use spr_decryption_wire::constants::EXPECTED_TURNKEY_TRUST_ROOT_ID;
 use spr_decryption_wire::crypto::public_key_uncompressed;
-use spr_decryption_wire::release::{
-    verify_signed_release_policy, IdentityPcrs, MainnetTrust, PinnedReleaseAuthorities,
-    ReleaseAuthorityKey,
+use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex};
+use spr_decryption_wire::policy::{
+    verify_signed_release_policy, IdentityPcrs, MainnetTrust, ManifestSetMember, ManifestSetPolicy,
+    PinnedReleaseAuthorities, ReleaseAuthorityKey,
 };
-use spr_decryption_wire::types::{ManifestSetMember, ManifestSetPolicy, Network};
+use spr_decryption_wire::protocol::Network;
 
 use crate::cli::PolicySignArgs;
 use crate::config::{read_json, write_json, ReleaseConfig, ReleaseContext};
@@ -76,7 +77,7 @@ fn mainnet_trust_fixture() -> (MainnetTrust, Vec<(String, String)>) {
                 key_id: key_id.clone(),
                 public_key,
             });
-            (key_id, hex::encode(secret))
+            (key_id, encode_lower_hex(&secret))
         })
         .collect();
     trust.validate().unwrap();
@@ -98,7 +99,6 @@ fn sample_approved(quorum_public_key: Vec<u8>, nonce: u32) -> Approved {
             "ghcr.io/helius-labs/decryption-service@sha256:{}",
             "aa".repeat(32)
         ),
-        release_id: "0123456789ab".into(),
     }
 }
 
@@ -145,7 +145,7 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
         .windows(2)
         .any(|pair| pair == ["--network", "devnet"]));
     descriptor.pivot_args.clear();
-    let key = hex::decode(manifest["namespace"]["quorumKey"].as_str().unwrap()).unwrap();
+    let key = decode_lower_hex(manifest["namespace"]["quorumKey"].as_str().unwrap()).unwrap();
     let api = json!({
         "id": "deployment",
         "organizationId": "org",
@@ -220,7 +220,10 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
         .unwrap()
         .approve_live(&mainnet, "deployment", "org", &key)
         .unwrap();
-    assert_eq!(live_approved.release_id, release_id);
+    assert_eq!(
+        live_approved.pivot_args,
+        expected_pivot_args(&mainnet, release_id)
+    );
 
     // Wrong network arg must fail `approve_live`.
     assert!(serde_json::from_value::<TurnkeyDeployment>(live_api)
@@ -321,7 +324,7 @@ fn policy_ceremony_propose_sign_assemble_and_verify_end_to_end() {
     // Simulate a minimal external HSM/KMS JSON fragment omitting optional authoritySetId/digest.
     let sig2: PolicySignatureFragment = serde_json::from_value(json!({
         "keyId": sig2_full.key_id,
-        "signature": hex::encode(&sig2_full.signature),
+        "signature": encode_lower_hex(&sig2_full.signature),
     }))
     .unwrap();
 

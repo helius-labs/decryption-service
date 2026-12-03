@@ -78,22 +78,19 @@ fn load_with_nsm(
 }
 
 #[test]
-fn loads_hosted_qos_manifest_and_reports_its_digests() {
+fn loads_hosted_qos_manifest_and_keys() {
     let service = load(0x11, ENVELOPE).unwrap();
+    let expected_quorum = P256Pair::from_master_seed(&[0x11; 32].into()).unwrap();
     assert_eq!(
-        encode_lower_hex(&service.info.manifest_digest),
-        "016748a03b94269ade9b75c7b4231a2940cc3c85aabade226a956ea80ab374b0"
-    );
-    assert_eq!(service.info.executable_digest, [0x55; 32]);
-    assert_eq!(
-        service.info.quorum_public_key,
-        service.quorum.public_key().to_bytes()
+        service.quorum.public_key().to_bytes(),
+        expected_quorum.public_key().to_bytes()
     );
     let expected = P256Pair::from_master_seed(&[EPHEMERAL_SEED; 32].into()).unwrap();
     assert_eq!(
         service.ephemeral.public_key().to_bytes(),
         expected.public_key().to_bytes()
     );
+    assert!(service.boot_proof.is_some());
 }
 
 #[test]
@@ -173,9 +170,9 @@ fn startup_rejects_debug_mode_and_a_pivot_environment() {
 }
 
 #[test]
-fn launch_arguments_require_valid_network_and_bind_service_info() {
+fn launch_arguments_require_valid_network() {
     use clap::Parser;
-    use spr_decryption_wire::types::Network;
+    use spr_decryption_wire::protocol::Network;
 
     #[derive(Parser)]
     struct TestCli {
@@ -184,7 +181,6 @@ fn launch_arguments_require_valid_network_and_bind_service_info() {
     }
 
     let domain = "11".repeat(32);
-    let quorum = P256Pair::from_master_seed(&[0x11; 32].into()).unwrap();
 
     for (flag, expected) in [("devnet", Network::Devnet), ("mainnet", Network::Mainnet)] {
         let parsed = TestCli::try_parse_from([
@@ -202,8 +198,6 @@ fn launch_arguments_require_valid_network_and_bind_service_info() {
         ])
         .unwrap();
         assert_eq!(parsed.release.network, expected);
-        let info = parsed.release.service_info([0x22; 32], [0x33; 32], &quorum);
-        assert_eq!(info.network, expected);
     }
 
     // Missing --network is refused (never defaults silently).

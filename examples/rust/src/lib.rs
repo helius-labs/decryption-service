@@ -1,11 +1,26 @@
-//! Shared loopback setup for the decryption-client examples.
+//! Shared devnet setup for the decryption-client examples.
+//!
+//! Set `SPR_E2E_ENDPOINT`, `HELIUS_API_KEY` or `API_KEY`, and
+//! `SPR_E2E_RELEASE_PIN` to a signed release pin JSON file.
 
 use ed25519_dalek::{Signer, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
-use spr_decryption_client::{ClientError, OperationsClient, OwnerSigner, ReqwestTransport, Utxo};
-use spr_decryption_wire::DecryptLabel;
+use serde::Deserialize;
+use spr_decryption_client::{
+    ClientError, OperationsClient, OperationsConfig, OwnerSigner, ReqwestTransport, Utxo,
+};
+use spr_decryption_wire::encoding::parse_strict_json;
+use spr_decryption_wire::policy::PinnedReleaseAuthorities;
+use spr_decryption_wire::{DecryptLabel, SignedReleasePolicy};
 use spr_keypair::{random_salt, ShieldedAddress, ViewingKey};
 
 const DEMO_OWNER_SEED_BYTE: u8 = 7;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pin {
+    release_policy: SignedReleasePolicy,
+    release_authorities: PinnedReleaseAuthorities,
+}
 
 pub struct Key(ed25519_dalek::SigningKey);
 
@@ -25,17 +40,27 @@ impl OwnerSigner for Key {
     }
 }
 
-/// The loopback enclave from `DECRYPTION_SERVICE_LOCAL_ENDPOINT`.
-pub fn local_client() -> OperationsClient<ReqwestTransport> {
-    let Ok(endpoint) = std::env::var("DECRYPTION_SERVICE_LOCAL_ENDPOINT") else {
-        eprintln!("Set DECRYPTION_SERVICE_LOCAL_ENDPOINT to the loopback enclave.");
-        std::process::exit(1);
-    };
-    OperationsClient::connect_local(endpoint, ReqwestTransport::new().expect("client"))
-        .expect("loopback")
+/// Connects to a hosted devnet endpoint using `SPR_E2E_ENDPOINT`, `HELIUS_API_KEY`
+/// (or `API_KEY`), and `SPR_E2E_RELEASE_PIN`.
+pub fn hosted_client() -> OperationsClient<ReqwestTransport> {
+    let endpoint = env("SPR_E2E_ENDPOINT");
+    let api_key = std::env::var("HELIUS_API_KEY")
+        .or_else(|_| std::env::var("API_KEY"))
+        .unwrap_or_else(|_| env("HELIUS_API_KEY"));
+    let pin: Pin =
+        parse_strict_json(&std::fs::read_to_string(env("SPR_E2E_RELEASE_PIN")).expect("pin file"))
+            .expect("pin");
+    OperationsClient::connect(
+        pin.release_policy.policy.network,
+        OperationsConfig::new(endpoint, api_key),
+        pin.release_policy,
+        pin.release_authorities,
+        ReqwestTransport::new().expect("client"),
+    )
+    .expect("session")
 }
 
-/// A local owner. The same seed keeps the examples easy to compare.
+/// A deterministic owner key so repeated example runs derive the same service address.
 pub fn owner() -> Key {
     Key(ed25519_dalek::SigningKey::from_bytes(
         &[DEMO_OWNER_SEED_BYTE; PUBLIC_KEY_LENGTH],
@@ -55,4 +80,11 @@ pub fn utxo_for(address: &ShieldedAddress, plaintext: &[u8], slot: u32) -> Utxo 
         slot_index: u64::from(slot),
         label: DecryptLabel::Transfer,
     }
+}
+
+fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| {
+        eprintln!("Set {name}");
+        std::process::exit(1);
+    })
 }

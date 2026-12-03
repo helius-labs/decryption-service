@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{ensure, Result};
 use clap::{Args, Parser, Subcommand};
-use spr_decryption_wire::types::Network;
+use spr_decryption_wire::protocol::Network;
 
 use crate::config::{validate_commit, validate_deploy_id};
 
@@ -25,7 +25,7 @@ pub(crate) enum Command {
     Stage(StageArgs),
     /// Independently verify a staged deployment's provenance, ManifestV2, and diff before approving.
     Review(ReviewArgs),
-    /// Promote a READY deployment to live and verify live discovery, /v1/ping, and Boot Proof.
+    /// Promote a READY deployment to live and verify live attestation over `/v1/decryption/operations`.
     Promote(PromoteArgs),
     /// Roll back live traffic to a previous deployment and re-run live verification.
     Rollback(RollbackArgs),

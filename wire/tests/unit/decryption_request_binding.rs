@@ -2,12 +2,12 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::decryption_service::{
-    accept_view_grant_window, decrypt_message, parse_service_request, service_request_digest,
-    ServiceOperation, ServiceRequest, MAX_VIEW_GRANT_MS,
-};
 use crate::encoding::{encode_lower_hex, jcs_serialize};
-use crate::types::{DecryptItem, DecryptLabel, KdfMode, Network};
+use crate::protocol::{
+    accept_view_grant_window, decrypt_message, parse_service_request, service_request_digest,
+    DecryptItem, DecryptLabel, KdfMode, Network, ServiceOperation, ServiceRequest,
+    MAX_VIEW_GRANT_MS,
+};
 
 fn request(operation: ServiceOperation) -> ServiceRequest {
     ServiceRequest {

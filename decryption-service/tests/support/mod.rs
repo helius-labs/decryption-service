@@ -7,11 +7,10 @@ use http::{Request, Response};
 use http_body_util::{BodyExt as _, Full};
 use qos_p256::{encrypt::P256EncryptPair, P256Public};
 use spr_decryption_wire::constants::API_VERSION;
-use spr_decryption_wire::crypto::verify_p256_message;
-use spr_decryption_wire::digest::result_digest;
+use spr_decryption_wire::crypto::{result_digest, verify_p256_message};
 use spr_decryption_wire::encoding::parse_strict_json;
-use spr_decryption_wire::types::{
-    EncryptedRequest, EncryptedResponse, Network, OperationProofPayload, ServiceInfo,
+use spr_decryption_wire::protocol::{
+    EncryptedRequest, EncryptedResponse, Network, OperationProofPayload,
 };
 use zeroize::Zeroizing;
 
@@ -45,13 +44,16 @@ pub fn release() -> Release {
 }
 
 /// `plaintext` encrypted to the running Quorum key, as a client sends it.
-pub fn encrypt_request(info: &ServiceInfo, plaintext: &str) -> EncryptedRequest {
-    let quorum = P256Public::from_bytes(&info.quorum_public_key).expect("quorum key");
+pub fn encrypt_request(service: &Service, plaintext: &str) -> EncryptedRequest {
     EncryptedRequest {
         version: API_VERSION,
-        quorum_key_id: info.quorum_key_id.clone(),
-        quorum_key_epoch: info.quorum_key_epoch,
-        ciphertext: quorum.encrypt(plaintext.as_bytes()).expect("encrypt"),
+        quorum_key_id: service.release.quorum_key_id.clone(),
+        quorum_key_epoch: service.release.quorum_key_epoch,
+        ciphertext: service
+            .quorum
+            .public_key()
+            .encrypt(plaintext.as_bytes())
+            .expect("encrypt"),
     }
 }
 

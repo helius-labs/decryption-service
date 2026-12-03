@@ -2,8 +2,8 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use spr_decryption_wire::decryption_service::{ADDRESS_LEN, ED25519_SIGNATURE_LEN};
 use spr_decryption_wire::error::TvcError;
+use spr_decryption_wire::protocol::{ADDRESS_LEN, ED25519_SIGNATURE_LEN};
 
 /// Signs the Solana off-chain message for one `Decrypt`.
 pub trait OwnerSigner {

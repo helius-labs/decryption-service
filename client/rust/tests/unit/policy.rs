@@ -10,13 +10,12 @@ use spr_decryption_wire::constants::{
 };
 use spr_decryption_wire::encoding::jcs_serialize;
 use spr_decryption_wire::error::ErrorCode;
-use spr_decryption_wire::release::{
-    sign_release_policy, IdentityPcrs, MainnetTrust, PinnedReleaseAuthorities, ReleaseAuthorityKey,
+use spr_decryption_wire::policy::{
+    sign_release_policy, IdentityPcrs, MainnetTrust, ManifestSetMember, ManifestSetPolicy,
+    PinnedReleaseAuthorities, ReleaseAuthorityKey, ReleaseAuthoritySignature, ReleasePolicy,
+    SignedReleasePolicy,
 };
-use spr_decryption_wire::types::{
-    ManifestSetMember, ManifestSetPolicy, Network, OperationKind, ReleaseAuthoritySignature,
-    ReleasePolicy, SignedReleasePolicy,
-};
+use spr_decryption_wire::protocol::{Network, OperationKind};
 
 use super::*;
 
@@ -101,13 +100,13 @@ fn fixture(network: Network) -> PolicyFixture {
     let p1 = SigningKey::from_slice(&s1)
         .unwrap()
         .verifying_key()
-        .to_sec1_point(false)
+        .to_encoded_point(false)
         .as_bytes()
         .to_vec();
     let p2 = SigningKey::from_slice(&s2)
         .unwrap()
         .verifying_key()
-        .to_sec1_point(false)
+        .to_encoded_point(false)
         .as_bytes()
         .to_vec();
     let quorum = [p1.as_slice(), p2.as_slice()].concat();

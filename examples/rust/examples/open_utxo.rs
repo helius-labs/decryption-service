@@ -1,9 +1,9 @@
 //! The owner opens one UTXO encrypted to the service address.
 
-use decryption_service_rust_example::{local_client, owner, utxo_for};
+use decryption_service_rust_example::{hosted_client, owner, utxo_for};
 
 fn main() {
-    let client = local_client();
+    let client = hosted_client();
     let owner = owner();
     let mut keys = client.keys(&owner).expect("keys");
     let plaintext = b"ten usdc".to_vec();

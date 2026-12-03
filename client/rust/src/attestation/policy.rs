@@ -6,11 +6,12 @@ use std::sync::Mutex;
 use spr_decryption_wire::constants::{default_policy_url, MAX_RELEASE_POLICY_BYTES, SHA256_LEN};
 use spr_decryption_wire::encoding::parse_strict_json;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-use spr_decryption_wire::release::{
+use spr_decryption_wire::policy::{
     check_policy_monotonicity, policy_signing_digest, verify_signed_release_policy,
     verify_signed_release_policy_ignoring_expiry, MainnetTrust, PinnedReleaseAuthorities,
+    ReleasePolicy, SignedReleasePolicy,
 };
-use spr_decryption_wire::types::{Network, ReleasePolicy, SignedReleasePolicy};
+use spr_decryption_wire::protocol::Network;
 
 use crate::connection::Transport;
 use crate::ClientError;
@@ -71,7 +72,7 @@ struct PolicyState {
 
 pub(crate) struct PolicyStore {
     network: Network,
-    authorities: Option<PinnedReleaseAuthorities>,
+    authorities: PinnedReleaseAuthorities,
     mainnet_trust: Option<MainnetTrust>,
     policy_url: Option<String>,
     cache_ttl_ms: u64,
@@ -81,31 +82,6 @@ pub(crate) struct PolicyStore {
 }
 
 impl PolicyStore {
-    /// Constructs a static store for an already-verified release (e.g., loopback testkit).
-    #[cfg(feature = "local-dev")]
-    pub(crate) fn static_verified(
-        network: Network,
-        release: SignedReleasePolicy,
-        now_ms: fn() -> u64,
-    ) -> Self {
-        let best_digest = policy_signing_digest(&release.policy).ok();
-        Self {
-            network,
-            authorities: None,
-            mainnet_trust: None,
-            policy_url: None,
-            cache_ttl_ms: DEFAULT_POLICY_CACHE_TTL_MS,
-            refresh_cooldown_ms: DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
-            now_ms,
-            state: Mutex::new(PolicyState {
-                best: Some(release),
-                best_digest,
-                last_fetch_ms: None,
-                last_reactive_refresh_ms: None,
-            }),
-        }
-    }
-
     pub(crate) fn new(
         network: Network,
         initial_policy: Option<SignedReleasePolicy>,
@@ -164,7 +140,7 @@ impl PolicyStore {
 
         Ok(Self {
             network,
-            authorities: Some(authorities),
+            authorities,
             mainnet_trust,
             policy_url,
             cache_ttl_ms,
@@ -185,9 +161,9 @@ impl PolicyStore {
 
     /// Returns the currently trusted, unexpired release policy, refreshing from `policy_url`
     /// when configured and stale, missing, or expired.
-    pub(crate) fn current_policy<T: Transport>(
+    pub(crate) fn current_policy(
         &self,
-        transport: &T,
+        transport: &dyn Transport,
     ) -> Result<SignedReleasePolicy, ClientError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = (self.now_ms)();
@@ -206,15 +182,11 @@ impl PolicyStore {
                 .policy_url
                 .as_deref()
                 .expect("policy_url checked above");
-            let authorities = self
-                .authorities
-                .as_ref()
-                .ok_or_else(|| TvcError::new(ErrorCode::ReleaseNotPinned))?;
             match fetch_and_verify_policy(
                 transport,
                 url,
                 self.network,
-                authorities,
+                &self.authorities,
                 self.mainnet_trust.as_ref(),
                 state.best.as_ref(),
                 now,
@@ -276,17 +248,13 @@ impl PolicyStore {
 
     /// Performs at most one rate-limited refresh after a Boot Proof mismatch (`manifest` or `bindings`).
     /// Returns `Ok(Some(policy))` only when a verified, monotonic, updated policy was obtained.
-    pub(crate) fn try_reactive_refresh<T: Transport>(
+    pub(crate) fn try_reactive_refresh(
         &self,
-        transport: &T,
+        transport: &dyn Transport,
     ) -> Result<Option<SignedReleasePolicy>, ClientError> {
         let Some(url) = self.policy_url.as_deref() else {
             return Ok(None);
         };
-        let authorities = self
-            .authorities
-            .as_ref()
-            .ok_or_else(|| TvcError::new(ErrorCode::ReleaseNotPinned))?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = (self.now_ms)();
         if state
@@ -300,7 +268,7 @@ impl PolicyStore {
             transport,
             url,
             self.network,
-            authorities,
+            &self.authorities,
             self.mainnet_trust.as_ref(),
             state.best.as_ref(),
             now,
@@ -319,8 +287,8 @@ impl PolicyStore {
     }
 }
 
-fn fetch_and_verify_policy<T: Transport>(
-    transport: &T,
+fn fetch_and_verify_policy(
+    transport: &dyn Transport,
     url: &str,
     network: Network,
     authorities: &PinnedReleaseAuthorities,

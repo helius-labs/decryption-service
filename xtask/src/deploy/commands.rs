@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
-use spr_decryption_wire::types::Network;
+use spr_decryption_wire::protocol::Network;
 
 use super::image::{normalize_deployment_image, release_label};
 use super::manifest::{Approved, DeploymentSummary};
@@ -375,7 +375,7 @@ impl ReleaseContext<'_> {
             println!("promoted {deploy_id} to live on {}", self.network());
         }
 
-        if let Err(err) = self.verify_live_cutover(&credentials, &approved) {
+        if let Err(err) = self.verify_live_cutover(&approved) {
             let hint = rollback_hint(self.network(), previous_live.as_deref());
             anyhow::bail!("post-cutover verification failed: {err}\n{hint}");
         }
@@ -415,7 +415,7 @@ impl ReleaseContext<'_> {
         if current_live.as_deref() != Some(args.deploy_id.as_str()) {
             set_live_deployment(&args.deploy_id)?;
         }
-        self.verify_live_cutover(&credentials, &approved)?;
+        self.verify_live_cutover(&approved)?;
         println!(
             "rollback verified for {} (manifest {})",
             args.deploy_id, approved.manifest_digest

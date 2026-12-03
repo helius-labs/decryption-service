@@ -8,7 +8,7 @@
 use std::io;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-#[cfg(any(feature = "local-dev", test))]
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use qos_nsm::NsmProvider;
@@ -118,8 +118,8 @@ fn sample_nsm_anchor(nsm: &dyn NsmProvider) -> Option<Anchor> {
 #[derive(Clone)]
 pub(crate) enum EnclaveClock {
     Nsm(Arc<NsmClock>),
-    /// Unattested local development and non-NSM unit tests only.
-    #[cfg(any(feature = "local-dev", test))]
+    /// Non-NSM unit tests only.
+    #[cfg(test)]
     System,
 }
 
@@ -128,7 +128,7 @@ impl EnclaveClock {
         Self::Nsm(clock)
     }
 
-    #[cfg(any(feature = "local-dev", test))]
+    #[cfg(test)]
     pub(crate) fn system() -> Self {
         Self::System
     }
@@ -136,7 +136,7 @@ impl EnclaveClock {
     pub(crate) fn nsm_clock(&self) -> Option<Arc<NsmClock>> {
         match self {
             Self::Nsm(clock) => Some(Arc::clone(clock)),
-            #[cfg(any(feature = "local-dev", test))]
+            #[cfg(test)]
             Self::System => None,
         }
     }
@@ -144,13 +144,13 @@ impl EnclaveClock {
     pub(crate) fn now_ms(&self) -> Result<u64, OperationError> {
         match self {
             Self::Nsm(clock) => clock.now_ms(),
-            #[cfg(any(feature = "local-dev", test))]
+            #[cfg(test)]
             Self::System => system_now_ms(),
         }
     }
 }
 
-#[cfg(any(feature = "local-dev", test))]
+#[cfg(test)]
 fn system_now_ms() -> Result<u64, OperationError> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)

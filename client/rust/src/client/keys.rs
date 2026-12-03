@@ -7,16 +7,17 @@
 use hkdf::Hkdf;
 use sha2::Sha256;
 use spr_decryption_wire::constants::SHA256_LEN;
-use spr_decryption_wire::decryption_service::{
-    accept_view_grant_window, view_grant_digest, view_grant_message, DecryptedOutputs, ViewGrant,
-    ADDRESS_LEN, ED25519_SIGNATURE_LEN, NULLIFIER_SECRET_LEN, X25519_PUBLIC_KEY_LEN,
-};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-use spr_decryption_wire::types::{DecryptItem, DecryptLabel, KdfMode, Network, ReleasePolicy};
+use spr_decryption_wire::policy::ReleasePolicy;
+use spr_decryption_wire::protocol::{
+    accept_view_grant_window, view_grant_digest, view_grant_message, DecryptItem, DecryptLabel,
+    DecryptedOutputs, KdfMode, Network, ViewGrant, ADDRESS_LEN, ED25519_SIGNATURE_LEN,
+    NULLIFIER_SECRET_LEN, X25519_PUBLIC_KEY_LEN,
+};
 use spr_keypair::ShieldedAddress;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::exchange::{decrypt_items_with, ExchangeBackend};
+use super::exchange::{decrypt_items_with, ExchangeClient};
 use crate::{ClientError, OwnerSigner};
 
 const TX_KEY_LABEL: &[u8] = b"TSPP/decryption-service/tx_key/v1";
@@ -33,7 +34,7 @@ pub struct Utxo {
 
 /// Shielded keys whose UTXOs the service opens.
 pub struct ServiceKeys<'a> {
-    backend: &'a dyn ExchangeBackend,
+    client: ExchangeClient<'a>,
     signer: &'a dyn OwnerSigner,
     address: ShieldedAddress,
     grant: Option<&'a ViewGrant>,
@@ -42,13 +43,13 @@ pub struct ServiceKeys<'a> {
 
 impl<'a> ServiceKeys<'a> {
     pub(super) fn new(
-        backend: &'a dyn ExchangeBackend,
+        client: ExchangeClient<'a>,
         signer: &'a dyn OwnerSigner,
         address: ShieldedAddress,
         grant: Option<&'a ViewGrant>,
     ) -> Self {
         Self {
-            backend,
+            client,
             signer,
             address,
             grant,
@@ -100,9 +101,9 @@ impl ServiceKeys<'_> {
 
     fn open(&self, items: Vec<DecryptItem>) -> Result<DecryptedOutputs, ClientError> {
         if items.len() < 2 {
-            return decrypt_items_with(self.backend, self.signer, items, self.grant);
+            return decrypt_items_with(self.client, self.signer, items, self.grant);
         }
-        match decrypt_items_with(self.backend, self.signer, items.clone(), self.grant) {
+        match decrypt_items_with(self.client, self.signer, items.clone(), self.grant) {
             Err(ClientError::Protocol(error)) if error.code == ErrorCode::RequestTooLarge => {
                 let middle = items.len() / 2;
                 let mut left = self.open(items[..middle].to_vec())?;

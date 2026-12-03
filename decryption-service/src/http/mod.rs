@@ -1,7 +1,6 @@
 //! Minimal HTTP/1 server (`hyper`), route dispatch, request admission, and lifecycle.
 
 pub(crate) mod limits;
-pub(crate) mod ping;
 pub(crate) mod response;
 
 use std::convert::Infallible;
@@ -31,20 +30,17 @@ use crate::ops;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const HEALTH_JSON: &[u8] = br#"{"status":"Healthy"}"#;
 
 #[derive(Clone, Copy)]
 enum Route {
     Health,
-    Info,
-    Ping,
     Operations,
 }
 
 fn parse_route(path: &str) -> Option<Route> {
     match path {
         "/health" => Some(Route::Health),
-        "/v1/info" => Some(Route::Info),
-        "/v1/ping" => Some(Route::Ping),
         "/v1/decryption/operations" => Some(Route::Operations),
         _ => None,
     }
@@ -63,25 +59,11 @@ where
         return response::error(PublicError::NotFound);
     };
     match (parts.method.as_str(), route) {
-        ("GET", Route::Health) => {
-            serve_get_json(
-                body,
-                service.health_json.as_deref(),
-                PublicError::Unavailable,
-            )
-            .await
-        }
-        ("GET", Route::Info) => {
-            serve_get_json(
-                body,
-                service.info_json.as_deref(),
-                PublicError::InvalidRequest,
-            )
-            .await
-        }
-        ("POST", Route::Ping | Route::Operations) => {
-            handle_post(service, route, &parts.headers, body).await
-        }
+        ("GET", Route::Health) => match read_body_limited(body, 0).await {
+            Ok(_) => response::ok(HEALTH_JSON),
+            Err(err) => response::error(err),
+        },
+        ("POST", Route::Operations) => handle_operations(service, &parts.headers, body).await,
         _ => response::error(PublicError::MethodNotAllowed),
     }
 }
@@ -98,27 +80,8 @@ where
     }
 }
 
-async fn serve_get_json<B>(
-    body: B,
-    serialized: Option<&str>,
-    missing_error: PublicError,
-) -> Response<ResponseBody>
-where
-    B: HttpBody,
-    B::Error: Into<Box<dyn StdError + Send + Sync>>,
-{
-    if let Err(err) = read_body_limited(body, 0).await {
-        return response::error(err);
-    }
-    match serialized {
-        Some(json) => response::ok(json.to_owned()),
-        None => response::error(missing_error),
-    }
-}
-
-async fn handle_post<B>(
+async fn handle_operations<B>(
     service: Arc<Service>,
-    route: Route,
     headers: &HeaderMap,
     body: B,
 ) -> Response<ResponseBody>
@@ -129,27 +92,17 @@ where
     if !has_json_content_type(headers) {
         return response::error(PublicError::InvalidRequest);
     }
-    if matches!(route, Route::Operations) && service.boot_proof.is_none() {
+    let Some(boot_proof) = service.boot_proof.clone() else {
         return response::error(PublicError::Unavailable);
-    }
+    };
     let Ok(project_id) = extract_project_id(headers) else {
         return response::error(PublicError::InvalidRequest);
     };
     let Some(permit) = service.limits.try_acquire(project_id) else {
         return response::error(PublicError::RateLimited);
     };
-    let Ok(max_ops) = usize::try_from(
-        service
-            .info
-            .max_encrypted_request_bytes
-            .min(MAX_ENCRYPTED_REQUEST_BYTES),
-    ) else {
+    let Ok(body_limit) = usize::try_from(MAX_ENCRYPTED_REQUEST_BYTES) else {
         return response::error(PublicError::Unavailable);
-    };
-    let body_limit = if matches!(route, Route::Ping) {
-        max_ops.min(ping::MAX_PING_BODY_BYTES)
-    } else {
-        max_ops
     };
     let body = match read_body_limited(body, body_limit).await {
         Ok(bytes) => bytes,
@@ -160,21 +113,11 @@ where
     // cannot release the slot while cryptography is still running.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        match route {
-            Route::Ping => ping::handle(&service, &body),
-            Route::Operations => {
-                let Some(boot_proof) = service.boot_proof.as_deref() else {
-                    return response::error(PublicError::Unavailable);
-                };
-                match ops::execute(&service, &body) {
-                    Ok(encrypted) => response::ok_no_store(response::compose_operated(
-                        &encrypted,
-                        boot_proof.as_bytes(),
-                    )),
-                    Err(error) => response::operation_error(error),
-                }
+        match ops::execute(&service, &body) {
+            Ok(encrypted) => {
+                response::ok_no_store(response::compose_operated(encrypted, &boot_proof))
             }
-            Route::Health | Route::Info => unreachable!(),
+            Err(error) => response::operation_error(error),
         }
     })
     .await

@@ -7,12 +7,10 @@ Production callers reach it through the public Helius edge proxy. The [spec](../
 ## Module layout
 
 - `src/enclave/` — QOS manifest verification, `Service::load`, `/dev/nsm` Boot Proof generation, NSM-anchored clock, and release CLI args.
-- `src/http/` — Minimal HTTP/1 `hyper` server, route dispatch, `x-helius-project-id` in-flight limiter, `/v1/ping`, response framing, and graceful shutdown (`serve`).
+- `src/http/` — Minimal 2-route HTTP/1 `hyper` server (`GET /health`, `POST /v1/decryption/operations`), `x-helius-project-id` in-flight limiter, response framing, and graceful shutdown (`serve`).
 - `src/ops/` — Transport-free protocol core: QOS envelope open/seal, low-S ephemeral signing, Ed25519 + `ViewGrant` authorization, HKDF key derivation, and SPR UTXO decryption.
 - `src/error.rs` — Shared internal (`OperationError`) and generic HTTP (`PublicError`) error types.
-- `src/local.rs` & `src/bin/local.rs` — Feature-gated (`local-dev`) unattested loopback server, never linked into enclave builds.
 
 ```sh
 cargo test --locked -p spr-decryption-service
-just decryption-e2e
 ```

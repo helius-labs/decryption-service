@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use spr_decryption_wire::types::Network;
+use spr_decryption_wire::protocol::Network;
 
 use crate::cli::{Cli, Command, PolicyCommand};
 use crate::config::with_release_context;

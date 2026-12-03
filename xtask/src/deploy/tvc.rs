@@ -65,7 +65,7 @@ pub(crate) fn expected_pivot_args(release: &ReleaseContext<'_>, release_id: &str
         "--network",
         release.network().as_str(),
         "--security-domain-id",
-        &hex::encode(release.app.security_domain_id),
+        &spr_decryption_wire::encoding::encode_lower_hex(&release.app.security_domain_id),
         "--release-id",
         release_id,
         "--quorum-key-id",

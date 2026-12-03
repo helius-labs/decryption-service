@@ -7,27 +7,23 @@ pub(crate) mod keys;
 
 use qos_p256::encrypt::P256EncryptPublic;
 use spr_decryption_wire::constants::API_VERSION;
-use spr_decryption_wire::decryption_service::{
-    parse_service_request_and_digest_from_canonical, DecryptedOutputs, ServiceOperation,
-    ServiceRequest, ServiceResult,
+use spr_decryption_wire::protocol::{
+    service_request_digest, DecryptedOutputs, ServiceOperation, ServiceRequest, ServiceResult,
 };
-use spr_decryption_wire::types::ServiceInfo;
 
+use crate::enclave::release::Release;
 use crate::enclave::Service;
 use crate::error::OperationError;
 use crate::ops::cipher::open_ciphertexts;
-use crate::ops::envelope::{open_envelope_canonical, seal_response};
+use crate::ops::envelope::{open_envelope, seal_response};
 
 /// Opens an encrypted `ServiceRequest`, executes `PublicKeys` or `Decrypt`,
 /// and returns the JCS-serialized `EncryptedResponse` signed with the replica's
 /// ephemeral P-256 key.
 pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, OperationError> {
-    let (canonical_value, plaintext_len) =
-        open_envelope_canonical(&service.info, &service.quorum, body)?;
-    let (request, request_digest) =
-        parse_service_request_and_digest_from_canonical(canonical_value, plaintext_len)
-            .map_err(|_| OperationError::Invalid)?;
-    if !targets_release(&request, &service.info) {
+    let request = open_envelope(&service.release, &service.quorum, body)?;
+    let request_digest = service_request_digest(&request).map_err(|_| OperationError::Invalid)?;
+    if !targets_release(&request, &service.release) {
         return Err(OperationError::Invalid);
     }
     let response_key = P256EncryptPublic::from_bytes(&request.client_response_public_key)
@@ -62,7 +58,7 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Operatio
                 grant: grant.as_ref().map(Box::as_ref),
                 now_ms,
             }
-            .address(&service.info)?;
+            .address(&service.release)?;
             let keys = keys::derive(&service.master_seed, &address);
             let plaintexts = open_ciphertexts(&keys.viewing, items)?;
             ServiceResult::Decrypt(DecryptedOutputs {
@@ -80,8 +76,8 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Operatio
     )
 }
 
-fn targets_release(request: &ServiceRequest, info: &ServiceInfo) -> bool {
+fn targets_release(request: &ServiceRequest, release: &Release) -> bool {
     request.version == API_VERSION
-        && request.quorum_key_id == info.quorum_key_id
-        && request.quorum_key_epoch == info.quorum_key_epoch
+        && request.quorum_key_id == release.quorum_key_id
+        && request.quorum_key_epoch == release.quorum_key_epoch
 }

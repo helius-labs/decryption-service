@@ -1,12 +1,7 @@
-//! What a release is, and what it advertises at `/v1/info`.
+//! Measured QOS launch arguments identifying a release.
 
-use qos_p256::P256Pair;
-use spr_decryption_wire::constants::{
-    API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES,
-};
-use spr_decryption_wire::decryption_service::SERVICE_PROOF_TYPE;
 use spr_decryption_wire::encoding::decode_lower_hex_array;
-use spr_decryption_wire::types::{Network, OperationKind, ServiceInfo};
+use spr_decryption_wire::protocol::Network;
 
 // The arguments a QOS manifest starts a release with. Not a doc comment: clap would print it.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
@@ -25,34 +20,6 @@ pub struct Release {
 
     #[arg(long, value_parser = positive_epoch)]
     pub quorum_key_epoch: u64,
-}
-
-impl Release {
-    pub(crate) fn service_info(
-        self,
-        manifest_digest: [u8; 32],
-        executable_digest: [u8; 32],
-        quorum: &P256Pair,
-    ) -> ServiceInfo {
-        ServiceInfo {
-            version: API_VERSION,
-            network: self.network,
-            security_domain_id: self.security_domain_id,
-            release_id: self.release_id,
-            manifest_digest,
-            executable_digest,
-            quorum_public_key: quorum.public_key().to_bytes(),
-            quorum_key_id: self.quorum_key_id,
-            quorum_key_epoch: self.quorum_key_epoch,
-            supported_operations: vec![
-                OperationKind::ServicePublicKeys,
-                OperationKind::ServiceDecrypt,
-            ],
-            max_encrypted_request_bytes: MAX_ENCRYPTED_REQUEST_BYTES,
-            max_encrypted_response_bytes: MAX_ENCRYPTED_RESPONSE_BYTES,
-            proof_type: SERVICE_PROOF_TYPE.to_owned(),
-        }
-    }
 }
 
 fn network(value: &str) -> Result<Network, String> {

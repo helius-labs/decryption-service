@@ -7,7 +7,7 @@ use clap::Parser;
 use crate::cli::Cli;
 use crate::config::{network_config, HostedOperator, NetworkConfig, ReleaseConfig};
 use crate::tools::Credentials;
-use spr_decryption_wire::types::Network;
+use spr_decryption_wire::protocol::Network;
 
 #[test]
 fn cli_validates_inputs_for_all_operator_and_policy_commands() {

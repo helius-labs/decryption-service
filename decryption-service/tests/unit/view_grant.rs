@@ -3,11 +3,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::Signer as _;
-use spr_decryption_wire::decryption_service::{
-    decrypt_message, service_request_digest, view_grant_digest, view_grant_message, ViewGrant,
-    MAX_VIEW_GRANT_MS,
+use spr_decryption_wire::protocol::{
+    decrypt_message, service_request_digest, view_grant_digest, view_grant_message, DecryptItem,
+    ViewGrant, MAX_VIEW_GRANT_MS,
 };
-use spr_decryption_wire::types::DecryptItem;
 use spr_keypair::NullifierKey;
 
 use super::{
@@ -35,9 +34,9 @@ fn grant(
     let mut grant = ViewGrant {
         owner: base58(owner),
         grantee: base58(grantee),
-        network: service.info.network,
-        quorum_key_id: service.info.quorum_key_id.clone(),
-        quorum_key_epoch: service.info.quorum_key_epoch,
+        network: service.release.network,
+        quorum_key_id: service.release.quorum_key_id.clone(),
+        quorum_key_epoch: service.release.quorum_key_epoch,
         not_before_ms,
         expiry_ms,
         signature: [0; 64],
@@ -72,7 +71,7 @@ fn signed(
     );
     let message = decrypt_message(
         &signer.verifying_key().to_bytes(),
-        service.info.network,
+        service.release.network,
         &service_request_digest(&request).unwrap(),
     );
     let ServiceOperation::Decrypt { signature, .. } = &mut request.operation else {
@@ -198,7 +197,7 @@ fn a_grant_is_refused_outside_its_rules() {
 
     // Wrong network bound inside the grant.
     let mut wrong_network = valid.clone();
-    wrong_network.network = super::other(service.info.network);
+    wrong_network.network = super::other(service.release.network);
     wrong_network.signature = sign(&owner, &wrong_network);
     refused(
         &service,

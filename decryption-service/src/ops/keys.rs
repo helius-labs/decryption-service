@@ -4,7 +4,7 @@ use hkdf::Hkdf;
 use qos_p256::P256Pair;
 use sha2::Sha256;
 use spr_decryption_wire::constants::SHA256_LEN;
-use spr_decryption_wire::decryption_service::{ADDRESS_LEN, NULLIFIER_SECRET_LEN};
+use spr_decryption_wire::protocol::{ADDRESS_LEN, NULLIFIER_SECRET_LEN};
 use spr_keypair::{NullifierKey, ViewingKey};
 use zeroize::Zeroizing;
 

@@ -18,14 +18,15 @@ use p384::ecdsa::signature::Verifier;
 use p384::ecdsa::{Signature, VerifyingKey};
 use p384::pkcs8::DecodePublicKey;
 use rustls_pki_types::{CertificateDer, UnixTime};
+use serde::Serialize;
 use sha2::{Digest, Sha256, Sha384};
 use spr_decryption_wire::constants::{
     MAX_CLOCK_SKEW_MS, QOS_P256_PUBLIC_LEN, SHA256_LEN, SHA384_LEN,
 };
-use spr_decryption_wire::encoding::encode_lower_hex;
+use spr_decryption_wire::encoding::{encode_lower_hex, jcs_serialize};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-pub use spr_decryption_wire::release::IdentityPcrs;
-use spr_decryption_wire::types::ReleasePolicy;
+pub use spr_decryption_wire::policy::IdentityPcrs;
+use spr_decryption_wire::policy::{ManifestSetMember, ReleasePolicy};
 use webpki::{anchor_from_trusted_cert, EndEntityCert, KeyUsage};
 use x509_cert::der::oid::AssociatedOid;
 use x509_cert::der::{Decode, Encode};
@@ -137,7 +138,7 @@ pub(crate) fn approved_manifest_digest(
 }
 
 fn same_manifest_set(
-    pinned: &[spr_decryption_wire::types::ManifestSetMember],
+    pinned: &[ManifestSetMember],
     live: &[qos_core::protocol::services::boot::QuorumMember],
 ) -> bool {
     pinned.len() == live.len()
@@ -323,12 +324,21 @@ fn pcr(attestation: &Cbor, index: i64) -> Result<&[u8], TvcError> {
         .as_bytes()
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveManifestCommitment<'a> {
+    domain: &'a str,
+    ephemeral_public_key: String,
+    manifest_hash: String,
+}
+
 fn live_manifest_pcr(manifest: &[u8], ephemeral: &[u8]) -> [u8; SHA384_LEN] {
-    let preimage = format!(
-        "{{\"domain\":\"{LIVE_MANIFEST_DOMAIN}\",\"ephemeralPublicKey\":\"{}\",\"manifestHash\":\"{}\"}}",
-        encode_lower_hex(ephemeral),
-        encode_lower_hex(manifest),
-    );
+    let preimage = jcs_serialize(&LiveManifestCommitment {
+        domain: LIVE_MANIFEST_DOMAIN,
+        ephemeral_public_key: encode_lower_hex(ephemeral),
+        manifest_hash: encode_lower_hex(manifest),
+    })
+    .expect("ASCII manifest commitment");
     let commitment = Sha384::digest(preimage.as_bytes());
     Sha384::new()
         .chain_update([0u8; SHA384_LEN])

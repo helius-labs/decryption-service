@@ -5,8 +5,9 @@ The Rust client of the decryption service. `OperationsClient` posts to `/v1/decr
 ## Module layout
 
 - `src/attestation/` — AWS Nitro COSE_Sign1/X.509 Boot Proof verification, strict deterministic CBOR decoder, QOS `ManifestV2` validation, and `PolicyStore` (static CDN fetch, monotonicity, reactive refresh).
-- `src/connection/` — Authenticated `Session`, verified boot-key cache, bounded HTTPS transport, and `local-dev` loopback/ping helpers.
-- `src/client/` — Request/reply `ExchangeBackend`, `OperationsClient`, `ServiceKeys` batching, and `SignViewGrant`.
+- `src/connection/` — Authenticated `Session`, verified boot-key cache, and bounded HTTPS transport.
+- `src/client/` — `OperationsClient`, encrypted request/reply exchange, `ServiceKeys` batching, and `SignViewGrant`.
+- `src/operator.rs` — Feature-gated (`operator`) live replica attestation check for `xtask`.
 - `src/error.rs` — `ClientError` and `OwnerSigner`.
 
 ```sh

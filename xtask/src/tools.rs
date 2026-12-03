@@ -6,7 +6,12 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex};
 use toml_edit::DocumentMut;
 use wait_timeout::ChildExt;
 use zeroize::Zeroizing;
@@ -206,34 +211,110 @@ impl Credentials {
         })
     }
 
-    pub(crate) fn bridge(&self, args: &[&str]) -> Command {
-        let mut command = bridge(args);
-        command.envs([
-            (TVC_ORG, self.organization_id.as_str()),
-            (TVC_PUBLIC, self.public_key.as_str()),
-            (TVC_PRIVATE, self.private_key.as_str()),
-            ("DECRYPTION_SERVICE_API_BASE_URL", &self.api_base_url),
-        ]);
-        command
+    #[cfg(test)]
+    pub(crate) fn with_endpoint(
+        organization_id: String,
+        api_base_url: String,
+        public_key: String,
+        private_key: String,
+    ) -> Self {
+        Self {
+            organization_id,
+            api_base_url,
+            public_key,
+            private_key: Zeroizing::new(private_key),
+        }
     }
-}
 
-pub(crate) fn bridge(args: &[&str]) -> Command {
-    let mut command = Command::new("node");
-    command.arg("xtask/release-api.ts").args(args);
-    command
-}
+    pub(crate) fn get_tvc_deployment<T: DeserializeOwned>(&self, deploy_id: &str) -> Result<T> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct GetTvcDeploymentRequest<'a> {
+            organization_id: &'a str,
+            deployment_id: &'a str,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct GetTvcDeploymentResponse<T> {
+            tvc_deployment: Option<T>,
+        }
 
-pub(crate) fn verify_live(credentials: &Credentials, input: &impl Serialize) -> Result<()> {
-    let mut stdin = tempfile::tempfile()?;
-    serde_json::to_writer(&mut stdin, input)?;
-    stdin.rewind()?;
-    let mut child = credentials
-        .bridge(&["verify"])
-        .stdin(stdin)
-        .spawn()
-        .context("start live verifier; run just setup build-ts")?;
-    let status = wait_for_check(&mut child, CHECK_TIMEOUT).context("run live verifier")?;
-    ensure!(status.success(), "live attestation did not verify");
-    Ok(())
+        let body = serde_json::to_string(&GetTvcDeploymentRequest {
+            organization_id: &self.organization_id,
+            deployment_id: deploy_id,
+        })?;
+        let stamp = self.stamp(body.as_bytes())?;
+        let url = format!(
+            "{}/public/v1/query/get_tvc_deployment",
+            self.api_base_url.trim_end_matches('/')
+        );
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(CHECK_TIMEOUT)
+            .build()
+            .context("build Turnkey HTTP client")?;
+        let response = client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header("X-Stamp", stamp)
+            .body(body)
+            .send()
+            .with_context(|| format!("POST {url}"))?;
+        let status = response.status();
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_CHECK_OUTPUT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .context("read Turnkey API response")?;
+        ensure!(
+            bytes.len() as u64 <= MAX_CHECK_OUTPUT_BYTES,
+            "Turnkey API response exceeds 4 MiB"
+        );
+        ensure!(
+            status.is_success(),
+            "Turnkey API returned {status}: {}",
+            String::from_utf8_lossy(&bytes).trim()
+        );
+        let parsed: GetTvcDeploymentResponse<T> =
+            serde_json::from_slice(&bytes).context("decode Turnkey get_tvc_deployment response")?;
+        parsed
+            .tvc_deployment
+            .context("Turnkey returned no deployment")
+    }
+
+    fn stamp(&self, message: &[u8]) -> Result<String> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TurnkeyStamp<'a> {
+            public_key: &'a str,
+            scheme: &'static str,
+            signature: String,
+        }
+
+        let raw = Zeroizing::new(
+            decode_lower_hex(&self.private_key.trim().to_ascii_lowercase())
+                .context("decode Turnkey API private key hex")?,
+        );
+        let signing_key = SigningKey::from_slice(raw.as_ref())
+            .map_err(|_| anyhow::anyhow!("invalid Turnkey API P-256 private key"))?;
+        let derived_public = encode_lower_hex(
+            signing_key
+                .verifying_key()
+                .to_encoded_point(true)
+                .as_bytes(),
+        );
+        let expected_public = self.public_key.trim().to_ascii_lowercase();
+        ensure!(
+            derived_public == expected_public,
+            "Turnkey API public key does not match private key"
+        );
+        let signature: Signature = signing_key.sign(message);
+        let signature = signature.normalize_s().unwrap_or(signature);
+        let stamp_json = serde_json::to_vec(&TurnkeyStamp {
+            public_key: self.public_key.trim(),
+            scheme: "SIGNATURE_SCHEME_TK_API_P256",
+            signature: encode_lower_hex(signature.to_der().as_bytes()),
+        })?;
+        Ok(URL_SAFE_NO_PAD.encode(stamp_json))
+    }
 }

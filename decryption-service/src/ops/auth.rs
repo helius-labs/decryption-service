@@ -3,12 +3,12 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use solana_pubkey::Pubkey;
 use spr_decryption_wire::constants::SHA256_LEN;
-use spr_decryption_wire::decryption_service::{
-    accept_view_grant_window, decrypt_message, view_grant_digest, view_grant_message, ViewGrant,
-    ADDRESS_LEN, ED25519_SIGNATURE_LEN,
+use spr_decryption_wire::protocol::{
+    accept_view_grant_window, decrypt_message, view_grant_digest, view_grant_message, Network,
+    ViewGrant, ADDRESS_LEN, ED25519_SIGNATURE_LEN,
 };
-use spr_decryption_wire::types::{Network, ServiceInfo};
 
+use crate::enclave::release::Release;
 use crate::error::OperationError;
 
 /// Decodes an on-curve Ed25519 address and rejects small-order keys.
@@ -54,11 +54,11 @@ pub(crate) struct DecryptAuthorization<'a> {
 }
 
 impl DecryptAuthorization<'_> {
-    pub(crate) fn address(self, info: &ServiceInfo) -> Result<[u8; ADDRESS_LEN], OperationError> {
+    pub(crate) fn address(self, release: &Release) -> Result<[u8; ADDRESS_LEN], OperationError> {
         let signer = verify_decrypt(
             self.signer,
             self.signature,
-            info.network,
+            release.network,
             self.request_digest,
         )?;
         let Some(grant) = self.grant else {
@@ -69,9 +69,9 @@ impl DecryptAuthorization<'_> {
         let owner = owner_key.to_bytes();
         if grantee != signer
             || owner == grantee
-            || grant.network != info.network
-            || grant.quorum_key_id != info.quorum_key_id
-            || grant.quorum_key_epoch != info.quorum_key_epoch
+            || grant.network != release.network
+            || grant.quorum_key_id != release.quorum_key_id
+            || grant.quorum_key_epoch != release.quorum_key_epoch
         {
             return Err(OperationError::Invalid);
         }

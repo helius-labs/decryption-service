@@ -5,8 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use spr_decryption_wire::release::{IdentityPcrs, MainnetTrust, PinnedReleaseAuthorities};
-use spr_decryption_wire::types::{Network, ReleasePolicy, SignedReleasePolicy};
+use spr_decryption_wire::policy::{
+    IdentityPcrs, MainnetTrust, PinnedReleaseAuthorities, ReleasePolicy, SignedReleasePolicy,
+};
+use spr_decryption_wire::protocol::Network;
 
 use super::ceremony::{verify_policy_document, VerifyPolicyInput};
 use crate::config::{read_json, ReleaseContext};

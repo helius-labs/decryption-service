@@ -12,18 +12,19 @@ use spr_decryption_wire::constants::{
     API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, TVC_APP_PROOF_SCHEME,
 };
 use spr_decryption_wire::crypto::sign_p256_message;
-use spr_decryption_wire::decryption_service::parse_service_request;
 use spr_decryption_wire::encoding::{encode_lower_hex, jcs_serialize, parse_strict_json};
-use spr_decryption_wire::error::ErrorCode;
-use spr_decryption_wire::release::{
-    sign_release_policy, PinnedReleaseAuthorities, ReleaseAuthorityKey,
+use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::policy::{
+    sign_release_policy, ManifestSetMember, ManifestSetPolicy, PinnedReleaseAuthorities,
+    ReleaseAuthorityKey, ReleaseAuthoritySignature, ReleasePolicy, SignedReleasePolicy,
 };
-use spr_decryption_wire::types::{
-    AppProof, EncryptedRequest, EncryptedResponse, ManifestSetMember, ManifestSetPolicy, Network,
-    OperationKind, ReleaseAuthoritySignature, ReleasePolicy, SignedReleasePolicy,
+use spr_decryption_wire::protocol::{
+    parse_service_request, AppProof, EncryptedRequest, EncryptedResponse, Network, OperationKind,
 };
 
 use super::*;
+use crate::attestation::BootProof;
+use crate::client::exchange::parse_operation_answer;
 
 struct Gate {
     encryption: P256EncryptPair,
@@ -115,7 +116,7 @@ fn signed_policy(gate: &Gate) -> (SignedReleasePolicy, PinnedReleaseAuthorities)
     let point = SigningKey::from_slice(&secret)
         .unwrap()
         .verifying_key()
-        .to_sec1_point(false);
+        .to_encoded_point(false);
     let policy = ReleasePolicy {
         version: API_VERSION,
         network: Network::Devnet,
@@ -165,7 +166,7 @@ fn gate() -> (Gate, Rc<RefCell<Vec<String>>>) {
     let point = SigningKey::from_slice(&signing_secret)
         .unwrap()
         .verifying_key()
-        .to_sec1_point(false);
+        .to_encoded_point(false);
     let mut ephemeral = Vec::new();
     ephemeral.extend_from_slice(&encryption.public_key().to_bytes());
     ephemeral.extend_from_slice(point.as_bytes());
@@ -334,7 +335,7 @@ fn reactive_refresh_rechecks_boot_proof_on_manifest_mismatch_and_respects_cooldo
     let point = SigningKey::from_slice(&secret)
         .unwrap()
         .verifying_key()
-        .to_sec1_point(false);
+        .to_encoded_point(false);
     let manifest_set = ManifestSetPolicy {
         threshold: manifest.manifest_set.threshold,
         members: manifest
@@ -565,17 +566,6 @@ fn connect_dynamic_defaults_to_canonical_policy_cdn_url() {
 
 #[test]
 fn rejects_null_boot_proof_on_attested_client() {
-    let (transport, _) = gate();
-    let (release, authorities) = signed_policy(&transport);
-    let client = OperationsClient::connect(
-        Network::Devnet,
-        OperationsConfig::new("https://gate.example", "test-key"),
-        release,
-        authorities,
-        transport,
-    )
-    .expect("connect");
-
     let body = serde_json::json!({
         "response": {
             "version": API_VERSION,
@@ -590,9 +580,8 @@ fn rejects_null_boot_proof_on_attested_client() {
         },
         "bootProof": null,
     });
-    let err = client
-        .open_http(jcs_serialize(&body).unwrap().as_bytes())
-        .expect_err("null bootProof must fail closed on attested client");
+    let err = parse_operation_answer(jcs_serialize(&body).unwrap().as_bytes())
+        .expect_err("null bootProof must fail closed");
     assert!(matches!(
         err,
         ClientError::Protocol(TvcError {
