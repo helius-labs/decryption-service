@@ -25,14 +25,14 @@ pub enum PublicError {
 }
 
 impl PublicError {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub(crate) const fn json_body(self) -> &'static [u8] {
         match self {
-            Self::RequestTooLarge => "RequestTooLarge",
-            Self::MethodNotAllowed => "MethodNotAllowed",
-            Self::NotFound => "NotFound",
-            Self::RateLimited => "RateLimited",
-            Self::Unavailable => "Unavailable",
-            Self::InvalidRequest => "InvalidRequest",
+            Self::RequestTooLarge => br#"{"error":"RequestTooLarge"}"#,
+            Self::MethodNotAllowed => br#"{"error":"MethodNotAllowed"}"#,
+            Self::NotFound => br#"{"error":"NotFound"}"#,
+            Self::RateLimited => br#"{"error":"RateLimited"}"#,
+            Self::Unavailable => br#"{"error":"Unavailable"}"#,
+            Self::InvalidRequest => br#"{"error":"InvalidRequest"}"#,
         }
     }
 }

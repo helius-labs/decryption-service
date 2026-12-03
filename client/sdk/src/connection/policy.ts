@@ -7,8 +7,8 @@ import {
 } from "../wire/constants.js";
 import {
   assertExactObjectKeys,
-  canonicalizeJsonValue,
   decodeDecimalU64,
+  encodeLowerHex,
   parseStrictJson,
 } from "../wire/encoding.js";
 import { DecryptionServiceError, DecryptionServiceHttpError } from "../wire/error.js";
@@ -22,6 +22,7 @@ import {
 import { bindMainnetRelease, type MainnetTrust } from "../wire/releases.js";
 import {
   checkPolicyMonotonicity,
+  policySigningDigest,
   verifySignedReleasePolicy,
   verifySignedReleasePolicyIgnoringExpiry,
 } from "../attestation/release-policy.js";
@@ -134,6 +135,11 @@ function isTransientFetchError(error: unknown, signal?: AbortSignal): boolean {
   return true;
 }
 
+export type VerifiedPolicyEntry = {
+  readonly signed: SignedReleasePolicy;
+  readonly digestHex: string;
+};
+
 /**
  * Persists the client's verified release policy and monotonic high-water mark across
  * TTL refreshes, reactive Boot Proof refreshes, and session reconnections.
@@ -141,8 +147,10 @@ function isTransientFetchError(error: unknown, signal?: AbortSignal): boolean {
 export type PolicyStore = {
   readonly nowMs: () => bigint;
   requireCurrent(now?: bigint): SignedReleasePolicy;
+  requireCurrentWithDigest(now?: bigint): VerifiedPolicyEntry;
   getCurrentPolicy(signal?: AbortSignal): Promise<SignedReleasePolicy>;
   tryReactiveRefresh(signal?: AbortSignal): Promise<SignedReleasePolicy | null>;
+  tryReactiveRefreshWithDigest(signal?: AbortSignal): Promise<VerifiedPolicyEntry | null>;
 };
 
 export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
@@ -170,26 +178,26 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
     throw new DecryptionServiceError("ReleaseNotPinned", `no policy or policyUrl configured for ${network}`);
   }
 
-  let best: SignedReleasePolicy | null = config.initialPolicy
-    ? structuredClone(config.initialPolicy)
-    : null;
+  let best: VerifiedPolicyEntry | null = null;
   let lastFetchMs: bigint | null = null;
   let lastReactiveRefreshMs: bigint | null = null;
 
-  if (best) {
+  if (config.initialPolicy) {
+    const initial = structuredClone(config.initialPolicy);
     if (mainnetTrust) {
-      bindMainnetRelease(best, mainnetTrust);
+      bindMainnetRelease(initial, mainnetTrust);
     }
     if (policyUrl) {
       // Authenticate the bundled fallback as the monotonicity baseline even if its
       // validity window has elapsed, so the first CDN fetch can replace it cleanly.
-      verifySignedReleasePolicyIgnoringExpiry(best, releaseAuthorities, network);
+      verifySignedReleasePolicyIgnoringExpiry(initial, releaseAuthorities, network);
     } else {
-      verifySignedReleasePolicy(best, releaseAuthorities, network, nowMs());
+      verifySignedReleasePolicy(initial, releaseAuthorities, network, nowMs());
     }
+    best = { signed: initial, digestHex: encodeLowerHex(policySigningDigest(initial.policy)) };
   }
 
-  type Flight = { controller: AbortController; promise: Promise<SignedReleasePolicy>; users: number };
+  type Flight = { controller: AbortController; promise: Promise<VerifiedPolicyEntry>; users: number };
   let pendingFetch: Flight | null = null;
 
   async function fetchAndVerifyPolicy(signal: AbortSignal): Promise<SignedReleasePolicy> {
@@ -225,12 +233,12 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
     }
     verifySignedReleasePolicy(fetched, releaseAuthorities, network, now);
     if (best) {
-      checkPolicyMonotonicity(best.policy, fetched.policy);
+      checkPolicyMonotonicity(best.signed.policy, fetched.policy);
     }
     return fetched;
   }
 
-  async function runSingleFlightFetch(signal?: AbortSignal): Promise<SignedReleasePolicy> {
+  async function runSingleFlightFetch(signal?: AbortSignal): Promise<VerifiedPolicyEntry> {
     signal?.throwIfAborted();
     let flight: Flight | undefined;
     try {
@@ -246,9 +254,13 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
               controller.signal.throwIfAborted();
               // Re-check monotonicity against any concurrent update before committing.
               if (best) {
-                checkPolicyMonotonicity(best.policy, fetched.policy);
+                checkPolicyMonotonicity(best.signed.policy, fetched.policy);
               }
-              best = structuredClone(fetched);
+              const cloned = structuredClone(fetched);
+              best = {
+                signed: cloned,
+                digestHex: encodeLowerHex(policySigningDigest(cloned.policy)),
+              };
               lastFetchMs = nowMs();
               return best;
             })
@@ -271,36 +283,61 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
 
   function isStale(now = nowMs()): boolean {
     if (!policyUrl) return false;
-    if (!best || !isWithinWindow(best.policy, now)) return true;
+    if (!best || !isWithinWindow(best.signed.policy, now)) return true;
     if (lastFetchMs === null) return true;
     return now - lastFetchMs >= cacheTtlMs;
   }
 
-  function requireCurrent(now = nowMs()): SignedReleasePolicy {
+  function requireCurrentWithDigest(now = nowMs()): VerifiedPolicyEntry {
     if (!best) {
       throw new DecryptionServiceError("ReleaseNotPinned");
     }
-    if (!isWithinWindow(best.policy, now)) {
+    if (!isWithinWindow(best.signed.policy, now)) {
       throw new DecryptionServiceError("ExpiredRequest");
     }
     return best;
   }
 
+  async function tryReactiveRefreshWithDigest(
+    signal?: AbortSignal,
+  ): Promise<VerifiedPolicyEntry | null> {
+    if (!policyUrl) return null;
+    signal?.throwIfAborted();
+    const now = nowMs();
+    if (lastReactiveRefreshMs !== null && now - lastReactiveRefreshMs < refreshCooldownMs) {
+      return null;
+    }
+    lastReactiveRefreshMs = now;
+    const previousDigest = best?.digestHex ?? null;
+    try {
+      const updated = await runSingleFlightFetch(signal);
+      return updated.digestHex === previousDigest ? null : updated;
+    } catch (error) {
+      if (isTransientFetchError(error, signal)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   return {
     nowMs,
-    requireCurrent,
+    requireCurrentWithDigest,
+    requireCurrent(now = nowMs()): SignedReleasePolicy {
+      return requireCurrentWithDigest(now).signed;
+    },
 
     async getCurrentPolicy(signal?: AbortSignal): Promise<SignedReleasePolicy> {
       signal?.throwIfAborted();
       const now = nowMs();
       if (isStale(now)) {
         try {
-          return await runSingleFlightFetch(signal);
+          return (await runSingleFlightFetch(signal)).signed;
         } catch (error) {
           if (isTransientFetchError(error, signal)) {
             const checkNow = nowMs();
-            if (best && isWithinWindow(best.policy, checkNow)) {
-              return best;
+            if (best && isWithinWindow(best.signed.policy, checkNow)) {
+              return best.signed;
             }
             if (best) {
               throw new DecryptionServiceError("ExpiredRequest");
@@ -309,27 +346,13 @@ export function createPolicyStore(config: PolicyStoreConfig): PolicyStore {
           throw error;
         }
       }
-      return requireCurrent(now);
+      return requireCurrentWithDigest(now).signed;
     },
 
+    tryReactiveRefreshWithDigest,
     async tryReactiveRefresh(signal?: AbortSignal): Promise<SignedReleasePolicy | null> {
-      if (!policyUrl) return null;
-      signal?.throwIfAborted();
-      const now = nowMs();
-      if (lastReactiveRefreshMs !== null && now - lastReactiveRefreshMs < refreshCooldownMs) {
-        return null;
-      }
-      lastReactiveRefreshMs = now;
-      const previousCanonical = best ? canonicalizeJsonValue(best) : null;
-      try {
-        const updated = await runSingleFlightFetch(signal);
-        return canonicalizeJsonValue(updated) === previousCanonical ? null : updated;
-      } catch (error) {
-        if (isTransientFetchError(error, signal)) {
-          return null;
-        }
-        throw error;
-      }
+      const updated = await tryReactiveRefreshWithDigest(signal);
+      return updated ? updated.signed : null;
     },
   };
 }

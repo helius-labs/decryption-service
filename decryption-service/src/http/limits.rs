@@ -59,7 +59,7 @@ pub(crate) fn extract_project_id(headers: &HeaderMap) -> Result<Option<&str>, ()
 
 struct LimiterState {
     global: usize,
-    by_project: HashMap<Box<str>, usize>,
+    by_project: HashMap<Arc<str>, usize>,
 }
 
 /// Bounded-memory global + per-project in-flight concurrency guard.
@@ -88,18 +88,24 @@ impl InFlightLimiter {
             return None;
         }
         let owned_project = if let Some(project_id) = project {
-            if let Some(slot) = state.by_project.get_mut(project_id) {
-                if *slot >= self.limits.max_in_flight_per_project {
+            if let Some((key, &count)) = state.by_project.get_key_value(project_id) {
+                if count >= self.limits.max_in_flight_per_project {
                     return None;
                 }
-                *slot += 1;
+                let shared = Arc::clone(key);
+                *state
+                    .by_project
+                    .get_mut(project_id)
+                    .expect("project key just found") = count + 1;
+                Some(shared)
             } else {
                 if self.limits.max_in_flight_per_project == 0 {
                     return None;
                 }
-                state.by_project.insert(Box::from(project_id), 1);
+                let shared: Arc<str> = Arc::from(project_id);
+                state.by_project.insert(Arc::clone(&shared), 1);
+                Some(shared)
             }
-            Some(Box::from(project_id))
         } else {
             None
         };
@@ -114,7 +120,7 @@ impl InFlightLimiter {
 /// Releases one global (and optional per-project) in-flight slot on drop.
 pub(crate) struct InFlightPermit {
     state: Arc<Mutex<LimiterState>>,
-    project: Option<Box<str>>,
+    project: Option<Arc<str>>,
 }
 
 impl Drop for InFlightPermit {

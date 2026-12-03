@@ -1,4 +1,4 @@
-//! Strict CBOR subset policy for Nitro COSE_Sign1 documents, layered on
+//! Zero-copy strict CBOR subset policy for Nitro COSE_Sign1 documents, layered on
 //! `ciborium-ll`.
 //!
 //! Attestation bytes are parsed before the signature is checked, so this
@@ -13,31 +13,31 @@ const MAX_DEPTH: usize = 16;
 const MAX_INDEFINITE_ROOT_MAP_ENTRIES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CborKey {
+pub(crate) enum CborKey<'a> {
     Int(i64),
-    Text(String),
+    Text(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Cbor {
+pub(crate) enum Cbor<'a> {
     Int(i64),
-    Bytes(Vec<u8>),
-    Text(String),
+    Bytes(&'a [u8]),
+    Text(&'a str),
     Bool(bool),
     Null,
-    Array(Vec<Cbor>),
-    Map(Vec<(CborKey, Cbor)>),
+    Array(Vec<Cbor<'a>>),
+    Map(Vec<(CborKey<'a>, Cbor<'a>)>),
 }
 
-impl Cbor {
-    pub(crate) fn as_bytes(&self) -> Result<&[u8], TvcError> {
+impl<'a> Cbor<'a> {
+    pub(crate) fn as_bytes(&self) -> Result<&'a [u8], TvcError> {
         match self {
             Self::Bytes(bytes) => Ok(bytes),
             _ => Err(boot()),
         }
     }
 
-    pub(crate) fn as_str(&self) -> Result<&str, TvcError> {
+    pub(crate) fn as_str(&self) -> Result<&'a str, TvcError> {
         match self {
             Self::Text(text) => Ok(text),
             _ => Err(boot()),
@@ -51,24 +51,32 @@ impl Cbor {
         }
     }
 
-    pub(crate) fn as_array(&self) -> Result<&[Cbor], TvcError> {
+    pub(crate) fn as_array(&self) -> Result<&[Cbor<'a>], TvcError> {
         match self {
             Self::Array(items) => Ok(items),
             _ => Err(boot()),
         }
     }
 
-    pub(crate) fn as_map(&self) -> Result<&[(CborKey, Cbor)], TvcError> {
+    pub(crate) fn as_map(&self) -> Result<&[(CborKey<'a>, Cbor<'a>)], TvcError> {
         match self {
             Self::Map(entries) => Ok(entries),
             _ => Err(boot()),
         }
     }
 
-    pub(crate) fn map_get<'a>(&'a self, key: &CborKey) -> Result<&'a Cbor, TvcError> {
+    pub(crate) fn map_get_str(&self, key: &str) -> Result<&Cbor<'a>, TvcError> {
         self.as_map()?
             .iter()
-            .find(|(candidate, _)| candidate == key)
+            .find(|(candidate, _)| matches!(candidate, CborKey::Text(k) if *k == key))
+            .map(|(_, value)| value)
+            .ok_or_else(boot)
+    }
+
+    pub(crate) fn map_get_int(&self, key: i64) -> Result<&Cbor<'a>, TvcError> {
+        self.as_map()?
+            .iter()
+            .find(|(candidate, _)| matches!(candidate, CborKey::Int(k) if *k == key))
             .map(|(_, value)| value)
             .ok_or_else(boot)
     }
@@ -80,34 +88,42 @@ fn boot() -> TvcError {
 
 struct StrictDecoder<'a> {
     input: &'a [u8],
+    base: usize,
     decoder: Decoder<&'a [u8]>,
     allow_indefinite_root_map: bool,
 }
 
 impl<'a> StrictDecoder<'a> {
-    fn decode(input: &'a [u8], allow_indefinite_root_map: bool) -> Result<Cbor, TvcError> {
+    fn decode(input: &'a [u8], allow_indefinite_root_map: bool) -> Result<Cbor<'a>, TvcError> {
         let mut reader = Self {
             input,
+            base: 0,
             decoder: Decoder::from(input),
             allow_indefinite_root_map,
         };
         let value = reader.read_value(0)?;
-        if reader.decoder.offset() != input.len() {
+        if reader.cursor() != input.len() {
             return Err(boot());
         }
         Ok(value)
     }
 
+    #[inline]
+    fn cursor(&mut self) -> usize {
+        self.base + self.decoder.offset()
+    }
+
+    #[inline]
     fn remaining(&mut self) -> usize {
-        self.input.len().saturating_sub(self.decoder.offset())
+        self.input.len().saturating_sub(self.cursor())
     }
 
     /// Pulls the next CBOR header and verifies its wire bytes equal `ciborium-ll`'s
     /// shortest-form encoding of the same header.
     fn pull_canonical(&mut self) -> Result<Header, TvcError> {
-        let start = self.decoder.offset();
+        let start = self.cursor();
         let header = self.decoder.pull().map_err(|_| boot())?;
-        let end = self.decoder.offset();
+        let end = self.cursor();
         let mut canonical = [0u8; 9];
         let mut writer = &mut canonical[..];
         Encoder::from(&mut writer)
@@ -120,7 +136,7 @@ impl<'a> StrictDecoder<'a> {
         Ok(header)
     }
 
-    fn read_value(&mut self, depth: usize) -> Result<Cbor, TvcError> {
+    fn read_value(&mut self, depth: usize) -> Result<Cbor<'a>, TvcError> {
         if depth > MAX_DEPTH {
             return Err(boot());
         }
@@ -128,7 +144,7 @@ impl<'a> StrictDecoder<'a> {
         self.read_header(header, depth)
     }
 
-    fn read_header(&mut self, header: Header, depth: usize) -> Result<Cbor, TvcError> {
+    fn read_header(&mut self, header: Header, depth: usize) -> Result<Cbor<'a>, TvcError> {
         match header {
             Header::Positive(n) => Ok(Cbor::Int(i64::try_from(n).map_err(|_| boot())?)),
             Header::Negative(n) => {
@@ -175,36 +191,21 @@ impl<'a> StrictDecoder<'a> {
         }
     }
 
-    fn read_bytes(&mut self, len: usize) -> Result<Vec<u8>, TvcError> {
-        if len > self.remaining() {
-            return Err(boot());
-        }
-        let mut out = vec![0u8; len];
-        let mut segments = self.decoder.bytes(Some(len));
-        if let Some(mut segment) = segments.pull().map_err(|_| boot())? {
-            if len > 0 {
-                let _ = segment.pull(&mut out).map_err(|_| boot())?;
-            }
-        }
-        Ok(out)
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], TvcError> {
+        let start = self.cursor();
+        let end = start.checked_add(len).ok_or_else(boot)?;
+        let slice = self.input.get(start..end).ok_or_else(boot)?;
+        self.base = end;
+        self.decoder = Decoder::from(&self.input[end..]);
+        Ok(slice)
     }
 
-    fn read_text(&mut self, len: usize) -> Result<String, TvcError> {
-        if len > self.remaining() {
-            return Err(boot());
-        }
-        let mut text = String::with_capacity(len.min(64));
-        let mut scratch = [0u8; 256];
-        let mut segments = self.decoder.text(Some(len));
-        while let Some(mut segment) = segments.pull().map_err(|_| boot())? {
-            while let Some(chunk) = segment.pull(&mut scratch).map_err(|_| boot())? {
-                text.push_str(chunk);
-            }
-        }
-        Ok(text)
+    fn read_text(&mut self, len: usize) -> Result<&'a str, TvcError> {
+        let bytes = self.read_bytes(len)?;
+        std::str::from_utf8(bytes).map_err(|_| boot())
     }
 
-    fn read_indefinite_root_map(&mut self, depth: usize) -> Result<Cbor, TvcError> {
+    fn read_indefinite_root_map(&mut self, depth: usize) -> Result<Cbor<'a>, TvcError> {
         let mut entries = Vec::new();
         loop {
             let key_header = self.pull_canonical()?;
@@ -228,7 +229,7 @@ impl<'a> StrictDecoder<'a> {
     }
 }
 
-fn map_key(value: Cbor) -> Result<CborKey, TvcError> {
+fn map_key<'a>(value: Cbor<'a>) -> Result<CborKey<'a>, TvcError> {
     match value {
         Cbor::Int(value) => Ok(CborKey::Int(value)),
         Cbor::Text(value) => Ok(CborKey::Text(value)),
@@ -236,17 +237,17 @@ fn map_key(value: Cbor) -> Result<CborKey, TvcError> {
     }
 }
 
-pub(crate) fn decode_cbor(bytes: &[u8]) -> Result<Cbor, TvcError> {
+pub(crate) fn decode_cbor(bytes: &[u8]) -> Result<Cbor<'_>, TvcError> {
     StrictDecoder::decode(bytes, false)
 }
 
-pub(crate) fn decode_nitro_cbor(bytes: &[u8]) -> Result<Cbor, TvcError> {
+pub(crate) fn decode_nitro_cbor(bytes: &[u8]) -> Result<Cbor<'_>, TvcError> {
     StrictDecoder::decode(bytes, true)
 }
 
 /// `["Signature1", protected, h'', payload]`, definite-length.
 pub(crate) fn encode_cose_sig_structure(protected: &[u8], payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(protected.len() + payload.len() + 32);
     let mut encoder = Encoder::from(&mut out);
     encoder
         .push(Header::Array(Some(4)))

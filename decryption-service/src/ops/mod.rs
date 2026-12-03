@@ -8,7 +8,7 @@ pub(crate) mod keys;
 use qos_p256::encrypt::P256EncryptPublic;
 use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::protocol::{
-    service_request_digest, DecryptedOutputs, ServiceOperation, ServiceRequest, ServiceResult,
+    DecryptedOutputs, ServiceOperation, ServiceRequest, ServiceResult,
 };
 
 use crate::enclave::release::Release;
@@ -21,8 +21,7 @@ use crate::ops::envelope::{open_envelope, seal_response};
 /// and returns the JCS-serialized `EncryptedResponse` signed with the replica's
 /// ephemeral P-256 key.
 pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, OperationError> {
-    let request = open_envelope(&service.release, &service.quorum, body)?;
-    let request_digest = service_request_digest(&request).map_err(|_| OperationError::Invalid)?;
+    let (request, request_digest) = open_envelope(&service.release, &service.quorum, body)?;
     if !targets_release(&request, &service.release) {
         return Err(OperationError::Invalid);
     }

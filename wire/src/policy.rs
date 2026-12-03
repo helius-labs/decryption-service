@@ -13,12 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::constants::{
     API_VERSION, EXPECTED_TURNKEY_TRUST_ROOT_ID, MAX_ALLOWED_QOS_IDENTITY_PCRS, MAX_IDENTIFIER_LEN,
     MAX_SAFE_INTEGER, MIN_MAINNET_THRESHOLD, QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN,
-    SEC1_UNCOMPRESSED_LEN, SHA256_LEN, SHA384_LEN,
+    RELEASE_POLICY_DOMAIN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN, SHA384_LEN,
 };
-use crate::crypto::{
-    parse_uncompressed_sec1, release_policy_digest, sign_p256_prehash, verify_p256_prehash,
-};
-use crate::encoding::{decimal_u64, hex, jcs_serialize};
+use crate::crypto::{parse_uncompressed_sec1, sign_p256_prehash, verify_p256_prehash};
+use crate::encoding::{decimal_u64, hex, jcs_domain_hash, to_canonical_value};
 use crate::error::{ErrorCode, TvcError};
 use crate::protocol::{Network, OperationKind};
 
@@ -204,8 +202,7 @@ impl MainnetTrust {
 }
 
 pub fn policy_signing_digest(policy: &ReleasePolicy) -> Result<[u8; SHA256_LEN], TvcError> {
-    let canonical = jcs_serialize(policy)?;
-    Ok(release_policy_digest(canonical.as_bytes()))
+    jcs_domain_hash(RELEASE_POLICY_DOMAIN, &to_canonical_value(policy)?)
 }
 
 pub fn sign_release_policy(
@@ -343,11 +340,8 @@ pub fn check_policy_monotonicity(
 }
 
 fn allowed_pcrs_are_valid(pcrs: &[IdentityPcrs]) -> bool {
-    if pcrs.is_empty() || pcrs.len() > MAX_ALLOWED_QOS_IDENTITY_PCRS {
-        return false;
-    }
-    let mut seen = HashSet::new();
-    pcrs.iter().all(|entry| seen.insert(entry))
+    const _: () = assert!(MAX_ALLOWED_QOS_IDENTITY_PCRS == 2);
+    matches!(pcrs, [_]) || matches!(pcrs, [a, b] if a != b)
 }
 
 fn is_valid_quorum_public_key(bytes: &[u8]) -> bool {

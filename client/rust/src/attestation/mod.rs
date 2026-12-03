@@ -33,7 +33,7 @@ use x509_cert::der::{Decode, Encode};
 use x509_cert::ext::pkix::{KeyUsage as X509KeyUsage, KeyUsages};
 use x509_cert::Certificate;
 
-use self::cbor::{decode_cbor, decode_nitro_cbor, encode_cose_sig_structure, Cbor, CborKey};
+use self::cbor::{decode_cbor, decode_nitro_cbor, encode_cose_sig_structure, Cbor};
 
 const PCR_COUNT: usize = 32;
 const COSE_HEADER_ALG: i64 = 1;
@@ -168,9 +168,9 @@ pub(crate) fn verify_boot_proof(
     )
     .map_err(|_| TvcError::boot("bindings"))?;
     let (root_not_before_ms, root_not_after_ms) = verify_aws(
-        &decoded.protected,
-        &decoded.payload,
-        &decoded.signature,
+        decoded.protected,
+        decoded.payload,
+        decoded.signature,
         &decoded.document,
         attestation_ms,
         now_ms,
@@ -183,23 +183,23 @@ pub(crate) fn verify_boot_proof(
     })
 }
 
-struct DecodedAttestation {
-    protected: Vec<u8>,
-    payload: Vec<u8>,
-    signature: Vec<u8>,
-    document: Cbor,
+struct DecodedAttestation<'a> {
+    protected: &'a [u8],
+    payload: &'a [u8],
+    signature: &'a [u8],
+    document: Cbor<'a>,
 }
 
-fn decode_attestation(boot: &BootProof) -> Result<DecodedAttestation, TvcError> {
+fn decode_attestation(boot: &BootProof) -> Result<DecodedAttestation<'_>, TvcError> {
     let decoded = decode_cbor(&boot.attestation)?;
     let [protected, _, payload, signature] = decoded.as_array()? else {
         return Err(unverified());
     };
     let payload_bytes = payload.as_bytes()?;
     Ok(DecodedAttestation {
-        protected: protected.as_bytes()?.to_vec(),
-        payload: payload_bytes.to_vec(),
-        signature: signature.as_bytes()?.to_vec(),
+        protected: protected.as_bytes()?,
+        payload: payload_bytes,
+        signature: signature.as_bytes()?,
         document: decode_nitro_cbor(payload_bytes)?,
     })
 }
@@ -208,16 +208,12 @@ fn verify_aws(
     protected: &[u8],
     payload: &[u8],
     signature: &[u8],
-    attestation: &Cbor,
+    attestation: &Cbor<'_>,
     attestation_ms: u64,
     now_ms: u64,
 ) -> Result<(u64, u64), TvcError> {
-    let certificate = attestation
-        .map_get(&CborKey::Text("certificate".into()))?
-        .as_bytes()?;
-    let bundle = attestation
-        .map_get(&CborKey::Text("cabundle".into()))?
-        .as_array()?;
+    let certificate = attestation.map_get_str("certificate")?.as_bytes()?;
+    let bundle = attestation.map_get_str("cabundle")?.as_array()?;
     if bundle.is_empty() {
         return Err(unverified());
     }
@@ -233,37 +229,28 @@ fn unverified() -> TvcError {
     TvcError::new(ErrorCode::BootProofUnverified)
 }
 
-fn validate_shape(attestation: &Cbor) -> Result<u64, TvcError> {
-    let module_id = attestation
-        .map_get(&CborKey::Text("module_id".into()))?
-        .as_str()?;
-    if module_id.is_empty()
-        || attestation
-            .map_get(&CborKey::Text("digest".into()))?
-            .as_str()?
-            != "SHA384"
-    {
+fn validate_shape(attestation: &Cbor<'_>) -> Result<u64, TvcError> {
+    let module_id = attestation.map_get_str("module_id")?.as_str()?;
+    if module_id.is_empty() || attestation.map_get_str("digest")?.as_str()? != "SHA384" {
         return Err(unverified());
     }
-    let timestamp = attestation
-        .map_get(&CborKey::Text("timestamp".into()))?
-        .as_i64()?;
+    let timestamp = attestation.map_get_str("timestamp")?.as_i64()?;
     let timestamp = u64::try_from(timestamp)
         .ok()
         .filter(|&ms| ms > 0)
         .ok_or_else(unverified)?;
-    match attestation.map_get(&CborKey::Text("nonce".into())) {
+    match attestation.map_get_str("nonce") {
         Ok(Cbor::Null) | Err(_) => {}
         Ok(_) => return Err(unverified()),
     }
-    let pcrs = attestation
-        .map_get(&CborKey::Text("pcrs".into()))?
-        .as_map()?;
-    if pcrs.len() != PCR_COUNT {
+    let pcrs = attestation.map_get_str("pcrs")?;
+    if pcrs.as_map()?.len() != PCR_COUNT {
         return Err(unverified());
     }
     for index in 0..PCR_COUNT {
-        let bytes = pcr(attestation, i64::try_from(index).map_err(|_| unverified())?)?;
+        let bytes = pcrs
+            .map_get_int(i64::try_from(index).map_err(|_| unverified())?)?
+            .as_bytes()?;
         if bytes.len() != SHA384_LEN {
             return Err(unverified());
         }
@@ -281,44 +268,35 @@ fn assert_fresh(timestamp_ms: u64, now_ms: u64) -> Result<(), TvcError> {
 fn verify_bindings(
     app_ephemeral_public_key: &[u8],
     boot: &BootProof,
-    attestation: &Cbor,
+    attestation: &Cbor<'_>,
     manifest_digest: &[u8; SHA256_LEN],
     expected: &IdentityPcrs,
 ) -> Result<(), TvcError> {
-    let manifest = attestation
-        .map_get(&CborKey::Text("user_data".into()))?
-        .as_bytes()?;
+    let manifest = attestation.map_get_str("user_data")?.as_bytes()?;
     if manifest != manifest_digest.as_slice() {
         return Err(unverified());
     }
-    let attested = attestation
-        .map_get(&CborKey::Text("public_key".into()))?
-        .as_bytes()?;
+    let attested = attestation.map_get_str("public_key")?.as_bytes()?;
     if attested.len() != QOS_P256_PUBLIC_LEN
         || app_ephemeral_public_key != attested
         || boot.ephemeral_public_key.as_slice() != attested
     {
         return Err(unverified());
     }
+    let pcrs = attestation.map_get_str("pcrs")?;
     let pinned = [expected.pcr0, expected.pcr1, expected.pcr2, expected.pcr3];
     for (index, expected_pcr) in pinned.iter().enumerate() {
-        if pcr(attestation, i64::try_from(index).map_err(|_| unverified())?)?
-            != expected_pcr.as_slice()
-        {
+        let actual = pcrs
+            .map_get_int(i64::try_from(index).map_err(|_| unverified())?)?
+            .as_bytes()?;
+        if actual != expected_pcr.as_slice() {
             return Err(unverified());
         }
     }
-    if pcr(attestation, 17)? != live_manifest_pcr(manifest, attested).as_slice() {
+    if pcrs.map_get_int(17)?.as_bytes()? != live_manifest_pcr(manifest, attested).as_slice() {
         return Err(unverified());
     }
     Ok(())
-}
-
-fn pcr(attestation: &Cbor, index: i64) -> Result<&[u8], TvcError> {
-    attestation
-        .map_get(&CborKey::Text("pcrs".into()))?
-        .map_get(&CborKey::Int(index))?
-        .as_bytes()
 }
 
 #[derive(Serialize)]
@@ -351,7 +329,7 @@ fn verify_cose(
     certificate: &[u8],
 ) -> Result<(), TvcError> {
     let header = decode_cbor(protected)?;
-    if header.map_get(&CborKey::Int(COSE_HEADER_ALG))?.as_i64()? != COSE_ALG_ES384 {
+    if header.map_get_int(COSE_HEADER_ALG)?.as_i64()? != COSE_ALG_ES384 {
         return Err(unverified());
     }
     let leaf = Certificate::from_der(certificate).map_err(|_| unverified())?;
@@ -372,10 +350,18 @@ fn verify_certificate_chain(
     attestation_ms: u64,
     now_ms: u64,
 ) -> Result<(u64, u64), TvcError> {
-    let root_der = pinned_root_der()?;
-    verify_certificate_chain_against_root(leaf, cabundle, root_der, attestation_ms, now_ms)
+    let root = pinned_root()?;
+    verify_certificate_chain_with_bounds(
+        leaf,
+        cabundle,
+        &root.der,
+        root.bounds,
+        attestation_ms,
+        now_ms,
+    )
 }
 
+#[cfg(test)]
 fn verify_certificate_chain_against_root(
     leaf: &[u8],
     cabundle: &[impl AsRef<[u8]>],
@@ -384,9 +370,26 @@ fn verify_certificate_chain_against_root(
     now_ms: u64,
 ) -> Result<(u64, u64), TvcError> {
     let root = Certificate::from_der(root_der).map_err(|_| unverified())?;
-    assert_cert_valid_at(&root, now_ms)?;
-    assert_cert_valid_at(&root, attestation_ms)?;
-    let root_bounds = cert_validity_bounds_ms(&root)?;
+    let bounds = cert_validity_bounds_ms(&root)?;
+    verify_certificate_chain_with_bounds(leaf, cabundle, root_der, bounds, attestation_ms, now_ms)
+}
+
+fn verify_certificate_chain_with_bounds(
+    leaf: &[u8],
+    cabundle: &[impl AsRef<[u8]>],
+    root_der: &[u8],
+    root_bounds: (u64, u64),
+    attestation_ms: u64,
+    now_ms: u64,
+) -> Result<(u64, u64), TvcError> {
+    let (not_before_ms, not_after_ms) = root_bounds;
+    if now_ms < not_before_ms
+        || now_ms > not_after_ms
+        || attestation_ms < not_before_ms
+        || attestation_ms > not_after_ms
+    {
+        return Err(unverified());
+    }
 
     let root_cert_der = CertificateDer::from(root_der);
     let anchor = anchor_from_trusted_cert(&root_cert_der).map_err(|_| unverified())?;
@@ -453,31 +456,25 @@ fn assert_key_cert_sign_if_present(der: &[u8]) -> Result<(), TvcError> {
     Ok(())
 }
 
-fn assert_cert_valid_at(cert: &Certificate, time_ms: u64) -> Result<(), TvcError> {
-    let at = UNIX_EPOCH
-        .checked_add(Duration::from_millis(time_ms))
-        .ok_or_else(unverified)?;
-    let validity = &cert.tbs_certificate.validity;
-    if at < validity.not_before.to_system_time() || at > validity.not_after.to_system_time() {
-        return Err(unverified());
-    }
-    Ok(())
+struct PinnedRoot {
+    der: Vec<u8>,
+    bounds: (u64, u64),
 }
 
-fn pinned_root_der() -> Result<&'static [u8], TvcError> {
-    static ROOT_DER: OnceLock<Result<Vec<u8>, ()>> = OnceLock::new();
-    ROOT_DER
-        .get_or_init(|| {
-            let (label, der) =
-                x509_cert::der::pem::decode_vec(AWS_NITRO_ROOT_PEM.as_bytes()).map_err(|_| ())?;
-            if label != "CERTIFICATE" || encode_lower_hex(&Sha256::digest(&der)) != AWS_ROOT_SHA256
-            {
-                return Err(());
-            }
-            Ok(der)
-        })
-        .as_deref()
-        .map_err(|_| unverified())
+fn pinned_root() -> Result<&'static PinnedRoot, TvcError> {
+    static ROOT: OnceLock<Result<PinnedRoot, ()>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let (label, der) =
+            x509_cert::der::pem::decode_vec(AWS_NITRO_ROOT_PEM.as_bytes()).map_err(|_| ())?;
+        if label != "CERTIFICATE" || encode_lower_hex(&Sha256::digest(&der)) != AWS_ROOT_SHA256 {
+            return Err(());
+        }
+        let cert = Certificate::from_der(&der).map_err(|_| ())?;
+        let bounds = cert_validity_bounds_ms(&cert).map_err(|_| ())?;
+        Ok(PinnedRoot { der, bounds })
+    })
+    .as_ref()
+    .map_err(|_| unverified())
 }
 
 pub(crate) fn now_ms() -> u64 {

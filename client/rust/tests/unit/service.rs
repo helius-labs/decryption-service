@@ -740,7 +740,7 @@ fn exchange_refuses_to_send_when_release_expires_during_signing() {
             CLOCK_MS.with(|clock| clock.set(10_001));
         })),
     };
-    let err = decrypt_items_with(server.client(&session), &signer, Vec::new(), None)
+    let err = decrypt_items_with(server.client(&session), &signer, &[], None)
         .expect_err("request signed after release expiry must not be sent");
     assert_eq!(code(err), ErrorCode::ExpiredRequest);
     assert!(expired.get());

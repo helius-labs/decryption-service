@@ -160,61 +160,71 @@ impl PolicyStore {
 
     /// Returns the currently trusted, unexpired release policy, refreshing from `policy_url`
     /// when configured and stale, missing, or expired.
+    ///
+    /// Releases the state mutex before calling the blocking transport so concurrent callers
+    /// on fresh or other threads are never blocked by a slow CDN request.
     pub(crate) fn current_policy(
         &self,
         transport: &dyn Transport,
     ) -> Result<SignedReleasePolicy, ClientError> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = (self.now_ms)();
-
-        let needs_fetch = self.policy_url.is_some()
-            && (state
-                .best
-                .as_ref()
-                .is_none_or(|(best, _)| !is_within_window(&best.policy, now))
-                || state
-                    .last_fetch_ms
-                    .is_none_or(|last| now.saturating_sub(last) >= self.cache_ttl_ms));
-
-        if needs_fetch {
-            let url = self
-                .policy_url
-                .as_deref()
-                .expect("policy_url checked above");
-            match fetch_and_verify_policy(
-                transport,
-                url,
-                self.network,
-                &self.authorities,
-                self.mainnet_trust.as_ref(),
-                state.best.as_ref().map(|(best, _)| best),
-                now,
-            ) {
-                Ok(fetched) => {
-                    let digest = policy_signing_digest(&fetched.policy)?;
-                    state.best = Some((fetched.clone(), digest));
-                    state.last_fetch_ms = Some(now);
-                    return Ok(fetched);
+        let fetch_context = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let needs_fetch = self.policy_url.is_some()
+                && (state
+                    .best
+                    .as_ref()
+                    .is_none_or(|(best, _)| !is_within_window(&best.policy, now))
+                    || state
+                        .last_fetch_ms
+                        .is_none_or(|last| now.saturating_sub(last) >= self.cache_ttl_ms));
+            if !needs_fetch {
+                let (best, _) = state
+                    .best
+                    .as_ref()
+                    .ok_or_else(|| TvcError::new(ErrorCode::ReleaseNotPinned))?;
+                if !is_within_window(&best.policy, now) {
+                    return Err(TvcError::new(ErrorCode::ExpiredRequest).into());
                 }
-                Err(error @ (ClientError::Transport | ClientError::RateLimited { .. })) => {
-                    return match state.best.as_ref() {
-                        Some((best, _)) if is_within_window(&best.policy, now) => Ok(best.clone()),
-                        Some(_) => Err(TvcError::new(ErrorCode::ExpiredRequest).into()),
-                        None => Err(error),
-                    };
-                }
-                Err(error) => return Err(error),
+                return Ok(best.clone());
             }
-        }
+            state.best.as_ref().map(|(best, _)| best.clone())
+        };
 
-        let (best, _) = state
-            .best
-            .as_ref()
-            .ok_or_else(|| TvcError::new(ErrorCode::ReleaseNotPinned))?;
-        if !is_within_window(&best.policy, now) {
-            return Err(TvcError::new(ErrorCode::ExpiredRequest).into());
+        let url = self
+            .policy_url
+            .as_deref()
+            .expect("policy_url checked above");
+        let fetched = fetch_and_verify_policy(
+            transport,
+            url,
+            self.network,
+            &self.authorities,
+            self.mainnet_trust.as_ref(),
+            fetch_context.as_ref(),
+            now,
+        );
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match fetched {
+            Ok(fetched) => {
+                if let Some((current, _)) = state.best.as_ref() {
+                    check_policy_monotonicity(&current.policy, &fetched.policy)?;
+                }
+                let digest = policy_signing_digest(&fetched.policy)?;
+                state.best = Some((fetched.clone(), digest));
+                state.last_fetch_ms = Some(now);
+                Ok(fetched)
+            }
+            Err(error @ (ClientError::Transport | ClientError::RateLimited { .. })) => {
+                match state.best.as_ref() {
+                    Some((best, _)) if is_within_window(&best.policy, now) => Ok(best.clone()),
+                    Some(_) => Err(TvcError::new(ErrorCode::ExpiredRequest).into()),
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error),
         }
-        Ok(best.clone())
     }
 
     /// Checks that the currently cached policy is still inside its validity window
@@ -235,38 +245,48 @@ impl PolicyStore {
     }
 
     /// Performs at most one rate-limited refresh after a Boot Proof mismatch (`manifest` or `bindings`).
-    /// Returns `Ok(Some(policy))` only when a verified, monotonic, updated policy was obtained.
+    /// Returns `Ok(Some((policy, digest)))` only when a verified, monotonic, updated policy was obtained.
     pub(crate) fn try_reactive_refresh(
         &self,
         transport: &dyn Transport,
-    ) -> Result<Option<SignedReleasePolicy>, ClientError> {
+    ) -> Result<Option<(SignedReleasePolicy, [u8; SHA256_LEN])>, ClientError> {
         let Some(url) = self.policy_url.as_deref() else {
             return Ok(None);
         };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = (self.now_ms)();
-        if state
-            .last_reactive_refresh_ms
-            .is_some_and(|last| now.saturating_sub(last) < self.refresh_cooldown_ms)
-        {
-            return Ok(None);
-        }
-        state.last_reactive_refresh_ms = Some(now);
-        match fetch_and_verify_policy(
+        let previous = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .last_reactive_refresh_ms
+                .is_some_and(|last| now.saturating_sub(last) < self.refresh_cooldown_ms)
+            {
+                return Ok(None);
+            }
+            state.last_reactive_refresh_ms = Some(now);
+            state.best.as_ref().map(|(best, _)| best.clone())
+        };
+
+        let fetched = fetch_and_verify_policy(
             transport,
             url,
             self.network,
             &self.authorities,
             self.mainnet_trust.as_ref(),
-            state.best.as_ref().map(|(best, _)| best),
+            previous.as_ref(),
             now,
-        ) {
+        );
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match fetched {
             Ok(fetched) => {
+                if let Some((current, _)) = state.best.as_ref() {
+                    check_policy_monotonicity(&current.policy, &fetched.policy)?;
+                }
                 let changed = state.best.as_ref().map(|(best, _)| best) != Some(&fetched);
                 let digest = policy_signing_digest(&fetched.policy)?;
                 state.best = Some((fetched.clone(), digest));
                 state.last_fetch_ms = Some(now);
-                Ok(changed.then_some(fetched))
+                Ok(changed.then_some((fetched, digest)))
             }
             Err(ClientError::Transport | ClientError::RateLimited { .. }) => Ok(None),
             Err(error) => Err(error),

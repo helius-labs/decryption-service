@@ -6,7 +6,6 @@ import {
   type VerifiedBootProof,
 } from "../attestation/boot-proof.js";
 import { approvedManifest } from "../attestation/manifest.js";
-import { policySigningDigest } from "../attestation/release-policy.js";
 import type { BootProofWire } from "../attestation/turnkey.js";
 import { encodeLowerHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
@@ -16,7 +15,7 @@ import {
   createDefaultTransport,
   type DecryptionServiceTransport,
 } from "./http.js";
-import type { PolicyStore } from "./policy.js";
+import type { PolicyStore, VerifiedPolicyEntry } from "./policy.js";
 
 const MAX_VERIFIED_BOOT_CACHE_ENTRIES = 64;
 const te = new TextEncoder();
@@ -107,26 +106,16 @@ export function createAttestedSession(config: {
 }): DecryptionServiceSession {
   const { endpoint, apiKey, policyStore } = config;
   const transport = config.transport ?? createDefaultTransport();
-  const policyDigests = new WeakMap<ReleasePolicy, string>();
   const verifiedBootCache = new Map<string, VerifiedBootProof>();
 
-  const policyDigestHex = (policy: ReleasePolicy): string => {
-    let digest = policyDigests.get(policy);
-    if (digest === undefined) {
-      digest = encodeLowerHex(policySigningDigest(policy));
-      policyDigests.set(policy, digest);
-    }
-    return digest;
-  };
-
   const cacheKeyFor = (
-    policy: ReleasePolicy,
+    policyDigestHex: string,
     ephemeralPublicKey: string,
     bootProof: BootProofWire,
   ): string | null => {
     const bDigest = bootProofCacheDigest(bootProof);
     if (bDigest === null) return null;
-    return `${policyDigestHex(policy)}:${ephemeralPublicKey}:${bDigest}`;
+    return `${policyDigestHex}:${ephemeralPublicKey}:${bDigest}`;
   };
 
   const isCached = (key: string | null, now: bigint): boolean => {
@@ -137,7 +126,8 @@ export function createAttestedSession(config: {
   const rememberVerifiedBoot = (key: string | null, verified: VerifiedBootProof | undefined): void => {
     if (key === null || !verified) return;
     if (!verifiedBootCache.has(key) && verifiedBootCache.size >= MAX_VERIFIED_BOOT_CACHE_ENTRIES) {
-      verifiedBootCache.clear();
+      const oldest = verifiedBootCache.keys().next().value;
+      if (oldest !== undefined) verifiedBootCache.delete(oldest);
     }
     verifiedBootCache.set(key, verified);
   };
@@ -145,13 +135,13 @@ export function createAttestedSession(config: {
   const verifyOrCache = async (
     ephemeralPublicKey: string,
     proof: BootProofWire,
-    policy: ReleasePolicy,
+    entry: VerifiedPolicyEntry,
     verificationNow: bigint,
     signal?: AbortSignal,
   ): Promise<void> => {
-    const key = cacheKeyFor(policy, ephemeralPublicKey, proof);
+    const key = cacheKeyFor(entry.digestHex, ephemeralPublicKey, proof);
     if (isCached(key, verificationNow)) return;
-    const { manifestSha256, matchedPcrs } = approvedManifest(proof, policy);
+    const { manifestSha256, matchedPcrs } = approvedManifest(proof, entry.signed.policy);
     const verified = await awaitWithSignal(
       verifyBootProof({
         ephemeralPublicKey,
@@ -187,14 +177,14 @@ export function createAttestedSession(config: {
     ): Promise<void> {
       signal?.throwIfAborted();
       const verificationNow = policyStore.nowMs();
-      const current = policyStore.requireCurrent(verificationNow);
+      const current = policyStore.requireCurrentWithDigest(verificationNow);
       try {
-        await verifyOrCache(ephemeralPublicKey, bootProof, current.policy, verificationNow, signal);
+        await verifyOrCache(ephemeralPublicKey, bootProof, current, verificationNow, signal);
       } catch (error) {
         if (!isPolicyMismatchBootError(error)) throw error;
-        const updated = await policyStore.tryReactiveRefresh(signal);
+        const updated = await policyStore.tryReactiveRefreshWithDigest(signal);
         if (!updated) throw error;
-        await verifyOrCache(ephemeralPublicKey, bootProof, updated.policy, policyStore.nowMs(), signal);
+        await verifyOrCache(ephemeralPublicKey, bootProof, updated, policyStore.nowMs(), signal);
       }
     },
   };

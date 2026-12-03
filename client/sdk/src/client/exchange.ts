@@ -8,15 +8,15 @@ import {
 } from "@solana/kit";
 
 import { awaitWithSignal } from "../connection/http.js";
-import { checkSignedRequestSize, sealedExchange } from "../connection/operations.js";
+import { checkSignedRequestByteSize, sealedExchangeJson } from "../connection/operations.js";
 import type { DecryptionServiceSession, ServiceTarget } from "../connection/session.js";
 import { API_VERSION, ED25519_SIGNATURE_LEN, SHA256_LEN } from "../wire/constants.js";
-import { decodeDecimalU64, encodeLowerHex, parseStrictJson } from "../wire/encoding.js";
+import { decodeDecimalU64, encodeLowerHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
 import {
   acceptViewGrantWindow,
   decryptMessage,
-  serviceRequestDigest,
+  serviceRequestDigestAndSignedLen,
   type DecryptItem,
   type ServiceOperation,
   type ServiceRequest,
@@ -126,8 +126,8 @@ export async function executeServiceCall<T extends ServiceCall>(
       client_response_public_key: encodeLowerHex(p256.getPublicKey(responseSecret, false)),
       operation,
     };
-    const requestDigest = serviceRequestDigest(request);
-    checkSignedRequestSize(target, request);
+    const { digest: requestDigest, signedInnerBytes } = serviceRequestDigestAndSignedLen(request);
+    checkSignedRequestByteSize(target, signedInnerBytes);
     if (owner) {
       const message = decryptMessage(
         new Uint8Array(addressEncoder.encode(operation.signer)),
@@ -140,7 +140,7 @@ export async function executeServiceCall<T extends ServiceCall>(
     }
 
     session.requirePolicyWindow(session.nowMs());
-    const plaintext = await sealedExchange(
+    const result = await sealedExchangeJson<ServiceResult>(
       session,
       target,
       {
@@ -149,9 +149,9 @@ export async function executeServiceCall<T extends ServiceCall>(
         responseSecret,
         operation: OPERATION_KINDS[call.type],
       },
+      RESULT_KEYS[call.type],
       signal,
     );
-    const result = parseStrictJson<ServiceResult>(plaintext, RESULT_KEYS[call.type]);
     if (result.type !== call.type) throw new DecryptionServiceError("ReleaseBindingMismatch");
     return result as ServiceCallResult<T>;
   } finally {

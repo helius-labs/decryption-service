@@ -4,24 +4,11 @@ use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use http::{Response, StatusCode};
 use http_body_util::Full;
-use serde::Serialize;
 use serde_json::value::RawValue;
 
 use crate::error::{OperationError, PublicError};
 
 pub(crate) type ResponseBody = Full<Bytes>;
-
-#[derive(Serialize)]
-struct ErrorBody {
-    error: &'static str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OperatedBody<'a> {
-    response: &'a RawValue,
-    boot_proof: &'a RawValue,
-}
 
 fn status_code(error: PublicError) -> StatusCode {
     match error {
@@ -35,17 +22,14 @@ fn status_code(error: PublicError) -> StatusCode {
 }
 
 pub(crate) fn error(error: PublicError) -> Response<ResponseBody> {
-    let body = serde_json::to_vec(&ErrorBody {
-        error: error.as_str(),
-    })
-    .expect("ErrorBody serialization");
+    let body = Bytes::from_static(error.json_body());
     if error == PublicError::RateLimited {
         return Response::builder()
             .status(status_code(error))
             .header(CONTENT_TYPE, "application/json")
             .header(RETRY_AFTER, "1")
             .header(CACHE_CONTROL, "no-store")
-            .body(Full::new(Bytes::from(body)))
+            .body(Full::new(body))
             .expect("static rate-limited response headers");
     }
     json(status_code(error), body)
@@ -70,15 +54,22 @@ pub(crate) fn ok_no_store(body: impl Into<Bytes>) -> Response<ResponseBody> {
         .expect("static ok_no_store response headers")
 }
 
-/// Serializes `{"response":<jcs EncryptedResponse>,"bootProof":<BootProof>}`
-/// without re-parsing either pre-serialized JSON value.
-pub(crate) fn compose_operated(response_json: String, boot_proof: &RawValue) -> Vec<u8> {
-    let response = RawValue::from_string(response_json).expect("valid JSON response");
-    serde_json::to_vec(&OperatedBody {
-        response: &response,
-        boot_proof,
-    })
-    .expect("OperatedBody serialization")
+/// Composes `{"response":<jcs EncryptedResponse>,"bootProof":<BootProof>}` directly
+/// into one pre-sized buffer without re-parsing either pre-serialized JSON value.
+pub(crate) fn compose_operated(response_json: &str, boot_proof: &RawValue) -> Vec<u8> {
+    const PREFIX: &[u8] = br#"{"response":"#;
+    const MID: &[u8] = br#","bootProof":"#;
+    const SUFFIX: &[u8] = b"}";
+    let boot = boot_proof.get().as_bytes();
+    let mut out = Vec::with_capacity(
+        PREFIX.len() + response_json.len() + MID.len() + boot.len() + SUFFIX.len(),
+    );
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(response_json.as_bytes());
+    out.extend_from_slice(MID);
+    out.extend_from_slice(boot);
+    out.extend_from_slice(SUFFIX);
+    out
 }
 
 fn json(status: StatusCode, body: impl Into<Bytes>) -> Response<ResponseBody> {

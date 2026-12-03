@@ -134,8 +134,8 @@ fn only_an_address_a_key_can_sign_for_has_service_keys() {
     let mut small_order = [0u8; 32];
     small_order[0] = 1;
     for address in [
-        Pubkey::new_from_array(off_curve).to_string(),
-        Pubkey::new_from_array(small_order).to_string(),
+        bs58::encode(off_curve).into_string(),
+        bs58::encode(small_order).into_string(),
         "not base58!".to_owned(),
     ] {
         for operation in [

@@ -508,7 +508,7 @@ fn reactive_refresh_updates_policy_once_and_respects_cooldown() {
     let cdn = MockCdn::new(vec![Ok(to_bytes(&updated)), Ok(to_bytes(&third))]);
 
     // First reactive refresh fetches and adopts the transition policy.
-    let refreshed = store.try_reactive_refresh(&cdn).unwrap();
+    let refreshed = store.try_reactive_refresh(&cdn).unwrap().map(|(p, _)| p);
     assert_eq!(refreshed, Some(updated));
     assert_eq!(cdn.gets.borrow().len(), 1);
 
@@ -519,7 +519,10 @@ fn reactive_refresh_updates_policy_once_and_respects_cooldown() {
 
     // After cooldown expires, reactive refresh is allowed again.
     set_clock(base.valid_from_ms + 5_000 + 25_000);
-    assert_eq!(store.try_reactive_refresh(&cdn).unwrap(), Some(third));
+    assert_eq!(
+        store.try_reactive_refresh(&cdn).unwrap().map(|(p, _)| p),
+        Some(third)
+    );
     assert_eq!(cdn.gets.borrow().len(), 2);
 }
 

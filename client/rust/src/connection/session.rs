@@ -1,7 +1,7 @@
 //! Enclave session: holds the signed release policy store and verifies each reply's
 //! replica ephemeral key and Boot Proof (with bounded caching and reactive policy refresh).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use qos_p256::encrypt::P256EncryptPair;
@@ -12,9 +12,10 @@ use spr_decryption_wire::constants::{
 use spr_decryption_wire::crypto::verify_p256_message;
 use spr_decryption_wire::encoding::{is_rfc8785, parse_strict_json};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
+#[cfg(test)]
+use spr_decryption_wire::policy::policy_signing_digest;
 use spr_decryption_wire::policy::{
-    policy_signing_digest, MainnetTrust, PinnedReleaseAuthorities, ReleasePolicy,
-    SignedReleasePolicy,
+    MainnetTrust, PinnedReleaseAuthorities, ReleasePolicy, SignedReleasePolicy,
 };
 use spr_decryption_wire::protocol::{AppProof, Network};
 
@@ -35,31 +36,47 @@ struct VerifiedBootKey {
     boot_digest: [u8; SHA256_LEN],
 }
 
+struct BootCacheState {
+    entries: HashMap<VerifiedBootKey, VerifiedBootBounds>,
+    order: VecDeque<VerifiedBootKey>,
+}
+
 struct VerifiedBootCache {
-    entries: Mutex<HashMap<VerifiedBootKey, VerifiedBootBounds>>,
+    state: Mutex<BootCacheState>,
 }
 
 impl VerifiedBootCache {
     fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(BootCacheState {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
         }
     }
 
     fn is_verified(&self, key: &VerifiedBootKey, now_ms: u64) -> bool {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .get(key)
             .is_some_and(|bounds| bounds.is_valid_at(now_ms))
     }
 
     fn insert(&self, key: VerifiedBootKey, bounds: VerifiedBootBounds) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if !entries.contains_key(&key) && entries.len() >= MAX_VERIFIED_BOOT_CACHE_ENTRIES {
-            entries.clear();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = state.entries.get_mut(&key) {
+            *existing = bounds;
+            return;
         }
-        entries.insert(key, bounds);
+        if state.entries.len() >= MAX_VERIFIED_BOOT_CACHE_ENTRIES {
+            if let Some(oldest) = state.order.pop_front() {
+                state.entries.remove(&oldest);
+            }
+        }
+        state.order.push_back(key.clone());
+        state.entries.insert(key, bounds);
     }
 }
 
@@ -202,11 +219,13 @@ impl Session {
                 Ok(())
             }
             Err(error) if is_policy_mismatch_boot_error(&error) => {
-                let Some(updated) = self.policies.try_reactive_refresh(transport)? else {
+                let Some((updated, updated_digest)) =
+                    self.policies.try_reactive_refresh(transport)?
+                else {
                     return Err(error);
                 };
                 let updated_key = VerifiedBootKey {
-                    policy_digest: policy_signing_digest(&updated.policy)?,
+                    policy_digest: updated_digest,
                     ephemeral_key: key,
                     boot_digest,
                 };

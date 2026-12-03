@@ -50,20 +50,19 @@ fn vectors() -> CborVectors {
     serde_json::from_str(SHARED_VECTORS).expect("shared CBOR vectors JSON")
 }
 
-fn decode_hex(hex_str: &str) -> Cbor {
-    decode_cbor(&decode_lower_hex(hex_str).unwrap()).unwrap()
-}
-
 #[test]
 fn decodes_the_attestation_subset() {
     for case in vectors().accept {
-        let decoded = decode_hex(&case.hex);
+        let bytes = decode_lower_hex(&case.hex).unwrap();
+        let decoded = decode_cbor(&bytes).unwrap();
+        let expected_bytes =
+            (case.kind == "bytes").then(|| decode_lower_hex(case.value.as_str().unwrap()).unwrap());
         let expected = match case.kind.as_str() {
             "int" => Cbor::Int(case.value.as_i64().unwrap()),
             "bool" => Cbor::Bool(case.value.as_bool().unwrap()),
             "null" => Cbor::Null,
-            "bytes" => Cbor::Bytes(decode_lower_hex(case.value.as_str().unwrap()).unwrap()),
-            "text" => Cbor::Text(case.value.as_str().unwrap().to_owned()),
+            "bytes" => Cbor::Bytes(expected_bytes.as_deref().unwrap()),
+            "text" => Cbor::Text(case.value.as_str().unwrap()),
             "int_array" => Cbor::Array(
                 case.value
                     .as_array()
@@ -77,10 +76,11 @@ fn decodes_the_attestation_subset() {
         assert_eq!(decoded, expected, "shared accept vector {}", case.name);
     }
 
+    let map_bytes = decode_lower_hex("a2616101010f").unwrap();
     assert_eq!(
-        decode_hex("a2616101010f"),
+        decode_cbor(&map_bytes).unwrap(),
         Cbor::Map(vec![
-            (CborKey::Text("a".into()), Cbor::Int(1)),
+            (CborKey::Text("a"), Cbor::Int(1)),
             (CborKey::Int(1), Cbor::Int(15)),
         ])
     );

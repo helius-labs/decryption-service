@@ -2900,7 +2900,6 @@ dependencies = [
  "bytemuck_derive",
  "five8",
  "five8_const",
- "serde",
  "solana-atomic-u64",
  "solana-define-syscall",
  "solana-program-error",
@@ -3062,6 +3061,7 @@ name = "spr-decryption-service"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bs58",
  "bytes",
  "clap",
  "criterion",
@@ -3079,7 +3079,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "solana-pubkey",
  "spr-decryption-wire",
  "spr-keypair",
  "tokio",

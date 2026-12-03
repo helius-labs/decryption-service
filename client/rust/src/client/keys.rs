@@ -79,7 +79,7 @@ impl ServiceKeys<'_> {
                 kdf: KdfMode::HkdfSha256Ctr,
             })
             .collect();
-        let mut outputs = self.open(items)?;
+        let mut outputs = self.open(&items)?;
         self.store_secret(outputs.nullifier_secret);
         Ok(std::mem::take(&mut outputs.plaintexts))
     }
@@ -91,7 +91,7 @@ impl ServiceKeys<'_> {
         if let Some(secret) = &self.secret {
             return Ok(**secret);
         }
-        let outputs = self.open(Vec::new())?;
+        let outputs = self.open(&[])?;
         let secret = outputs.nullifier_secret;
         self.store_secret(secret);
         Ok(secret)
@@ -108,15 +108,15 @@ impl ServiceKeys<'_> {
         Ok(seed)
     }
 
-    fn open(&self, items: Vec<DecryptItem>) -> Result<DecryptedOutputs, ClientError> {
+    fn open(&self, items: &[DecryptItem]) -> Result<DecryptedOutputs, ClientError> {
         if items.len() < 2 {
             return decrypt_items_with(self.client, self.signer, items, self.grant);
         }
-        match decrypt_items_with(self.client, self.signer, items.clone(), self.grant) {
+        match decrypt_items_with(self.client, self.signer, items, self.grant) {
             Err(ClientError::Protocol(error)) if error.code == ErrorCode::RequestTooLarge => {
                 let middle = items.len() / 2;
-                let mut left = self.open(items[..middle].to_vec())?;
-                let mut right = self.open(items[middle..].to_vec())?;
+                let mut left = self.open(&items[..middle])?;
+                let mut right = self.open(&items[middle..])?;
                 left.plaintexts.append(&mut right.plaintexts);
                 right.nullifier_secret.zeroize();
                 Ok(left)

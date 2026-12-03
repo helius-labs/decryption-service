@@ -14,6 +14,7 @@ bench = []
 
 [dependencies]
 base64 = "=0.22.1"
+bs58 = "=0.5.1"
 bytes = "=1.12.1"
 clap = { version = "=4.5.53", features = ["derive"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
@@ -30,7 +31,6 @@ qos_p256.workspace = true
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.150", features = ["raw_value"] }
 sha2 = "=0.10.9"
-solana-pubkey = "=4.2.0"
 tokio = { version = "=1.48.0", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 zeroize = "=1.9.0"
 spr-keypair.workspace = true

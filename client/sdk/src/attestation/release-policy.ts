@@ -23,8 +23,10 @@ import {
 import { verifyP256Prehash } from "../crypto/p256.js";
 import { parseQosP256Public } from "../crypto/qos.js";
 
+const te = new TextEncoder();
+
 export function policySigningDigest(policy: unknown): Uint8Array {
-  return releasePolicyDigest(new TextEncoder().encode(canonicalizeJsonValue(policy)));
+  return releasePolicyDigest(te.encode(canonicalizeJsonValue(policy)));
 }
 
 /**
@@ -169,24 +171,32 @@ export function checkPolicyMonotonicity(
   }
 }
 
+function isValidIdentityPcrs(entry: QosIdentityPcrs): boolean {
+  try {
+    assertExactObjectKeys(entry, ["0", "1", "2", "3"], "ReleasePolicyInvalid");
+    for (const index of [0, 1, 2, 3] as const) {
+      if (typeof entry[index] !== "string" || decodeLowerHex(entry[index]).length !== SHA384_LEN) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Validates 1..=2 distinct QOS identity PCR0–3 tuples with 48-byte lowercase hex values. */
 export function allowedPcrsAreValid(pcrs: readonly QosIdentityPcrs[] | undefined): boolean {
   if (!Array.isArray(pcrs) || pcrs.length === 0 || pcrs.length > MAX_ALLOWED_QOS_IDENTITY_PCRS) {
     return false;
   }
-  const seen = new Set<string>();
   for (const entry of pcrs) {
-    try {
-      assertExactObjectKeys(entry, ["0", "1", "2", "3"], "ReleasePolicyInvalid");
-      for (const index of [0, 1, 2, 3] as const) {
-        if (typeof entry[index] !== "string" || decodeLowerHex(entry[index]).length !== SHA384_LEN) {
-          return false;
-        }
-      }
-      const key = `${entry[0]}:${entry[1]}:${entry[2]}:${entry[3]}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-    } catch {
+    if (!isValidIdentityPcrs(entry)) return false;
+  }
+  if (pcrs.length === 2) {
+    const a = pcrs[0];
+    const b = pcrs[1];
+    if (a && b && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3]) {
       return false;
     }
   }

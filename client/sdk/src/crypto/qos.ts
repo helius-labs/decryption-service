@@ -14,7 +14,7 @@ import {
 import { DecryptionServiceError } from "../wire/error.js";
 import { parseUncompressedSec1 } from "./p256.js";
 
-const te = new TextEncoder();
+const QOS_ENCRYPTION_HMAC_BYTES = new TextEncoder().encode(QOS_ENCRYPTION_HMAC_MESSAGE);
 const ENVELOPE_HEADER_LEN = QOS_ENVELOPE_OVERHEAD - AES_GCM_TAG_LEN;
 const SEALED_LEN_OFFSET = ENVELOPE_HEADER_LEN - 4;
 
@@ -27,42 +27,45 @@ export function parseQosP256Public(bytes: Uint8Array): QosP256Public {
   if (bytes.length !== QOS_P256_PUBLIC_LEN) {
     throw new DecryptionServiceError("InvalidPublicKey");
   }
-  const encryption = parseUncompressedSec1(
-    bytes.slice(0, SEC1_UNCOMPRESSED_LEN)
-  );
-  const signing = parseUncompressedSec1(bytes.slice(SEC1_UNCOMPRESSED_LEN));
+  const encryption = parseUncompressedSec1(bytes.subarray(0, SEC1_UNCOMPRESSED_LEN));
+  const signing = parseUncompressedSec1(bytes.subarray(SEC1_UNCOMPRESSED_LEN));
   return { encryption, signing };
 }
 
 function sharedX(secret: Uint8Array, publicSec1: Uint8Array): Uint8Array {
   const shared = p256.getSharedSecret(secret, publicSec1, false);
-  return shared.slice(1, 1 + SHA256_LEN);
+  try {
+    return shared.slice(1, 1 + SHA256_LEN);
+  } finally {
+    shared.fill(0);
+  }
 }
 
 function cipherKey(
   ephemeralPublic: Uint8Array,
   receiverPublic: Uint8Array,
-  sharedSecret: Uint8Array
+  sharedSecret: Uint8Array,
 ): Uint8Array {
   const preImage = new Uint8Array(
-    ephemeralPublic.length + receiverPublic.length + sharedSecret.length
+    ephemeralPublic.length + receiverPublic.length + sharedSecret.length,
   );
   preImage.set(ephemeralPublic, 0);
   preImage.set(receiverPublic, ephemeralPublic.length);
   preImage.set(sharedSecret, ephemeralPublic.length + receiverPublic.length);
-  return hmac(sha512, preImage, te.encode(QOS_ENCRYPTION_HMAC_MESSAGE)).slice(
-    0,
-    SHA256_LEN
-  );
+  try {
+    const mac = hmac(sha512, preImage, QOS_ENCRYPTION_HMAC_BYTES);
+    try {
+      return mac.slice(0, SHA256_LEN);
+    } finally {
+      mac.fill(0);
+    }
+  } finally {
+    preImage.fill(0);
+  }
 }
 
-function aad(
-  ephemeralPublic: Uint8Array,
-  receiverPublic: Uint8Array
-): Uint8Array {
-  const out = new Uint8Array(
-    ephemeralPublic.length + receiverPublic.length + 2
-  );
+function aad(ephemeralPublic: Uint8Array, receiverPublic: Uint8Array): Uint8Array {
+  const out = new Uint8Array(ephemeralPublic.length + receiverPublic.length + 2);
   out.set(ephemeralPublic, 0);
   out[ephemeralPublic.length] = ephemeralPublic.length;
   out.set(receiverPublic, ephemeralPublic.length + 1);
@@ -73,7 +76,7 @@ function aad(
 function encodeQosEnvelope(
   nonce: Uint8Array,
   ephemeralPublic: Uint8Array,
-  encryptedMessage: Uint8Array
+  encryptedMessage: Uint8Array,
 ): Uint8Array {
   if (nonce.length !== AES_GCM_NONCE_LEN || ephemeralPublic.length !== SEC1_UNCOMPRESSED_LEN) {
     throw new DecryptionServiceError("InvalidEncryptedEnvelope");
@@ -91,16 +94,18 @@ function decodeQosEnvelope(bytes: Uint8Array): {
   ephemeralSenderPublic: Uint8Array;
   encryptedMessage: Uint8Array;
 } {
-  if (bytes.length < ENVELOPE_HEADER_LEN) throw new DecryptionServiceError("InvalidEncryptedEnvelope");
+  if (bytes.length < ENVELOPE_HEADER_LEN) {
+    throw new DecryptionServiceError("InvalidEncryptedEnvelope");
+  }
   const frame = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const messageLen = frame.getUint32(SEALED_LEN_OFFSET, true);
   if (messageLen < AES_GCM_TAG_LEN || bytes.length !== ENVELOPE_HEADER_LEN + messageLen) {
     throw new DecryptionServiceError("InvalidEncryptedEnvelope");
   }
   return {
-    nonce: bytes.slice(0, AES_GCM_NONCE_LEN),
-    ephemeralSenderPublic: bytes.slice(AES_GCM_NONCE_LEN, SEALED_LEN_OFFSET),
-    encryptedMessage: bytes.slice(ENVELOPE_HEADER_LEN),
+    nonce: bytes.subarray(0, AES_GCM_NONCE_LEN),
+    ephemeralSenderPublic: bytes.subarray(AES_GCM_NONCE_LEN, SEALED_LEN_OFFSET),
+    encryptedMessage: bytes.subarray(ENVELOPE_HEADER_LEN),
   };
 }
 
@@ -108,7 +113,7 @@ export function qosEncryptWith(
   receiverEncryptionSec1: Uint8Array,
   plaintext: Uint8Array,
   ephemeralSecret: Uint8Array,
-  nonce: Uint8Array
+  nonce: Uint8Array,
 ): Uint8Array {
   if (nonce.length !== AES_GCM_NONCE_LEN) {
     throw new DecryptionServiceError("InvalidEncryptedEnvelope");
@@ -117,9 +122,14 @@ export function qosEncryptWith(
   const ephemeralPublic = p256.getPublicKey(ephemeralSecret, false);
   const shared = sharedX(ephemeralSecret, receiver);
   const key = cipherKey(ephemeralPublic, receiver, shared);
-  const associated = aad(ephemeralPublic, receiver);
-  const encryptedMessage = gcm(key, nonce, associated).encrypt(plaintext);
-  return encodeQosEnvelope(nonce, ephemeralPublic, encryptedMessage);
+  try {
+    const associated = aad(ephemeralPublic, receiver);
+    const encryptedMessage = gcm(key, nonce, associated).encrypt(plaintext);
+    return encodeQosEnvelope(nonce, ephemeralPublic, encryptedMessage);
+  } finally {
+    shared.fill(0);
+    key.fill(0);
+  }
 }
 
 /** Encrypts to a quorum encryption key with Turnkey's QOS envelope. */
@@ -138,7 +148,7 @@ export function qosEncrypt(
 
 export function qosDecrypt(
   receiverSecret: Uint8Array,
-  envelopeBytes: Uint8Array
+  envelopeBytes: Uint8Array,
 ): Uint8Array {
   const envelope = decodeQosEnvelope(envelopeBytes);
   parseUncompressedSec1(envelope.ephemeralSenderPublic);
@@ -147,10 +157,11 @@ export function qosDecrypt(
   const key = cipherKey(envelope.ephemeralSenderPublic, receiverPublic, shared);
   const associated = aad(envelope.ephemeralSenderPublic, receiverPublic);
   try {
-    return gcm(key, envelope.nonce, associated).decrypt(
-      envelope.encryptedMessage
-    );
+    return gcm(key, envelope.nonce, associated).decrypt(envelope.encryptedMessage);
   } catch {
     throw new DecryptionServiceError("InvalidEncryptedEnvelope");
+  } finally {
+    shared.fill(0);
+    key.fill(0);
   }
 }

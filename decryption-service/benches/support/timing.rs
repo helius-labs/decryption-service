@@ -115,7 +115,7 @@ impl MaxEnvelope {
     }
 
     pub fn open(&self) -> usize {
-        let request =
+        let (request, _digest) =
             open_envelope(&self.release, &self.quorum, &self.body).expect("bench decrypt");
         match request.operation {
             ServiceOperation::Decrypt { items, .. } => items.len(),

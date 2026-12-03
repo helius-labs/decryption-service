@@ -2,7 +2,6 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use http::header::CONTENT_TYPE;
 use http::{Request, StatusCode};
 use qos_p256::P256Pair;
-use solana_pubkey::Pubkey;
 use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::encoding::{jcs_serialize, parse_strict_json};
 use spr_decryption_wire::protocol::{
@@ -124,7 +123,7 @@ fn public_keys(service: &Service, owner: &SigningKey) -> ServiceRequest {
 }
 
 fn base58(owner: &SigningKey) -> String {
-    Pubkey::new_from_array(owner.verifying_key().to_bytes()).to_string()
+    bs58::encode(owner.verifying_key().to_bytes()).into_string()
 }
 
 /// The service viewing and nullifier public keys of `owner`.

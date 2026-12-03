@@ -184,14 +184,33 @@ export function releasePolicyDigest(policyJcs: Uint8Array): Uint8Array {
   return domainSeparatedHash(RELEASE_POLICY_DOMAIN, policyJcs);
 }
 
-/** The digest of a request without a `Decrypt`'s signature. */
-export function serviceRequestDigest(request: ServiceRequest): Uint8Array {
+const SOLANA_OFFCHAIN_PREFIX = te.encode("solana offchain");
+/** Exact UTF-8 byte length of `,"signature":"<128 lowercase hex>"` in canonical `Decrypt` JSON. */
+const DECRYPT_SIGNATURE_FIELD_JCS_LEN = 15 + ED25519_SIGNATURE_LEN * 2;
+
+/**
+ * Computes both `serviceRequestDigest` and the exact UTF-8 byte length of the signed
+ * canonical JSON in a single canonicalization pass.
+ */
+export function serviceRequestDigestAndSignedLen(
+  request: ServiceRequest,
+): { readonly digest: Uint8Array; readonly signedInnerBytes: number } {
   const operation: Record<string, unknown> = { ...request.operation };
   delete operation.signature;
-  return domainSeparatedHash(
-    SERVICE_REQUEST_DIGEST_DOMAIN,
-    te.encode(canonicalizeJsonValue({ ...request, operation })),
-  );
+  const unsignedBytes = te.encode(canonicalizeJsonValue({ ...request, operation }));
+  const signedInnerBytes =
+    request.operation.type === "Decrypt"
+      ? unsignedBytes.length + DECRYPT_SIGNATURE_FIELD_JCS_LEN
+      : unsignedBytes.length;
+  return {
+    digest: domainSeparatedHash(SERVICE_REQUEST_DIGEST_DOMAIN, unsignedBytes),
+    signedInnerBytes,
+  };
+}
+
+/** The digest of a request without a `Decrypt`'s signature. */
+export function serviceRequestDigest(request: ServiceRequest): Uint8Array {
+  return serviceRequestDigestAndSignedLen(request).digest;
 }
 
 /** What an owner signs for one `Decrypt`: a Solana off-chain message v0 with one signer. */
@@ -248,16 +267,23 @@ export function viewGrantWire(input: {
 
 function offchainMessage(label: string, signer: Uint8Array, payload: Uint8Array): Uint8Array {
   // Solana off-chain message v0, UTF-8 format, 1 signer.
-  return Uint8Array.of(
-    0xff,
-    ...te.encode("solana offchain"),
-    0,
-    ...sha256(te.encode(label)),
-    0,
-    1,
-    ...signer,
-    payload.length & 0xff,
-    payload.length >> 8,
-    ...payload,
+  const domain = sha256(te.encode(label));
+  const out = new Uint8Array(
+    1 + SOLANA_OFFCHAIN_PREFIX.length + 1 + domain.length + 2 + signer.length + 2 + payload.length,
   );
+  let offset = 0;
+  out[offset++] = 0xff;
+  out.set(SOLANA_OFFCHAIN_PREFIX, offset);
+  offset += SOLANA_OFFCHAIN_PREFIX.length;
+  out[offset++] = 0;
+  out.set(domain, offset);
+  offset += domain.length;
+  out[offset++] = 0;
+  out[offset++] = 1;
+  out.set(signer, offset);
+  offset += signer.length;
+  out[offset++] = payload.length & 0xff;
+  out[offset++] = payload.length >> 8;
+  out.set(payload, offset);
+  return out;
 }

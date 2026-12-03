@@ -37,13 +37,15 @@ export function encodeCoseSign1SigStructure(
 /** Verifies a Nitro COSE_Sign1 ES384 signature directly with WebCrypto. */
 export async function verifyCoseSign1Es384(
   coseSign1: CoseSign1,
-  leafCertDer: Uint8Array,
+  leafCertOrDer: X509Certificate | Uint8Array,
 ): Promise<void> {
   if (coseSign1.signature.length !== ES384_RAW_SIGNATURE_LEN) {
     throw new Error("COSE_Sign1 ES384 signature must be 96 bytes");
   }
   const webCrypto = ensureWebCrypto();
-  const leafCert = new X509Certificate(new Uint8Array(leafCertDer));
+  const leafCert = leafCertOrDer instanceof X509Certificate
+    ? leafCertOrDer
+    : new X509Certificate(new Uint8Array(leafCertOrDer));
   const publicKey = await webCrypto.subtle.importKey(
     "spki",
     leafCert.publicKey.rawData,
@@ -85,6 +87,9 @@ IwLz3/Y=
 
 const AWS_NITRO_ROOT_CERT = new X509Certificate(AWS_NITRO_ROOT_CERT_PEM);
 const AWS_NITRO_ROOT_DER = new Uint8Array(AWS_NITRO_ROOT_CERT.rawData);
+if (encodeLowerHex(sha256(AWS_NITRO_ROOT_DER)) !== AWS_NITRO_ROOT_CERT_SHA256) {
+  throw new Error("pinned AWS Nitro root fingerprint mismatch");
+}
 const AWS_NITRO_ROOT_NOT_BEFORE_MS = BigInt(AWS_NITRO_ROOT_CERT.notBefore.getTime());
 const AWS_NITRO_ROOT_NOT_AFTER_MS = BigInt(AWS_NITRO_ROOT_CERT.notAfter.getTime());
 
@@ -111,18 +116,11 @@ export type BootProofWire = {
 };
 
 async function verifyAwsCertificateChain(
-  cabundle: Uint8Array[],
-  leafCertDer: Uint8Array,
+  intermediates: readonly X509Certificate[],
+  leaf: X509Certificate,
   nowMs: number,
 ): Promise<void> {
   ensureWebCrypto();
-  if (encodeLowerHex(sha256(AWS_NITRO_ROOT_DER)) !== AWS_NITRO_ROOT_CERT_SHA256) {
-    throw new Error("pinned AWS Nitro root fingerprint mismatch");
-  }
-  const intermediates = cabundle
-    .slice(1)
-    .map((der) => new X509Certificate(new Uint8Array(der)));
-  const leaf = new X509Certificate(new Uint8Array(leafCertDer));
   const builder = new X509ChainBuilder({
     certificates: [AWS_NITRO_ROOT_CERT, ...intermediates],
   });
@@ -165,14 +163,17 @@ export async function verifyTurnkeyAwsAttestation(
 ): Promise<void> {
   assertCertValidAt(AWS_NITRO_ROOT_CERT, attestationTimestampMs, true);
   assertCertValidAt(AWS_NITRO_ROOT_CERT, timestampMs, true);
-  assertCertValidAt(certificate, attestationTimestampMs, false);
+  const leaf = new X509Certificate(new Uint8Array(certificate));
+  assertCertValidAt(leaf, attestationTimestampMs, false);
   // cabundle[0] is an untrusted copy of the root; verifyAwsCertificateChain discards it
-  // and substitutes AWS_NITRO_ROOT_CERT, so check only intermediates here.
-  for (const intermediate of cabundle.slice(1)) {
-    assertCertValidAt(intermediate, attestationTimestampMs, true);
-  }
-  await verifyCoseSign1Es384(coseSign1, certificate);
-  await verifyAwsCertificateChain(cabundle, certificate, timestampMs);
+  // and substitutes AWS_NITRO_ROOT_CERT, so parse and check only intermediates here.
+  const intermediates = cabundle.slice(1).map((der) => {
+    const cert = new X509Certificate(new Uint8Array(der));
+    assertCertValidAt(cert, attestationTimestampMs, true);
+    return cert;
+  });
+  await verifyCoseSign1Es384(coseSign1, leaf);
+  await verifyAwsCertificateChain(intermediates, leaf, timestampMs);
 }
 
 /** Enforces X.509 validity at `timestampMs` and, for CA certs, CA constraints. */

@@ -1,22 +1,36 @@
 import { type ObjectNode, parse as parseJsonAst, traverse } from "@humanwhocodes/momoa";
-import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
+import { bytesToHex } from "@noble/hashes/utils";
 
 import { MAX_U64_BIGINT } from "./constants.js";
 import { DecryptionServiceError } from "./error.js";
+
+const LOWER_HEX = new Uint8Array(256).fill(0xff);
+for (let i = 0; i < 10; i += 1) LOWER_HEX[48 + i] = i;
+for (let i = 0; i < 6; i += 1) LOWER_HEX[97 + i] = 10 + i;
+
+const CANONICAL_DECIMAL_RE = /^(?:0|[1-9]\d*)$/;
 
 export function encodeLowerHex(bytes: Uint8Array): string {
   return bytesToHex(bytes);
 }
 
+/** Single-pass lowercase-only hex decoder with no re-encoding copy. */
 export function decodeLowerHex(input: string): Uint8Array {
-  let decoded: Uint8Array;
-  try {
-    decoded = hexToBytes(input);
-  } catch {
+  if (typeof input !== "string" || (input.length & 1) !== 0) {
     throw new DecryptionServiceError("InvalidHex");
   }
-  if (bytesToHex(decoded) !== input) throw new DecryptionServiceError("InvalidHex");
-  return decoded;
+  const out = new Uint8Array(input.length >>> 1);
+  for (let i = 0, j = 0; i < input.length; i += 2, j += 1) {
+    const c0 = input.charCodeAt(i);
+    const c1 = input.charCodeAt(i + 1);
+    const hi = c0 < 256 ? LOWER_HEX[c0]! : 0xff;
+    const lo = c1 < 256 ? LOWER_HEX[c1]! : 0xff;
+    if (((hi | lo) & 0xf0) !== 0) {
+      throw new DecryptionServiceError("InvalidHex");
+    }
+    out[j] = (hi << 4) | lo;
+  }
+  return out;
 }
 
 export function requireHex(input: string, length?: number): Uint8Array {
@@ -40,13 +54,11 @@ export function encodeDecimalU64(value: bigint): string {
 }
 
 export function decodeDecimalU64(input: string): bigint {
-  let value: bigint;
-  try {
-    value = BigInt(input);
-  } catch {
+  if (typeof input !== "string" || !CANONICAL_DECIMAL_RE.test(input)) {
     throw new DecryptionServiceError("InvalidDecimal");
   }
-  if (value < 0n || value > MAX_U64_BIGINT || value.toString(10) !== input) {
+  const value = BigInt(input);
+  if (value > MAX_U64_BIGINT) {
     throw new DecryptionServiceError("InvalidDecimal");
   }
   return value;
@@ -113,6 +125,19 @@ export function parseStrictJson<T>(text: string, exactKeys?: readonly string[]):
     assertNoDuplicateJsonKeys(text);
   } catch (error) {
     if (error instanceof DecryptionServiceError) throw error;
+    throw new DecryptionServiceError("InvalidCanonicalJson");
+  }
+  if (exactKeys) assertExactObjectKeys(value, exactKeys, "InvalidCanonicalJson");
+  return value as T;
+}
+
+/**
+ * Parses JSON once, rejects duplicate keys, verifies exact RFC 8785 canonical form,
+ * and enforces exact top-level keys when provided.
+ */
+export function parseCanonicalJson<T>(text: string, exactKeys?: readonly string[]): T {
+  const value = parseStrictJson<unknown>(text);
+  if (canonicalizeJsonValue(value) !== text) {
     throw new DecryptionServiceError("InvalidCanonicalJson");
   }
   if (exactKeys) assertExactObjectKeys(value, exactKeys, "InvalidCanonicalJson");

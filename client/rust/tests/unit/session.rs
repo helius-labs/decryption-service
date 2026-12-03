@@ -276,7 +276,7 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
     };
     assert_ne!(boot_proof_digest(&boot_a), boot_proof_digest(&boot_b));
 
-    // Bounded capacity evicts cleanly without growing unboundedly.
+    // Bounded capacity evicts the oldest entry (FIFO) without clearing warm entries.
     let bounded = VerifiedBootCache::new();
     for i in 0..=MAX_VERIFIED_BOOT_CACHE_ENTRIES {
         let mut digest = [0u8; SHA256_LEN];
@@ -290,7 +290,24 @@ fn verified_boot_cache_respects_bounds_digests_policy_and_app_signatures() {
             bounds,
         );
     }
-    assert_eq!(bounded.entries.lock().unwrap().len(), 1);
+    assert_eq!(
+        bounded.state.lock().unwrap().entries.len(),
+        MAX_VERIFIED_BOOT_CACHE_ENTRIES
+    );
+    let evicted = VerifiedBootKey {
+        policy_digest: [0u8; SHA256_LEN],
+        ephemeral_key: ephemeral_bytes,
+        boot_digest: boot_proof_digest(&boot_a),
+    };
+    assert!(!bounded.is_verified(&evicted, bounds.attestation_ms));
+    let mut newest_digest = [0u8; SHA256_LEN];
+    newest_digest[0..8].copy_from_slice(&(MAX_VERIFIED_BOOT_CACHE_ENTRIES as u64).to_be_bytes());
+    let newest = VerifiedBootKey {
+        policy_digest: newest_digest,
+        ephemeral_key: ephemeral_bytes,
+        boot_digest: boot_proof_digest(&boot_a),
+    };
+    assert!(bounded.is_verified(&newest, bounds.attestation_ms));
 
     struct NoopTransport;
     impl Transport for NoopTransport {

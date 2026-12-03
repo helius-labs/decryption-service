@@ -93,7 +93,8 @@ pub fn verify_live_replica(
         &response.tvc_app_proof,
         &digest,
         &response.encrypted_result,
-        &request,
+        &request.request_id,
+        request.operation.kind(),
     )?;
 
     if !matches!(

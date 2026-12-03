@@ -1,7 +1,6 @@
 //! Owner Ed25519 address validation, direct `Decrypt` signatures, and `ViewGrant` authorization.
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use solana_pubkey::Pubkey;
 use spr_decryption_wire::constants::SHA256_LEN;
 use spr_decryption_wire::protocol::{
     accept_view_grant_window, decrypt_message, view_grant_digest, view_grant_message, Network,
@@ -11,12 +10,22 @@ use spr_decryption_wire::protocol::{
 use crate::enclave::release::Release;
 use crate::error::OperationError;
 
+/// Maximum base58 length of a 32-byte Solana address (`ceil(32 * log58(256))`).
+const MAX_BASE58_ADDRESS_LEN: usize = 44;
+
 /// Decodes an on-curve Ed25519 address and rejects small-order keys.
 pub(crate) fn address_key(address: &str) -> Result<VerifyingKey, OperationError> {
-    let address = address
-        .parse::<Pubkey>()
+    if address.len() > MAX_BASE58_ADDRESS_LEN {
+        return Err(OperationError::Invalid);
+    }
+    let mut bytes = [0u8; ADDRESS_LEN];
+    let len = bs58::decode(address)
+        .onto(&mut bytes)
         .map_err(|_| OperationError::Invalid)?;
-    let key = VerifyingKey::from_bytes(&address.to_bytes()).map_err(|_| OperationError::Invalid)?;
+    if len != ADDRESS_LEN {
+        return Err(OperationError::Invalid);
+    }
+    let key = VerifyingKey::from_bytes(&bytes).map_err(|_| OperationError::Invalid)?;
     if key.is_weak() {
         return Err(OperationError::Invalid);
     }

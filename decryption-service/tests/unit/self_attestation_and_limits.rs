@@ -66,7 +66,7 @@ fn attested_service(nsm: Arc<dyn NsmProvider>, max_staleness: Duration) -> Servi
 }
 
 fn base58(key: &SigningKey) -> String {
-    solana_pubkey::Pubkey::new_from_array(key.verifying_key().to_bytes()).to_string()
+    bs58::encode(key.verifying_key().to_bytes()).into_string()
 }
 
 fn public_keys_body(service: &Service, response_secret: &[u8; 32]) -> String {

@@ -32,6 +32,8 @@ const QOS_LIVE_MANIFEST_PCR_COMMITMENT_DOMAIN = "qos-live-manifest-pcr-commitmen
 const QOS_ATTESTABLE_PCR_COUNT = 32;
 const COSE_HEADER_ALG = 1;
 const COSE_ALG_ES384 = -35;
+const STANDARD_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const te = new TextEncoder();
 
 type VerifyBootProofInput = {
   /** Public key from a previously signature-checked App Proof. */
@@ -124,7 +126,7 @@ export function computeQosLiveManifestCommitmentPcr(
   if (manifestDigest.length !== SHA256_LEN || ephemeralPublicKey.length !== QOS_P256_PUBLIC_LEN) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
-  const commitmentPreimage = new TextEncoder().encode(
+  const commitmentPreimage = te.encode(
     canonicalizeJsonValue({
       domain: QOS_LIVE_MANIFEST_PCR_COMMITMENT_DOMAIN,
       ephemeralPublicKey: encodeLowerHex(ephemeralPublicKey),
@@ -189,7 +191,7 @@ function validateAttestationShape(attestation: AwsNitroAttestationDocument): num
     throw new DecryptionServiceError("BootProofUnverified");
   }
   for (let index = 0; index < QOS_ATTESTABLE_PCR_COUNT; index += 1) {
-    getPcr(attestation, index);
+    getPcrFromMap(pcrs, index);
   }
   return timestamp;
 }
@@ -230,24 +232,24 @@ function verifyProofBindings(
     throw new DecryptionServiceError("BootProofUnverified");
   }
 
+  const pcrs = attestation.get("pcrs");
+  if (!(pcrs instanceof Map)) throw new DecryptionServiceError("BootProofUnverified");
   for (const index of [0, 1, 2, 3] as const) {
     const expectedPcr = decodeFixedLowerHex(input.expectedPcrs[index], SHA384_LEN);
-    if (!bytesEqual(expectedPcr, getPcr(attestation, index))) {
+    if (!bytesEqual(expectedPcr, getPcrFromMap(pcrs, index))) {
       throw new DecryptionServiceError("BootProofUnverified");
     }
   }
 
   const expectedLivePcr = computeQosLiveManifestCommitmentPcr(manifestDigest, attestedPublicKey);
-  if (!bytesEqual(expectedLivePcr, getPcr(attestation, 17))) {
+  if (!bytesEqual(expectedLivePcr, getPcrFromMap(pcrs, 17))) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
 }
 
-function getPcr(attestation: AwsNitroAttestationDocument, index: number): Uint8Array {
+function getPcrFromMap(pcrs: Map<unknown, unknown>, index: number): Uint8Array {
   // NSM keys the PCR map by CBOR unsigned integer, so the lookup is by number.
   // A text-keyed map is outside the format and is rejected here.
-  const pcrs = attestation.get("pcrs");
-  if (!(pcrs instanceof Map)) throw new DecryptionServiceError("BootProofUnverified");
   const bytes = asBytes(pcrs.get(index));
   if (bytes.length !== SHA384_LEN) {
     throw new DecryptionServiceError("BootProofUnverified");
@@ -264,7 +266,7 @@ function decodeFixedLowerHex(value: string, length: number): Uint8Array {
 }
 
 export function decodeBase64(value: string): Uint8Array {
-  if (typeof value !== "string" || value.length === 0) {
+  if (typeof value !== "string" || value.length === 0 || !STANDARD_BASE64_RE.test(value)) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
   let binary: string;
@@ -273,7 +275,11 @@ export function decodeBase64(value: string): Uint8Array {
   } catch {
     throw new DecryptionServiceError("BootProofUnverified");
   }
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
 }
 
 function asBytes(value: unknown): Uint8Array {

@@ -115,7 +115,7 @@ where
         let _permit = permit;
         match ops::execute(&service, &body) {
             Ok(encrypted) => {
-                response::ok_no_store(response::compose_operated(encrypted, &boot_proof))
+                response::ok_no_store(response::compose_operated(&encrypted, &boot_proof))
             }
             Err(error) => response::operation_error(error),
         }

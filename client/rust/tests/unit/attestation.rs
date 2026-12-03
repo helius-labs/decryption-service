@@ -7,14 +7,17 @@ use crate::ClientError;
 
 #[test]
 fn pinned_aws_root_matches_the_fingerprint_and_signs_itself() {
-    let der = pinned_root_der().unwrap();
-    assert_eq!(encode_lower_hex(&Sha256::digest(der)), AWS_ROOT_SHA256);
-    let root_cert_der = CertificateDer::from(der);
+    let root = pinned_root().unwrap();
+    assert_eq!(
+        encode_lower_hex(&Sha256::digest(&root.der)),
+        AWS_ROOT_SHA256
+    );
+    let root_cert_der = CertificateDer::from(root.der.as_slice());
     anchor_from_trusted_cert(&root_cert_der).unwrap();
-    let root = Certificate::from_der(der).unwrap();
-    assert_cert_valid_at(&root, 1_700_000_000_000).unwrap();
-    assert!(assert_cert_valid_at(&root, 1_000_000_000_000).is_err());
-    assert!(assert_cert_valid_at(&root, 2_524_608_000_000).is_err());
+    let (not_before_ms, not_after_ms) = root.bounds;
+    assert!(1_700_000_000_000 >= not_before_ms && 1_700_000_000_000 <= not_after_ms);
+    assert!(1_000_000_000_000 < not_before_ms);
+    assert!(2_524_608_000_000 > not_after_ms);
 }
 
 #[test]
