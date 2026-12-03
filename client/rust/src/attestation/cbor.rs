@@ -317,5 +317,5 @@ fn push_head(out: &mut Vec<u8>, major: u8, argument: usize) {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/cbor.rs"]
+#[path = "../../tests/unit/cbor.rs"]
 mod tests;

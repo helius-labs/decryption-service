@@ -1,9 +1,15 @@
-//! Boot Proof checks beyond Turnkey's combined verifier.
+//! Boot Proof verification, strict Nitro CBOR decoding, and release policy store.
 //!
-//! This module checks the COSE signature, the Nitro certificate chain,
-//! PCR0–3, PCR17, the manifest the pinned set approved, the replica key, and
-//! freshness. Turnkey's `verify` skips the image pins and expects a
-//! `timestampMs` field these proofs do not carry.
+//! Checks the manifest envelope against the pinned manifest set, then the
+//! Nitro COSE_Sign1 signature, AWS Nitro X.509 certificate chain, PCR0–3,
+//! PCR17, replica ephemeral key, and freshness.
+
+pub(crate) mod cbor;
+pub(crate) mod policy;
+
+pub use policy::{
+    DynamicPolicyConfig, DEFAULT_POLICY_CACHE_TTL_MS, DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
+};
 
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,7 +32,7 @@ use x509_cert::der::{Decode, Encode};
 use x509_cert::ext::pkix::{KeyUsage as X509KeyUsage, KeyUsages};
 use x509_cert::Certificate;
 
-use crate::cbor::{decode_cbor, decode_nitro_cbor, encode_cose_sig_structure, Cbor, CborKey};
+use self::cbor::{decode_cbor, decode_nitro_cbor, encode_cose_sig_structure, Cbor, CborKey};
 
 const PCR_COUNT: usize = 32;
 const PCR17: i64 = 17;
@@ -475,5 +481,5 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/attestation.rs"]
+#[path = "../../tests/unit/attestation.rs"]
 mod tests;

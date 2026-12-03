@@ -1,25 +1,30 @@
-//! Unattested loopback connector. The endpoint has to be loopback HTTP, and
-//! discovery has to match the shared testkit fixture.
+//! Unattested loopback connector (`local-dev` feature only).
+//! The endpoint must be loopback HTTP and discovery must match the shared testkit fixture.
 
+use qos_p256::encrypt::P256EncryptPublic;
 use serde::Deserialize;
 use spr_decryption_wire::constants::{
-    API_VERSION, QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, SHA384_LEN,
+    API_VERSION, QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN, SHA384_LEN,
+    TVC_APP_PROOF_SCHEME, TVC_QOS_PING_PROOF_TYPE,
 };
 use spr_decryption_wire::decryption_service::SERVICE_PROOF_TYPE;
 use spr_decryption_wire::digest::sha256;
-use spr_decryption_wire::encoding::{decode_lower_hex, parse_strict_json};
+use spr_decryption_wire::encoding::{
+    decode_lower_hex, is_rfc8785, jcs_serialize, parse_strict_json,
+};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
 use spr_decryption_wire::types::{
-    ManifestSetMember, ManifestSetPolicy, Network, OperationKind, ReleasePolicy, ServiceInfo,
-    SignedReleasePolicy,
+    AppProof, ManifestSetMember, ManifestSetPolicy, Network, OperationKind, QosPingChallenge,
+    QosPingRequest, QosPingResponse, ReleasePolicy, ServiceInfo, SignedReleasePolicy,
 };
 
+use super::session::{ephemeral_key, join, verify_app_signature, Session};
+use super::transport::Transport;
 use crate::attestation::{now_ms, IdentityPcrs};
-use crate::session::{bind_discovery, join, ping_challenge, verify_ping, Session};
-use crate::transport::{discovery_limit, Transport};
 use crate::ClientError;
 
-const TESTKIT_JSON: &str = include_str!("../../../tests/fixtures/local-testkit.json");
+const MAX_DISCOVERY_BYTES: usize = 64 * 1024;
+const TESTKIT_JSON: &str = include_str!("../../../../tests/fixtures/local-testkit.json");
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,23 +49,22 @@ pub(crate) fn connect<T: Transport>(
     if testkit.version != 1 {
         return Err(TvcError::new(ErrorCode::DiscoveryUntrusted).into());
     }
-    let info_bytes = transport.get(&join(&endpoint, "/v1/info"), discovery_limit())?;
+    let info_bytes = transport.get(&join(&endpoint, "/v1/info"), MAX_DISCOVERY_BYTES)?;
     let info_text = std::str::from_utf8(&info_bytes)
         .map_err(|_| TvcError::new(ErrorCode::DiscoveryUntrusted))?;
     let info: ServiceInfo = parse_strict_json(info_text)?;
     let release = release_for(&testkit, &info)?;
     bind_discovery(&info, &release)?;
     let (body, payload) = ping_challenge(&info.quorum_public_key)?;
-    let ping_bytes = transport.post(&join(&endpoint, "/v1/ping"), &body, discovery_limit())?;
+    let ping_bytes = transport.post(&join(&endpoint, "/v1/ping"), &body, MAX_DISCOVERY_BYTES)?;
     let ping_text = std::str::from_utf8(&ping_bytes)
         .map_err(|_| TvcError::new(ErrorCode::BootProofUnverified))?;
     let proof = verify_ping(ping_text, &payload)?;
-    let expected = ephemeral_key(&testkit.ephemeral_public_key)?;
-    let signed = ephemeral_key_bytes(&proof.public_key)?;
-    if signed != expected {
+    let expected = ephemeral_key(&decode_lower_hex(&testkit.ephemeral_public_key)?)?;
+    if ephemeral_key(&proof.public_key)? != expected {
         return Err(TvcError::new(ErrorCode::DiscoveryUntrusted).into());
     }
-    let session = Session::verified_local(endpoint, release, now_ms).with_loopback_key(expected);
+    let session = Session::verified_local(endpoint, release, expected, now_ms);
     Ok((session, transport))
 }
 
@@ -78,6 +82,70 @@ fn require_loopback(endpoint: &str) -> Result<(), ClientError> {
         return Err(TvcError::new(ErrorCode::DiscoveryUntrusted).into());
     }
     Ok(())
+}
+
+fn bind_discovery(info: &ServiceInfo, signed: &SignedReleasePolicy) -> Result<(), TvcError> {
+    let policy = &signed.policy;
+    if info.network != policy.network {
+        return Err(TvcError::new(ErrorCode::NetworkMismatch));
+    }
+    if info.version != API_VERSION {
+        return Err(TvcError::new(ErrorCode::UnsupportedVersion));
+    }
+    if info.proof_type != SERVICE_PROOF_TYPE {
+        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch));
+    }
+    if info.security_domain_id != policy.security_domain_id
+        || info.quorum_key_id != policy.quorum_key_id
+        || info.quorum_public_key != policy.quorum_public_key
+        || info.supported_operations != policy.allowed_operations
+        || info.max_encrypted_request_bytes != u64::from(policy.max_encrypted_request_bytes)
+        || info.max_encrypted_response_bytes != u64::from(policy.max_encrypted_response_bytes)
+    {
+        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch));
+    }
+    if info.quorum_key_epoch != policy.quorum_key_epoch {
+        return Err(TvcError::new(ErrorCode::QuorumKeyEpochMismatch));
+    }
+    Ok(())
+}
+
+fn ping_challenge(quorum_public_key: &[u8]) -> Result<(String, String), ClientError> {
+    if quorum_public_key.len() != QOS_P256_PUBLIC_LEN {
+        return Err(TvcError::new(ErrorCode::InvalidPublicKey).into());
+    }
+    let encryption = P256EncryptPublic::from_bytes(&quorum_public_key[..SEC1_UNCOMPRESSED_LEN])
+        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
+    let mut challenge = [0u8; SHA256_LEN];
+    getrandom::getrandom(&mut challenge).map_err(|_| ClientError::Entropy)?;
+    let payload = jcs_serialize(&QosPingChallenge {
+        r#type: TVC_QOS_PING_PROOF_TYPE.into(),
+        version: API_VERSION,
+        challenge,
+    })?;
+    let encrypted = encryption
+        .encrypt(payload.as_bytes())
+        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
+    let body = jcs_serialize(&QosPingRequest {
+        version: API_VERSION,
+        encrypted_challenge: encrypted,
+    })?;
+    Ok((body, payload))
+}
+
+fn verify_ping(text: &str, payload: &str) -> Result<AppProof, TvcError> {
+    if !is_rfc8785(text) {
+        return Err(TvcError::new(ErrorCode::InvalidCanonicalJson));
+    }
+    let parsed: QosPingResponse = parse_strict_json(text)?;
+    if parsed.version != API_VERSION
+        || parsed.tvc_app_proof.scheme != TVC_APP_PROOF_SCHEME
+        || parsed.tvc_app_proof.proof_payload != payload
+    {
+        return Err(TvcError::new(ErrorCode::TurnkeyEvidenceInvalid));
+    }
+    verify_app_signature(&parsed.tvc_app_proof)?;
+    Ok(parsed.tvc_app_proof)
 }
 
 fn release_for(testkit: &Testkit, info: &ServiceInfo) -> Result<SignedReleasePolicy, TvcError> {
@@ -142,15 +210,4 @@ fn local_manifest_set() -> ManifestSetPolicy {
             public_key: [GENERATOR, GENERATOR].concat(),
         }],
     }
-}
-
-fn ephemeral_key(hex_key: &str) -> Result<[u8; QOS_P256_PUBLIC_LEN], TvcError> {
-    ephemeral_key_bytes(&decode_lower_hex(hex_key)?)
-}
-
-fn ephemeral_key_bytes(bytes: &[u8]) -> Result<[u8; QOS_P256_PUBLIC_LEN], TvcError> {
-    let key: [u8; QOS_P256_PUBLIC_LEN] = bytes
-        .try_into()
-        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
-    Ok(key)
 }

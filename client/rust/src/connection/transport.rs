@@ -1,4 +1,4 @@
-//! HTTP to the enclave. The mobile wallet can supply its own transport.
+//! HTTP transport to the enclave and policy CDN. Mobile callers may supply their own [`Transport`].
 
 use std::io::Read;
 use std::time::Duration;
@@ -7,8 +7,6 @@ use spr_decryption_wire::error::{ErrorCode, TvcError};
 
 use crate::ClientError;
 
-#[cfg(feature = "local-dev")]
-const MAX_DISCOVERY_BYTES: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub trait Transport {
@@ -139,11 +137,6 @@ fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
-#[cfg(feature = "local-dev")]
-pub(crate) fn discovery_limit() -> usize {
-    MAX_DISCOVERY_BYTES
-}
-
 #[cfg(test)]
-#[path = "../tests/unit/transport.rs"]
+#[path = "../../tests/unit/transport.rs"]
 mod tests;

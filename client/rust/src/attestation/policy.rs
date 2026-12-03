@@ -12,7 +12,7 @@ use spr_decryption_wire::release::{
 };
 use spr_decryption_wire::types::{Network, ReleasePolicy, SignedReleasePolicy};
 
-use crate::transport::Transport;
+use crate::connection::Transport;
 use crate::ClientError;
 
 /// Default policy cache lifetime matching CDN `Cache-Control: public, max-age=300`.
@@ -82,6 +82,7 @@ pub(crate) struct PolicyStore {
 
 impl PolicyStore {
     /// Constructs a static store for an already-verified release (e.g., loopback testkit).
+    #[cfg(feature = "local-dev")]
     pub(crate) fn static_verified(
         network: Network,
         release: SignedReleasePolicy,
@@ -346,5 +347,5 @@ fn is_within_window(policy: &ReleasePolicy, now_ms: u64) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/policy.rs"]
+#[path = "../../tests/unit/policy.rs"]
 mod tests;

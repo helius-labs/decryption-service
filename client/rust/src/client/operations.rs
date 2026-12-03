@@ -1,31 +1,29 @@
-//! `keys` and `decrypt` go to `POST /v1/decryption/operations`. The request
-//! names the Quorum key in the signed pin. Each reply carries the Boot Proof of
-//! the replica that signed it, checked with the App Proof before the result opens.
+//! Hosted client posting to `POST /v1/decryption/operations`.
+//! Each reply carries the Boot Proof of the replica that signed it, checked with
+//! the App Proof before the result opens.
 
-use crate::attestation::{now_ms, BootProof};
-use crate::policy::{DynamicPolicyConfig, PolicyStore};
-use crate::service::{
-    bind_operation_proof, decrypt_items_with, fetch_address, open_keys, open_keys_for, CheckReply,
-    OpenNotes, ServiceKeys, RESPONSE_ENVELOPE_SLACK,
-};
-#[cfg(test)]
-use crate::session::verify_reply_boot;
-use crate::session::{join, pinned_mainnet_trust, Session};
-use crate::transport::Transport;
-use crate::{ClientError, OwnerSigner};
 use base64::Engine;
 use serde::Deserialize;
 use spr_decryption_wire::constants::{QOS_P256_PUBLIC_LEN, SHA256_LEN};
-use spr_decryption_wire::decryption_service::{
-    DecryptedOutputs, ServiceRequest, ViewGrant, ADDRESS_LEN,
-};
+use spr_decryption_wire::decryption_service::{ServiceRequest, ViewGrant, ADDRESS_LEN};
 use spr_decryption_wire::encoding::{decode_lower_hex, parse_strict_json};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
 use spr_decryption_wire::release::PinnedReleaseAuthorities;
 use spr_decryption_wire::types::{
-    AppProof, DecryptItem, EncryptedResponse, Network, ReleasePolicy, SignedReleasePolicy,
+    AppProof, EncryptedResponse, Network, ReleasePolicy, SignedReleasePolicy,
 };
 use spr_keypair::ShieldedAddress;
+
+use super::exchange::{
+    bind_operation_proof, fetch_address, open_keys, open_keys_for, ExchangeBackend,
+    RESPONSE_ENVELOPE_SLACK,
+};
+use super::keys::ServiceKeys;
+use crate::attestation::{BootProof, DynamicPolicyConfig};
+#[cfg(test)]
+use crate::connection::session::verify_reply_boot;
+use crate::connection::{join, ConnectConfig, Session, Transport};
+use crate::{ClientError, OwnerSigner};
 
 const BOOT_PROOF_SLACK: u64 = 512 * 1024;
 
@@ -107,26 +105,18 @@ impl<T: Transport> OperationsClient<T> {
         clock: Option<fn() -> u64>,
     ) -> Result<Self, ClientError> {
         require_https_origin(&config.endpoint, &config.api_key)?;
-        let now = if network == Network::Mainnet {
-            now_ms
-        } else {
-            clock.unwrap_or(now_ms)
-        };
-        let mainnet_trust = if network == Network::Mainnet {
-            pinned_mainnet_trust()?
-        } else {
-            None
-        };
-        let policies = PolicyStore::new(
+        let (session, transport) = Session::connect(ConnectConfig {
             network,
-            fallback_release,
+            endpoint: config.endpoint,
+            release: fallback_release,
             authorities,
-            mainnet_trust,
-            config.policy,
-            now,
-        )?;
+            dynamic_policy: config.policy,
+            transport,
+            boot_proofs: (),
+            now_ms: clock,
+        })?;
         Ok(Self {
-            session: Session::from_policy_store(config.endpoint, policies),
+            session,
             transport,
             api_key: config.api_key,
         })
@@ -152,7 +142,7 @@ impl<T: Transport> OperationsClient<T> {
     }
 }
 
-impl<T: Transport> CheckReply for OperationsClient<T> {
+impl<T: Transport> ExchangeBackend for OperationsClient<T> {
     fn policy(&self) -> Result<ReleasePolicy, ClientError> {
         self.session.current_policy(&self.transport)
     }
@@ -201,17 +191,6 @@ impl<T: Transport> CheckReply for OperationsClient<T> {
         self.session
             .verify_reply_boot_cached(proof, boot, &self.transport)?;
         bind_operation_proof(proof, request_digest, encrypted_result, request)
-    }
-}
-
-impl<T: Transport> OpenNotes for OperationsClient<T> {
-    fn decrypt_items(
-        &self,
-        signer: &dyn OwnerSigner,
-        items: Vec<DecryptItem>,
-        grant: Option<&ViewGrant>,
-    ) -> Result<DecryptedOutputs, ClientError> {
-        decrypt_items_with(self, signer, items, grant)
     }
 }
 
@@ -267,5 +246,5 @@ fn require_https_origin(endpoint: &str, api_key: &str) -> Result<(), ClientError
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/operations.rs"]
+#[path = "../../tests/unit/operations.rs"]
 mod tests;

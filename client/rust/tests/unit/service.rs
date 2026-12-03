@@ -7,19 +7,36 @@ use std::cell::{Cell, RefCell};
 
 use ed25519_dalek::Signer;
 use p256::ecdsa::SigningKey;
-use qos_p256::encrypt::P256EncryptPair;
+use qos_p256::encrypt::{P256EncryptPair, P256EncryptPublic};
 use serde_json::{json, Value};
-use spr_decryption_wire::constants::{API_VERSION, TVC_APP_PROOF_SCHEME};
+use spr_decryption_wire::constants::{
+    API_VERSION, QOS_P256_PUBLIC_LEN, SHA256_LEN, TVC_APP_PROOF_SCHEME,
+};
 use spr_decryption_wire::crypto::sign_p256_message;
 use spr_decryption_wire::decryption_service::{
-    parse_service_request, view_grant_digest, view_grant_message, MAX_VIEW_GRANT_MS,
-    SERVICE_PROOF_TYPE,
+    parse_service_request, service_request_digest, view_grant_digest, view_grant_message,
+    DecryptedOutputs, ServiceOperation, ServiceRequest, ServiceResult, MAX_VIEW_GRANT_MS,
+    NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
 };
-use spr_decryption_wire::encoding::{canonicalize_json_value, encode_lower_hex, parse_strict_json};
-use spr_decryption_wire::error::ErrorCode;
-use spr_decryption_wire::types::{EncryptedRequest, ManifestSetPolicy, Network, ReleasePolicy};
+use spr_decryption_wire::digest::result_digest;
+use spr_decryption_wire::encoding::{
+    canonicalize_json_value, encode_lower_hex, jcs_serialize, parse_strict_json,
+};
+use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::types::{
+    AppProof, EncryptedRequest, EncryptedResponse, ManifestSetPolicy, Network, OperationKind,
+    ReleasePolicy,
+};
+use spr_keypair::x25519::X25519Pubkey;
 
-use super::*;
+use super::exchange::{
+    bind_operation_proof, decrypt_items_with, decrypt_operation, fetch_address, open_keys,
+    ExchangeBackend,
+};
+use super::keys::{grant_owner, Note, SignViewGrant};
+use crate::attestation::BootProof;
+use crate::connection::verify_app_signature;
+use crate::{ClientError, OwnerSigner};
 
 struct Key(ed25519_dalek::SigningKey);
 
@@ -324,7 +341,7 @@ impl StubChecker {
     }
 }
 
-impl CheckReply for StubChecker {
+impl ExchangeBackend for StubChecker {
     fn policy(&self) -> Result<ReleasePolicy, ClientError> {
         Ok(self.policy.clone())
     }
@@ -446,17 +463,6 @@ impl CheckReply for StubChecker {
         self.reply_checks.set(self.reply_checks.get() + 1);
         verify_app_signature(proof)?;
         bind_operation_proof(proof, request_digest, encrypted_result, request)
-    }
-}
-
-impl OpenNotes for StubChecker {
-    fn decrypt_items(
-        &self,
-        signer: &dyn OwnerSigner,
-        items: Vec<DecryptItem>,
-        grant: Option<&ViewGrant>,
-    ) -> Result<DecryptedOutputs, ClientError> {
-        decrypt_items_with(self, signer, items, grant)
     }
 }
 
