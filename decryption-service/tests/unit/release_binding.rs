@@ -32,7 +32,7 @@ fn a_request_is_bound_to_the_quorum_key() {
     for body in [jcs_serialize(&unknown).unwrap(), "{}".to_owned()] {
         assert_eq!(
             execute(&service, body.as_bytes()).unwrap_err(),
-            Failure::Invalid
+            OperationError::Invalid
         );
     }
 }

@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use qos_nsm::NsmProvider;
 
-use crate::request::Failure;
+use crate::error::OperationError;
 
 /// How often the background task re-anchors the enclave clock against `/dev/nsm`.
 pub(crate) const NSM_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -60,19 +60,23 @@ impl NsmClock {
         })
     }
 
-    /// Current wall time in Unix milliseconds, or `Failure::Unavailable` if the
-    /// NSM anchor is stale or cannot be advanced safely.
-    pub(crate) fn now_ms(&self) -> Result<u64, Failure> {
-        let anchor = *self.anchor.read().map_err(|_| Failure::Unavailable)?;
+    /// Current wall time in Unix milliseconds, or `OperationError::Unavailable`
+    /// if the NSM anchor is stale or cannot be advanced safely.
+    pub(crate) fn now_ms(&self) -> Result<u64, OperationError> {
+        let anchor = *self
+            .anchor
+            .read()
+            .map_err(|_| OperationError::Unavailable)?;
         let elapsed = anchor.captured_at.elapsed();
         if elapsed > self.max_staleness {
-            return Err(Failure::Unavailable);
+            return Err(OperationError::Unavailable);
         }
-        let elapsed_ms = u64::try_from(elapsed.as_millis()).map_err(|_| Failure::Unavailable)?;
+        let elapsed_ms =
+            u64::try_from(elapsed.as_millis()).map_err(|_| OperationError::Unavailable)?;
         anchor
             .nsm_ms
             .checked_add(elapsed_ms)
-            .ok_or(Failure::Unavailable)
+            .ok_or(OperationError::Unavailable)
     }
 
     /// Queries NSM up to [`NSM_SAMPLE_COUNT`] times and updates the anchor with
@@ -137,7 +141,7 @@ impl EnclaveClock {
         }
     }
 
-    pub(crate) fn now_ms(&self) -> Result<u64, Failure> {
+    pub(crate) fn now_ms(&self) -> Result<u64, OperationError> {
         match self {
             Self::Nsm(clock) => clock.now_ms(),
             #[cfg(any(feature = "local-dev", test))]
@@ -147,9 +151,9 @@ impl EnclaveClock {
 }
 
 #[cfg(any(feature = "local-dev", test))]
-fn system_now_ms() -> Result<u64, Failure> {
+fn system_now_ms() -> Result<u64, OperationError> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Failure::Unavailable)?;
-    u64::try_from(elapsed.as_millis()).map_err(|_| Failure::Unavailable)
+        .map_err(|_| OperationError::Unavailable)?;
+    u64::try_from(elapsed.as_millis()).map_err(|_| OperationError::Unavailable)
 }

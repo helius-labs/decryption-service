@@ -19,9 +19,10 @@ use spr_keypair::{NullifierKey, ViewingKey, X25519Pubkey};
 use tower::ServiceExt as _;
 use zeroize::Zeroizing;
 
-use crate::operations::execute;
-use crate::request::Failure;
-use crate::service::{router, Service};
+use crate::enclave::Service;
+use crate::error::OperationError;
+use crate::http::router;
+use crate::ops::execute;
 use crate::tests::testing;
 
 const NETWORK: Network = Network::Devnet;
@@ -93,7 +94,7 @@ fn open(service: &Service, request: &ServiceRequest, response: &str) -> ServiceR
     parse_strict_json(std::str::from_utf8(&plaintext).unwrap()).unwrap()
 }
 
-fn call(service: &Service, request: &ServiceRequest) -> Result<ServiceResult, Failure> {
+fn call(service: &Service, request: &ServiceRequest) -> Result<ServiceResult, OperationError> {
     let response = encrypted_response(service, request)?;
     Ok(open(service, request, &response))
 }
@@ -105,7 +106,10 @@ fn decrypted(service: &Service, request: &ServiceRequest) -> DecryptedOutputs {
     }
 }
 
-fn encrypted_response(service: &Service, request: &ServiceRequest) -> Result<String, Failure> {
+fn encrypted_response(
+    service: &Service,
+    request: &ServiceRequest,
+) -> Result<String, OperationError> {
     let body = jcs_serialize(&envelope(service, request)).unwrap();
     execute(service, body.as_bytes())
 }
@@ -113,7 +117,7 @@ fn encrypted_response(service: &Service, request: &ServiceRequest) -> Result<Str
 fn refused(service: &Service, request: &ServiceRequest) {
     assert_eq!(
         encrypted_response(service, request).unwrap_err(),
-        Failure::Invalid
+        OperationError::Invalid
     );
 }
 

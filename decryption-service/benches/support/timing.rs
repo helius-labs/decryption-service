@@ -13,8 +13,8 @@ use spr_keypair::constants::SALT_LEN;
 use spr_keypair::viewing_key::Salt;
 use spr_keypair::ViewingKey;
 
-use crate::cipher::open_ciphertexts;
-use crate::request::open_envelope_canonical;
+use crate::ops::cipher::open_ciphertexts;
+use crate::ops::envelope::open_envelope_canonical;
 use crate::Release;
 
 /// One transfer ciphertext, repeated `count` times, under the key that opens it.

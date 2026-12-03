@@ -26,9 +26,10 @@ use spr_decryption_wire::encoding::{encode_lower_hex, jcs_serialize, parse_stric
 use spr_decryption_wire::types::EncryptedResponse;
 use tower::ServiceExt as _;
 
-use crate::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS};
-use crate::limits::{ConcurrencyLimits, PROJECT_ID_HEADER};
-use crate::service::{router, Service};
+use crate::enclave::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS};
+use crate::enclave::Service;
+use crate::http::limits::{ConcurrencyLimits, PROJECT_ID_HEADER};
+use crate::http::router;
 use crate::tests::testing;
 
 const ENVELOPE: &[u8] = include_bytes!("../fixtures/qos-0.12.1-manifest-envelope.json");

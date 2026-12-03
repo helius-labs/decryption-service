@@ -1,4 +1,4 @@
-//! The service keys of an address.
+//! Deterministic HKDF-SHA256 derivation of the enclave master seed and per-address keys.
 
 use hkdf::Hkdf;
 use qos_p256::P256Pair;
@@ -27,7 +27,7 @@ pub(crate) struct ServiceKeys {
     pub nullifier: NullifierKey,
 }
 
-/// HKDF-SHA256 over the master seed, one Expand per key with the address in the info.
+/// HKDF-SHA256 over the master seed, one Expand per key with the address in `info`.
 pub(crate) fn derive(seed: &[u8; MASTER_SEED_LEN], address: &[u8; ADDRESS_LEN]) -> ServiceKeys {
     let hkdf = Hkdf::<Sha256>::new(None, seed);
     let mut viewing = Zeroizing::new([0u8; SHA256_LEN]);

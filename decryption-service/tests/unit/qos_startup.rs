@@ -16,8 +16,8 @@ use qos_nsm::types::{NsmErrorCode, NsmRequest, NsmResponse};
 use qos_nsm::{nitro, NsmProvider};
 use qos_p256::P256Pair;
 
-use crate::clock::NSM_MAX_STALENESS;
-use crate::service::{require_hosted_pivot, Service};
+use crate::enclave::clock::NSM_MAX_STALENESS;
+use crate::enclave::{require_hosted_pivot, Service};
 use crate::tests::testing;
 
 // Synthetic v2 envelope serialized by qos_core 0.12.1's storage writer.

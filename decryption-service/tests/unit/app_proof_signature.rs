@@ -7,7 +7,8 @@ use spr_decryption_wire::constants::{API_VERSION, MAX_ENCRYPTED_RESPONSE_BYTES};
 use spr_decryption_wire::decryption_service::{ServiceRequest, ServiceResult};
 use zeroize::Zeroizing;
 
-use crate::request::{respond, sign_ephemeral_low_s, Failure};
+use crate::error::OperationError;
+use crate::ops::envelope::{seal_response, sign_ephemeral_low_s};
 
 #[test]
 fn qos_signatures_are_normalized_to_low_s_for_the_wire() {
@@ -53,7 +54,7 @@ fn an_encrypted_result_must_fit_the_response_ceiling() {
         plaintexts: vec![vec![0; MAX_ENCRYPTED_RESPONSE_BYTES as usize / 2]],
     });
     assert_eq!(
-        respond(&pair, &request, [0; 32], &response_key, &oversized).unwrap_err(),
-        Failure::Unavailable,
+        seal_response(&pair, &request, [0; 32], &response_key, &oversized).unwrap_err(),
+        OperationError::Unavailable,
     );
 }

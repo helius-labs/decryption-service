@@ -73,7 +73,7 @@ fn a_bad_output_rejects_the_entire_signed_batch() {
         let request = decrypt(&service, &owner, NETWORK, vec![valid.clone(), bad]);
         assert_eq!(
             encrypted_response(&service, &request).unwrap_err(),
-            Failure::Invalid,
+            OperationError::Invalid,
             "{case}",
         );
     }

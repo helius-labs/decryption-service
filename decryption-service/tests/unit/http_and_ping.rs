@@ -19,7 +19,8 @@ use spr_decryption_wire::constants::{
 };
 use spr_decryption_wire::types::{QosPingResponse, ServiceInfo};
 
-use crate::service::{router, Service};
+use crate::enclave::Service;
+use crate::http::router;
 use crate::tests::testing;
 
 fn info(quorum: &P256Pair) -> ServiceInfo {

@@ -2,7 +2,6 @@
 
 use std::io;
 
-use axum::body::Bytes;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use qos_nsm::nitro::unsafe_attestation_doc_from_der;
@@ -14,7 +13,7 @@ use spr_decryption_wire::encoding::encode_lower_hex;
 /// Pre-serialized Boot Proof JSON (`{"awsAttestationDocB64":...,"ephemeralPublicKeyHex":...,"qosManifestEnvelopeB64":...}`)
 /// alongside the hypervisor-signed timestamp from the attestation document.
 pub(crate) struct BootProofBundle {
-    pub json: Bytes,
+    pub json: String,
     pub attestation_timestamp_ms: u64,
 }
 
@@ -83,23 +82,7 @@ pub(crate) fn build_boot_proof(
     );
 
     Ok(BootProofBundle {
-        json: Bytes::from(json),
+        json,
         attestation_timestamp_ms: doc.timestamp,
     })
-}
-
-/// Splices a pre-serialized `EncryptedResponse` and pre-serialized `BootProof`
-/// into the `{"response":...,"bootProof":...}` payload without re-parsing either.
-pub(crate) fn compose_operated(response_json: &str, boot_proof_json: &[u8]) -> Vec<u8> {
-    const PREFIX: &[u8] = br#"{"response":"#;
-    const MIDDLE: &[u8] = br#","bootProof":"#;
-    let mut out = Vec::with_capacity(
-        PREFIX.len() + response_json.len() + MIDDLE.len() + boot_proof_json.len() + 1,
-    );
-    out.extend_from_slice(PREFIX);
-    out.extend_from_slice(response_json.as_bytes());
-    out.extend_from_slice(MIDDLE);
-    out.extend_from_slice(boot_proof_json);
-    out.push(b'}');
-    out
 }

@@ -62,7 +62,7 @@ fn a_decrypt_needs_the_owner_signature_over_this_request_and_network() {
         );
         assert_eq!(
             encrypted_response(&service, &request).unwrap_err(),
-            Failure::Invalid,
+            OperationError::Invalid,
             "{field}",
         );
     }

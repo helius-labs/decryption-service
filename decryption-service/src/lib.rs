@@ -2,27 +2,21 @@
 
 #![forbid(unsafe_code)]
 
-mod attestation;
-mod cipher;
-mod clock;
+mod enclave;
+mod error;
 mod http;
-mod keys;
-mod limits;
 #[cfg(feature = "local-dev")]
 mod local;
-mod operations;
-mod owner;
-mod release;
-mod request;
-mod service;
+mod ops;
 
-pub use limits::{
+pub use enclave::release::Release;
+pub use enclave::Service;
+pub use http::limits::{
     ConcurrencyLimits, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_IN_FLIGHT_PER_PROJECT, PROJECT_ID_HEADER,
 };
+pub use http::serve;
 #[cfg(feature = "local-dev")]
 pub use local::service as local_unattested_service;
-pub use release::Release;
-pub use service::{serve, Service};
 
 /// Local bind port when QOS did not supply launch arguments.
 /// QOS launch arguments override it with port 3000.

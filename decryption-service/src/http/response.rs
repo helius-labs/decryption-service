@@ -1,20 +1,11 @@
-//! Plain JSON answers and the generic errors every route answers with.
+//! JSON response builders, Boot Proof response splicing, and HTTP error mapping.
 
 use axum::body::Body;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{Response, StatusCode};
 use axum::response::IntoResponse;
 
-/// Unauthenticated public errors. These MUST NOT reveal wallet or key existence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
-pub enum PublicError {
-    RequestTooLarge,
-    MethodNotAllowed,
-    NotFound,
-    RateLimited,
-    Unavailable,
-    InvalidRequest,
-}
+use crate::error::{OperationError, PublicError};
 
 impl PublicError {
     fn status(self) -> StatusCode {
@@ -49,13 +40,19 @@ impl IntoResponse for PublicError {
     }
 }
 
+impl IntoResponse for OperationError {
+    fn into_response(self) -> Response<Body> {
+        PublicError::from(self).into_response()
+    }
+}
+
 /// `200 OK` with `body`, already serialized JSON.
-pub fn ok(body: impl Into<Body>) -> Response<Body> {
+pub(crate) fn ok(body: impl Into<Body>) -> Response<Body> {
     json(StatusCode::OK, body)
 }
 
 /// `200 OK` with `body`, already serialized JSON, marked non-cacheable.
-pub fn ok_no_store(body: impl Into<Body>) -> Response<Body> {
+pub(crate) fn ok_no_store(body: impl Into<Body>) -> Response<Body> {
     (
         StatusCode::OK,
         [
@@ -65,6 +62,22 @@ pub fn ok_no_store(body: impl Into<Body>) -> Response<Body> {
         body.into(),
     )
         .into_response()
+}
+
+/// Splices a pre-serialized `EncryptedResponse` and pre-serialized `BootProof`
+/// into the `{"response":...,"bootProof":...}` payload without re-parsing either.
+pub(crate) fn compose_operated(response_json: &str, boot_proof_json: &[u8]) -> Vec<u8> {
+    const PREFIX: &[u8] = br#"{"response":"#;
+    const MIDDLE: &[u8] = br#","bootProof":"#;
+    let mut out = Vec::with_capacity(
+        PREFIX.len() + response_json.len() + MIDDLE.len() + boot_proof_json.len() + 1,
+    );
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(response_json.as_bytes());
+    out.extend_from_slice(MIDDLE);
+    out.extend_from_slice(boot_proof_json);
+    out.push(b'}');
+    out
 }
 
 fn json(status: StatusCode, body: impl Into<Body>) -> Response<Body> {

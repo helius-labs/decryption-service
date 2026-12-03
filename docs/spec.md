@@ -8,7 +8,7 @@ Senders can encrypt Solana Privacy Rings (SPR) notes to any on-curve Solana addr
 
 | Package | Directory | Purpose |
 | --- | --- | --- |
-| `spr-decryption-service` | `decryption-service/` | Nitro enclave HTTP server (`POST /v1/decryption/operations`), `/dev/nsm` self-attestation, NSM clock, and in-flight limits. |
+| `spr-decryption-service` | `decryption-service/` | Nitro enclave server (`enclave/` QOS boot & NSM clock/attestation, `http/` Axum routing & limits, `ops/` transport-free crypto/auth/cipher, `error.rs`). |
 | `spr-decryption-wire` | `wire/` | Shared wire structs, JCS/hex codecs, QOS P-256 envelope helpers, release-policy verification, and test vectors. |
 | `spr-decryption-client` | `client/rust/` | Rust client (`OperationsClient`, `DecryptionClient`), dynamic policy store, Boot Proof and App Proof verification. |
 | `@heliuslabs/spr-decryption-service` | `client/sdk/` | TypeScript client matching the Rust client's verification and wire contracts. |
