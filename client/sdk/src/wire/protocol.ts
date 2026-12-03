@@ -17,13 +17,6 @@ const VIEW_GRANT_DIGEST_DOMAIN = "SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1";
 /** Longest accepted view-grant window. The enclave stores nothing, so expiry is the only revocation. */
 export const MAX_VIEW_GRANT_MS = 30n * 60n * 1000n;
 
-const OFFCHAIN_PREFIX_BYTE = 0xff;
-const OFFCHAIN_VERSION_V0 = 0;
-const OFFCHAIN_FORMAT_UTF8 = 0;
-const OFFCHAIN_SIGNER_COUNT = 1;
-const BYTE_MASK = 0xff;
-const BITS_PER_BYTE = 8;
-
 const te = new TextEncoder();
 
 /**
@@ -254,16 +247,17 @@ export function viewGrantWire(input: {
 }
 
 function offchainMessage(label: string, signer: Uint8Array, payload: Uint8Array): Uint8Array {
+  // Solana off-chain message v0, UTF-8 format, 1 signer.
   return Uint8Array.of(
-    OFFCHAIN_PREFIX_BYTE,
+    0xff,
     ...te.encode("solana offchain"),
-    OFFCHAIN_VERSION_V0,
+    0,
     ...sha256(te.encode(label)),
-    OFFCHAIN_FORMAT_UTF8,
-    OFFCHAIN_SIGNER_COUNT,
+    0,
+    1,
     ...signer,
-    payload.length & BYTE_MASK,
-    payload.length >> BITS_PER_BYTE,
+    payload.length & 0xff,
+    payload.length >> 8,
     ...payload,
   );
 }

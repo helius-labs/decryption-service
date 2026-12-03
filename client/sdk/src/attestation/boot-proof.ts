@@ -29,10 +29,7 @@ import type { QosIdentityPcrs } from "../wire/protocol.js";
 export type { QosIdentityPcrs };
 
 const QOS_LIVE_MANIFEST_PCR_COMMITMENT_DOMAIN = "qos-live-manifest-pcr-commitment-v1";
-const QOS_LIVE_MANIFEST_COMMITMENT_PCR_INDEX = 17;
 const QOS_ATTESTABLE_PCR_COUNT = 32;
-const IDENTITY_PCR_INDICES = [0, 1, 2, 3] as const;
-const COSE_SIGN1_LEN = 4;
 const COSE_HEADER_ALG = 1;
 const COSE_ALG_ES384 = -35;
 
@@ -140,7 +137,7 @@ export function computeQosLiveManifestCommitmentPcr(
 
 function decodeBootProof(bootProof: BootProofWire): DecodedBootProof {
   const decodedCose = decodeCbor(decodeBase64(bootProof.awsAttestationDocB64));
-  if (!Array.isArray(decodedCose) || decodedCose.length !== COSE_SIGN1_LEN) {
+  if (!Array.isArray(decodedCose) || decodedCose.length !== 4) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
   const [protectedHeaders, , payload, signature] = decodedCose;
@@ -233,7 +230,7 @@ function verifyProofBindings(
     throw new DecryptionServiceError("BootProofUnverified");
   }
 
-  for (const index of IDENTITY_PCR_INDICES) {
+  for (const index of [0, 1, 2, 3] as const) {
     const expectedPcr = decodeFixedLowerHex(input.expectedPcrs[index], SHA384_LEN);
     if (!bytesEqual(expectedPcr, getPcr(attestation, index))) {
       throw new DecryptionServiceError("BootProofUnverified");
@@ -241,7 +238,7 @@ function verifyProofBindings(
   }
 
   const expectedLivePcr = computeQosLiveManifestCommitmentPcr(manifestDigest, attestedPublicKey);
-  if (!bytesEqual(expectedLivePcr, getPcr(attestation, QOS_LIVE_MANIFEST_COMMITMENT_PCR_INDEX))) {
+  if (!bytesEqual(expectedLivePcr, getPcr(attestation, 17))) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
 }

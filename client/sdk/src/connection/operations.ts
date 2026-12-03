@@ -38,8 +38,6 @@ import type { DecryptionServiceSession, ServiceTarget } from "./session.js";
 const te = new TextEncoder();
 const td = new TextDecoder("utf-8", { fatal: true });
 const MAX_BOOT_PROOF_BYTES = 512n * 1024n;
-const HTTP_TOO_MANY_REQUESTS = 429;
-const HTTP_SERVER_ERROR_MIN = 500;
 
 const ENCRYPTED_RESPONSE_KEYS = [
   "version",
@@ -97,8 +95,8 @@ export type Exchange = {
 };
 
 function operationHttpErrorCode(status: number): string {
-  if (status === HTTP_TOO_MANY_REQUESTS) return "OperationRateLimited";
-  if (status >= HTTP_SERVER_ERROR_MIN) return "OperationUnavailable";
+  if (status === 429) return "OperationRateLimited";
+  if (status >= 500) return "OperationUnavailable";
   return "OperationRejected";
 }
 

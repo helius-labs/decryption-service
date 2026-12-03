@@ -16,7 +16,6 @@ import type { BootProofWire } from "./turnkey.js";
 
 const td = new TextDecoder("utf-8", { fatal: true });
 const te = new TextEncoder();
-const IDENTITY_PCR_INDICES = [0, 1, 2, 3] as const;
 
 /**
  * QOS canonical JSON. Integer numbers become decimal strings, null object
@@ -138,7 +137,7 @@ function approvedDigest(
   if (!matchedPcrs) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
-  for (const index of IDENTITY_PCR_INDICES) {
+  for (const index of [0, 1, 2, 3] as const) {
     if (decodeLowerHex(matchedPcrs[index]).length !== SHA384_LEN) {
       throw new DecryptionServiceError("BootProofUnverified");
     }

@@ -14,7 +14,6 @@ use spr_decryption_wire::encoding::{decimal_u64, hex as wire_hex};
 use spr_decryption_wire::policy::IdentityPcrs;
 use spr_decryption_wire::protocol::Network;
 
-const APP: &str = "decryption-service";
 const DEPLOY_DIR: &str = "decryption-service/deploy";
 pub(crate) const GIT_SHA_HEX_LEN: usize = 40;
 pub(crate) const SHA256_HEX_LEN: usize = SHA256_LEN * 2;
@@ -211,7 +210,7 @@ pub(crate) fn app_config(network: Network) -> Result<AppConfig> {
     read_json(
         &Path::new(DEPLOY_DIR)
             .join(network.as_str())
-            .join(format!("{APP}-{network}.app.json")),
+            .join(format!("decryption-service-{network}.app.json")),
     )
 }
 

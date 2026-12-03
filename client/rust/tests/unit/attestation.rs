@@ -731,7 +731,7 @@ fn synthetic_boot_with_timestamp(
     for index in 0..PCR_COUNT {
         let value = if index == 0 {
             pcr0.as_slice()
-        } else if index == PCR17 as usize {
+        } else if index == 17 {
             live.as_slice()
         } else {
             zeros.as_slice()

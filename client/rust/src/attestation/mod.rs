@@ -36,12 +36,9 @@ use x509_cert::Certificate;
 use self::cbor::{decode_cbor, decode_nitro_cbor, encode_cose_sig_structure, Cbor, CborKey};
 
 const PCR_COUNT: usize = 32;
-const PCR17: i64 = 17;
-const COSE_SIGN1_LEN: usize = 4;
 const COSE_HEADER_ALG: i64 = 1;
 const COSE_ALG_ES384: i64 = -35;
 const LIVE_MANIFEST_DOMAIN: &str = "qos-live-manifest-pcr-commitment-v1";
-const PEM_CERT_LABEL: &str = "CERTIFICATE";
 const AWS_ROOT_SHA256: &str = "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b";
 const AWS_NITRO_ROOT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
 MIICETCCAZagAwIBAgIRAPkxdWgbkK/hHUbMtOTn+FYwCgYIKoZIzj0EAwMwSTEL\n\
@@ -195,15 +192,15 @@ struct DecodedAttestation {
 
 fn decode_attestation(boot: &BootProof) -> Result<DecodedAttestation, TvcError> {
     let decoded = decode_cbor(&boot.attestation)?;
-    let cose = decoded.as_array()?;
-    if cose.len() != COSE_SIGN1_LEN {
+    let [protected, _, payload, signature] = decoded.as_array()? else {
         return Err(unverified());
-    }
+    };
+    let payload_bytes = payload.as_bytes()?;
     Ok(DecodedAttestation {
-        protected: cose[0].as_bytes()?.to_vec(),
-        payload: cose[2].as_bytes()?.to_vec(),
-        signature: cose[3].as_bytes()?.to_vec(),
-        document: decode_nitro_cbor(cose[2].as_bytes()?)?,
+        protected: protected.as_bytes()?.to_vec(),
+        payload: payload_bytes.to_vec(),
+        signature: signature.as_bytes()?.to_vec(),
+        document: decode_nitro_cbor(payload_bytes)?,
     })
 }
 
@@ -311,7 +308,7 @@ fn verify_bindings(
             return Err(unverified());
         }
     }
-    if pcr(attestation, PCR17)? != live_manifest_pcr(manifest, attested).as_slice() {
+    if pcr(attestation, 17)? != live_manifest_pcr(manifest, attested).as_slice() {
         return Err(unverified());
     }
     Ok(())
@@ -473,7 +470,7 @@ fn pinned_root_der() -> Result<&'static [u8], TvcError> {
         .get_or_init(|| {
             let (label, der) =
                 x509_cert::der::pem::decode_vec(AWS_NITRO_ROOT_PEM.as_bytes()).map_err(|_| ())?;
-            if label != PEM_CERT_LABEL || encode_lower_hex(&Sha256::digest(&der)) != AWS_ROOT_SHA256
+            if label != "CERTIFICATE" || encode_lower_hex(&Sha256::digest(&der)) != AWS_ROOT_SHA256
             {
                 return Err(());
             }

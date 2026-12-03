@@ -35,14 +35,6 @@ pub const NULLIFIER_SECRET_LEN: usize = 31;
 /// `spr_keypair::x25519::X25519_PUBKEY_LEN`. `key_lengths_match_spr_keypair` pins this.
 pub const X25519_PUBLIC_KEY_LEN: usize = 33;
 
-const OFFCHAIN_MESSAGE_MAGIC: &[u8; 16] = b"\xffsolana offchain";
-const OFFCHAIN_VERSION_V0: u8 = 0;
-const OFFCHAIN_FORMAT_UTF8: u8 = 0;
-const OFFCHAIN_SIGNER_COUNT: u8 = 1;
-/// Solana off-chain message v0 prefix: magic, version, domain, format, signer count, signer, length.
-const OFFCHAIN_HEADER_LEN: usize =
-    OFFCHAIN_MESSAGE_MAGIC.len() + 1 + SHA256_LEN + 1 + 1 + ADDRESS_LEN + size_of::<u16>();
-
 /// The Solana network the release serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
@@ -356,13 +348,14 @@ pub fn accept_view_grant_window(
 }
 
 fn offchain_message(label: &str, signer: &[u8; ADDRESS_LEN], payload: &str) -> Vec<u8> {
+    // Solana off-chain message v0, UTF-8 format, 1 signer.
     let length = u16::try_from(payload.len()).expect("the payload is short");
-    let mut message = Vec::with_capacity(OFFCHAIN_HEADER_LEN + payload.len());
-    message.extend_from_slice(OFFCHAIN_MESSAGE_MAGIC);
-    message.push(OFFCHAIN_VERSION_V0);
+    let mut message = Vec::with_capacity(85 + payload.len());
+    message.extend_from_slice(b"\xffsolana offchain");
+    message.push(0); // version v0
     message.extend_from_slice(&Sha256::digest(label.as_bytes()));
-    message.push(OFFCHAIN_FORMAT_UTF8);
-    message.push(OFFCHAIN_SIGNER_COUNT);
+    message.push(0); // UTF-8 format
+    message.push(1); // signer count
     message.extend_from_slice(signer);
     message.extend_from_slice(&length.to_le_bytes());
     message.extend_from_slice(payload.as_bytes());

@@ -30,8 +30,6 @@ pub(crate) const OPERATIONS: [OperationKind; 2] = [
 
 const CUTOVER_PROPAGATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MANIFEST_B64_BYTES: usize = 1024 * 1024;
-const RELEASE_ID_MIN_LEN: usize = 2;
-const RELEASE_ID_MAX_LEN: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -285,7 +283,7 @@ impl TurnkeyDeployment {
 
 fn valid_release_id(value: &str) -> bool {
     let valid_char = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    (RELEASE_ID_MIN_LEN..=RELEASE_ID_MAX_LEN).contains(&value.len())
+    (2..=64).contains(&value.len())
         && valid_char(value.as_bytes()[0])
         && value.bytes().all(|byte| valid_char(byte) || byte == b'-')
 }

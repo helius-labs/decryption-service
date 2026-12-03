@@ -143,9 +143,6 @@ pub(crate) fn tvc_json<T: DeserializeOwned>(
     serde_json::from_slice(line).context("decode TVC response")
 }
 
-const TVC_ORG: &str = "TVC_ORG_ID";
-const TVC_PUBLIC: &str = "TVC_API_KEY_PUBLIC";
-const TVC_PRIVATE: &str = "TVC_API_KEY_PRIVATE";
 const TVC_API: &str = "https://api.turnkey.com";
 
 #[derive(Deserialize)]
@@ -163,7 +160,7 @@ pub(crate) struct Credentials {
 
 impl Credentials {
     pub(crate) fn load() -> Result<Self> {
-        match [TVC_ORG, TVC_PUBLIC, TVC_PRIVATE]
+        match ["TVC_ORG_ID", "TVC_API_KEY_PUBLIC", "TVC_API_KEY_PRIVATE"]
             .map(|name| env::var(name).ok().filter(|value| !value.is_empty()))
         {
             [Some(organization_id), Some(public_key), Some(private_key)] => Ok(Self {
@@ -177,7 +174,9 @@ impl Credentials {
                     .context("cannot find home directory")?
                     .join(".config/turnkey"),
             ),
-            _ => anyhow::bail!("set all of {TVC_ORG}, {TVC_PUBLIC}, and {TVC_PRIVATE}, or none"),
+            _ => anyhow::bail!(
+                "set all of TVC_ORG_ID, TVC_API_KEY_PUBLIC, and TVC_API_KEY_PRIVATE, or none"
+            ),
         }
     }
 

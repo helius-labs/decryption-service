@@ -9,12 +9,8 @@ use ciborium_ll::{simple, Decoder, Encoder, Header};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
 
 const COSE_SIGN1_TAG: u64 = 18;
-const COSE_SIG_STRUCTURE_ELEMENTS: usize = 4;
 const MAX_DEPTH: usize = 16;
 const MAX_INDEFINITE_ROOT_MAP_ENTRIES: usize = 32;
-const MAX_PREALLOC: usize = 64;
-const MAX_CBOR_HEADER_BYTES: usize = 9;
-const TEXT_SCRATCH_BYTES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CborKey {
@@ -112,12 +108,12 @@ impl<'a> StrictDecoder<'a> {
         let start = self.decoder.offset();
         let header = self.decoder.pull().map_err(|_| boot())?;
         let end = self.decoder.offset();
-        let mut canonical = [0u8; MAX_CBOR_HEADER_BYTES];
+        let mut canonical = [0u8; 9];
         let mut writer = &mut canonical[..];
         Encoder::from(&mut writer)
             .push(header)
             .map_err(|_| boot())?;
-        let canonical_len = MAX_CBOR_HEADER_BYTES - writer.len();
+        let canonical_len = 9 - writer.len();
         if self.input.get(start..end) != Some(&canonical[..canonical_len]) {
             return Err(boot());
         }
@@ -151,7 +147,7 @@ impl<'a> StrictDecoder<'a> {
                 if len > self.remaining() {
                     return Err(boot());
                 }
-                let mut items = Vec::with_capacity(len.min(MAX_PREALLOC));
+                let mut items = Vec::with_capacity(len.min(64));
                 for _ in 0..len {
                     items.push(self.read_value(depth + 1)?);
                 }
@@ -161,7 +157,7 @@ impl<'a> StrictDecoder<'a> {
                 if len > self.remaining() / 2 {
                     return Err(boot());
                 }
-                let mut entries = Vec::with_capacity(len.min(MAX_PREALLOC));
+                let mut entries = Vec::with_capacity(len.min(64));
                 for _ in 0..len {
                     let key = map_key(self.read_value(depth + 1)?)?;
                     if entries.iter().any(|(existing, _)| existing == &key) {
@@ -197,8 +193,8 @@ impl<'a> StrictDecoder<'a> {
         if len > self.remaining() {
             return Err(boot());
         }
-        let mut text = String::with_capacity(len.min(MAX_PREALLOC));
-        let mut scratch = [0u8; TEXT_SCRATCH_BYTES];
+        let mut text = String::with_capacity(len.min(64));
+        let mut scratch = [0u8; 256];
         let mut segments = self.decoder.text(Some(len));
         while let Some(mut segment) = segments.pull().map_err(|_| boot())? {
             while let Some(chunk) = segment.pull(&mut scratch).map_err(|_| boot())? {
@@ -253,7 +249,7 @@ pub(crate) fn encode_cose_sig_structure(protected: &[u8], payload: &[u8]) -> Vec
     let mut out = Vec::new();
     let mut encoder = Encoder::from(&mut out);
     encoder
-        .push(Header::Array(Some(COSE_SIG_STRUCTURE_ELEMENTS)))
+        .push(Header::Array(Some(4)))
         .expect("Vec write cannot fail");
     encoder
         .text("Signature1", None)
