@@ -7,28 +7,23 @@ import {
   type MessagePartialSigner,
 } from "@solana/kit";
 
-import type { ConnectedTvcRuntime } from "../connection/connect.js";
-import {
-  checkSignedRequestSize,
-  requireCurrentReleasePolicy,
-  sealedExchange,
-} from "../connection/operations.js";
-import { awaitWithSignal } from "../connection/request.js";
-import { API_VERSION, ED25519_SIGNATURE_LEN, SHA256_LEN } from "../wire/constants.js";
+import { awaitWithSignal } from "../connection/http.js";
+import { checkSignedRequestByteSize, sealedExchangeJson } from "../connection/operations.js";
+import type { DecryptionServiceSession } from "../connection/session.js";
+import { API_VERSION, ED25519_SIGNATURE_LEN } from "../wire/constants.js";
+import { assertExactObjectKeys, decodeDecimalU64, encodeLowerHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
-import { encodeLowerHex } from "../wire/hex.js";
-import { parseStrictJson } from "../wire/json.js";
-import type { DecryptItem } from "../wire/types.js";
-import { decodeDecimalU64 } from "../wire/decimal.js";
 import {
   acceptViewGrantWindow,
   decryptMessage,
-  serviceRequestDigest,
+  serviceRequestDigestAndSignedLen,
+  type DecryptItem,
   type ServiceOperation,
   type ServiceRequest,
   type ServiceResult,
   type ViewGrant,
-} from "../wire/decryption.js";
+} from "../wire/protocol.js";
+import type { NetworkTrust } from "../wire/trust.js";
 
 const EMPTY_SIGNATURE = "00".repeat(ED25519_SIGNATURE_LEN);
 const OPERATION_KINDS = { PublicKeys: "ServicePublicKeys", Decrypt: "ServiceDecrypt" } as const;
@@ -46,8 +41,8 @@ type DecryptCall = {
   readonly grant?: ViewGrant;
 };
 
-export type ServiceCall = Extract<ServiceOperation, { type: "PublicKeys" }> | DecryptCall;
-export type ServiceCallResult<T extends ServiceCall> = Extract<ServiceResult, { type: T["type"] }>;
+type ServiceCall = Extract<ServiceOperation, { type: "PublicKeys" }> | DecryptCall;
+type ServiceCallResult<T extends ServiceCall> = Extract<ServiceResult, { type: T["type"] }>;
 
 /** Requests an Ed25519 signature over `message` from `signer` and enforces its exact byte length. */
 export async function signOffchainMessage(
@@ -74,43 +69,38 @@ export function validateGrantIdentity(grant: ViewGrant, signerAddress: string): 
   return solanaAddress(grant.owner);
 }
 
+const VIEW_GRANT_KEYS = ["owner", "grantee", "network", "not_before_ms", "expiry_ms", "signature"] as const;
+
 /** Validates a caller-supplied grant before fetching keys or signing a `Decrypt`. */
-export function validateGrantForTarget(
+export function validateGrant(
   grant: ViewGrant,
   signerAddress: string,
-  target: ConnectedTvcRuntime["target"],
-  nowMs: bigint,
+  trust: NetworkTrust,
 ): void {
+  assertExactObjectKeys(grant, VIEW_GRANT_KEYS, "InvalidCanonicalJson");
   validateGrantIdentity(grant, signerAddress);
-  if (grant.network !== target.network) {
+  if (grant.network !== trust.network) {
     throw new DecryptionServiceError("NetworkMismatch");
-  }
-  if (grant.quorum_key_id !== target.quorumKeyId) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
-  }
-  if (grant.quorum_key_epoch !== target.quorumKeyEpoch) {
-    throw new DecryptionServiceError("QuorumKeyEpochMismatch");
   }
   acceptViewGrantWindow(
     decodeDecimalU64(grant.not_before_ms),
     decodeDecimalU64(grant.expiry_ms),
-    nowMs,
+    BigInt(Date.now()),
   );
 }
 
-/** Check the pin's window and build the response key before the owner signs a batch. */
+/** Builds the response key and checks the request ceiling before the owner signs a batch. */
 export async function executeServiceCall<T extends ServiceCall>(
-  context: ConnectedTvcRuntime,
+  session: DecryptionServiceSession,
   call: T,
   signal: AbortSignal,
 ): Promise<ServiceCallResult<T>> {
-  const { target } = context;
   signal.throwIfAborted();
-  requireCurrentReleasePolicy(context, context.nowMs());
+  const { trust } = session;
   const responseSecret = p256.utils.randomPrivateKey();
   try {
     if (call.type === "Decrypt" && call.grant) {
-      validateGrantForTarget(call.grant, call.owner.address, target, context.nowMs());
+      validateGrant(call.grant, call.owner.address, trust);
     }
     const { owner, operation } = call.type === "Decrypt"
       ? {
@@ -126,18 +116,15 @@ export async function executeServiceCall<T extends ServiceCall>(
       : { owner: undefined, operation: call };
     let request: ServiceRequest = {
       version: API_VERSION,
-      request_id: encodeLowerHex(crypto.getRandomValues(new Uint8Array(SHA256_LEN))),
-      quorum_key_id: target.quorumKeyId,
-      quorum_key_epoch: target.quorumKeyEpoch,
       client_response_public_key: encodeLowerHex(p256.getPublicKey(responseSecret, false)),
       operation,
     };
-    const requestDigest = serviceRequestDigest(request);
-    checkSignedRequestSize(context, request);
+    const { digest: requestDigest, signedInnerBytes } = serviceRequestDigestAndSignedLen(request);
+    checkSignedRequestByteSize(signedInnerBytes);
     if (owner) {
       const message = decryptMessage(
         new Uint8Array(addressEncoder.encode(operation.signer)),
-        target.network,
+        trust.network,
         requestDigest,
       );
       signal.throwIfAborted();
@@ -145,15 +132,18 @@ export async function executeServiceCall<T extends ServiceCall>(
       request = { ...request, operation: { ...operation, signature: encodeLowerHex(signature) } };
     }
 
-    requireCurrentReleasePolicy(context, context.nowMs());
-    const plaintext = await sealedExchange(context, {
-      request,
-      requestDigest,
-      responseSecret,
-      operation: OPERATION_KINDS[call.type],
-    }, signal);
-    const result = parseStrictJson<ServiceResult>(plaintext, RESULT_KEYS[call.type]);
-    if (result.type !== call.type) throw new DecryptionServiceError("ReleaseBindingMismatch");
+    const result = await sealedExchangeJson<ServiceResult>(
+      session,
+      {
+        request,
+        requestDigest,
+        responseSecret,
+        operation: OPERATION_KINDS[call.type],
+      },
+      RESULT_KEYS[call.type],
+      signal,
+    );
+    if (result.type !== call.type) throw new DecryptionServiceError("ReplyBindingMismatch");
     return result as ServiceCallResult<T>;
   } finally {
     responseSecret.fill(0);

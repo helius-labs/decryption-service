@@ -2,20 +2,18 @@
 //! the enclave binary does not enable.
 
 use qos_p256::P256Pair;
-use spr_decryption_wire::body_limit::max_inner_len;
 use spr_decryption_wire::constants::{API_VERSION, QOS_ENVELOPE_OVERHEAD, SEC1_UNCOMPRESSED_LEN};
-use spr_decryption_wire::decryption_service::{ServiceOperation, X25519_PUBLIC_KEY_LEN};
 use spr_decryption_wire::encoding::jcs_serialize;
-use spr_decryption_wire::types::{
-    DecryptItem, DecryptLabel, EncryptedRequest, Network, ServiceInfo,
+use spr_decryption_wire::protocol::{
+    max_inner_len, DecryptItem, DecryptLabel, EncryptedRequest, ServiceOperation, ServiceRequest,
+    X25519_PUBLIC_KEY_LEN,
 };
 use spr_keypair::constants::SALT_LEN;
 use spr_keypair::viewing_key::Salt;
 use spr_keypair::ViewingKey;
 
-use crate::cipher::open_ciphertexts;
-use crate::request::open_envelope_canonical;
-use crate::Release;
+use crate::ops::cipher::open_ciphertexts;
+use crate::ops::envelope::open_envelope;
 
 /// One transfer ciphertext, repeated `count` times, under the key that opens it.
 pub struct TransferBatch {
@@ -37,7 +35,6 @@ impl TransferBatch {
             salt: salt.to_vec(),
             slot_index: 0,
             label: DecryptLabel::Transfer,
-            kdf: spr_decryption_wire::KdfMode::HkdfSha256Ctr,
         };
         Self {
             viewing,
@@ -54,7 +51,6 @@ impl TransferBatch {
 
 /// A QOS envelope at the encrypted body cap.
 pub struct MaxEnvelope {
-    info: ServiceInfo,
     quorum: P256Pair,
     body: Vec<u8>,
 }
@@ -62,11 +58,8 @@ pub struct MaxEnvelope {
 impl MaxEnvelope {
     pub fn page() -> Self {
         let quorum = P256Pair::from_master_seed(&[7; 32].into()).expect("bench quorum");
-        let mut request = spr_decryption_wire::decryption_service::ServiceRequest {
+        let mut request = ServiceRequest {
             version: API_VERSION,
-            request_id: [0; 32],
-            quorum_key_id: String::new(),
-            quorum_key_epoch: u64::MAX,
             client_response_public_key: vec![0x04; SEC1_UNCOMPRESSED_LEN],
             operation: ServiceOperation::Decrypt {
                 signer: "1".repeat(44),
@@ -78,7 +71,6 @@ impl MaxEnvelope {
                     salt: vec![0; SALT_LEN],
                     slot_index: 0,
                     label: DecryptLabel::Transfer,
-                    kdf: spr_decryption_wire::KdfMode::HkdfSha256Ctr,
                 }],
             },
         };
@@ -94,32 +86,18 @@ impl MaxEnvelope {
             .encrypt(plaintext.as_bytes())
             .expect("bench envelope");
         assert_eq!(ciphertext.len(), plaintext.len() + QOS_ENVELOPE_OVERHEAD);
-        let body = jcs_serialize(&EncryptedRequest {
-            version: API_VERSION,
-            quorum_key_id: String::new(),
-            quorum_key_epoch: u64::MAX,
-            ciphertext,
-        })
-        .expect("bench request");
-        let info = Release {
-            network: Network::Devnet,
-            security_domain_id: [0; 32],
-            release_id: "bench".into(),
-            quorum_key_id: String::new(),
-            quorum_key_epoch: u64::MAX,
-        }
-        .service_info([0; 32], [0; 32], &quorum);
-        assert_eq!(info.network, Network::Devnet);
+        let body = jcs_serialize(&EncryptedRequest { ciphertext }).expect("bench request");
         Self {
-            info,
             quorum,
             body: body.into_bytes(),
         }
     }
 
     pub fn open(&self) -> usize {
-        open_envelope_canonical(&self.info, &self.quorum, &self.body)
-            .expect("bench decrypt")
-            .1
+        let (request, _digest) = open_envelope(&self.quorum, &self.body).expect("bench decrypt");
+        match request.operation {
+            ServiceOperation::Decrypt { items, .. } => items.len(),
+            ServiceOperation::PublicKeys { .. } => 0,
+        }
     }
 }

@@ -1,12 +1,11 @@
 // Covers INV-12 (QOS 130-byte public key split, AES-GCM nonce/tag/length binding, buffer offset safety).
 
 import { p256 } from "@noble/curves/p256";
-import { sha256 } from "@noble/hashes/sha256";
 import { describe, expect, it } from "vitest";
 import { qosDecrypt, qosEncrypt, qosEncryptWith, parseQosP256Public } from "../../src/crypto/qos.js";
-import { encodeLowerHex } from "../../src/wire/hex.js";
+import { encodeLowerHex } from "../../src/wire/encoding.js";
+import { secret } from "../support/p256.js";
 
-const secret = (label: string) => sha256(new TextEncoder().encode(label));
 const RECEIVER = secret("qos-receiver");
 const RECEIVER_PUBLIC = p256.getPublicKey(RECEIVER, false);
 

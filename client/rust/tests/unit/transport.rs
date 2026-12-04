@@ -80,10 +80,7 @@ fn does_not_follow_redirects_or_forward_api_keys() {
         "{}",
         1024,
     );
-    assert!(matches!(
-        result,
-        Err(ClientError::Protocol(ref err)) if err.code == ErrorCode::TurnkeyEvidenceInvalid
-    ));
+    assert!(matches!(result, Err(ClientError::Rejected)));
     redirect_thread.join().unwrap();
     assert!(matches!(
         target.accept(),
@@ -92,24 +89,20 @@ fn does_not_follow_redirects_or_forward_api_keys() {
 }
 
 /// Negative (INV-28): maps non-2xx HTTP statuses per route (429 to RateLimited with parsed
-/// Retry-After, other 4xx to protocol errors, 5xx to Transport) and rejects invalid header
+/// Retry-After, other 4xx to Rejected, 5xx to Unavailable), under the code names the TypeScript
+/// client uses, and rejects invalid header
 /// characters in the API key before connecting.
 #[test]
 fn maps_http_error_statuses_and_rejects_malformed_api_key_headers() {
     #[derive(Debug)]
     enum Expected {
-        Protocol(ErrorCode),
+        Rejected,
         RateLimited(Option<u64>),
-        Transport,
+        Unavailable,
     }
 
     let cases = [
-        (
-            "/v1/decryption/operations",
-            400,
-            None,
-            Expected::Protocol(ErrorCode::TurnkeyEvidenceInvalid),
-        ),
+        ("/v1/decryption/operations", 400, None, Expected::Rejected),
         (
             "/v1/decryption/operations",
             429,
@@ -135,18 +128,11 @@ fn maps_http_error_statuses_and_rejects_malformed_api_key_headers() {
             Expected::RateLimited(None),
         ),
         (
-            "/v1/ping",
-            400,
+            "/v1/decryption/operations",
+            503,
             None,
-            Expected::Protocol(ErrorCode::BootProofUnverified),
+            Expected::Unavailable,
         ),
-        (
-            "/v1/info",
-            404,
-            None,
-            Expected::Protocol(ErrorCode::DiscoveryUntrusted),
-        ),
-        ("/v1/decryption/operations", 503, None, Expected::Transport),
     ];
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -175,22 +161,24 @@ fn maps_http_error_statuses_and_rejects_malformed_api_key_headers() {
         let url = format!("http://{addr}{path}");
         let result = transport.post_with_api_key(&url, "test-key", "{}", 1024);
         match expected {
-            Expected::Protocol(code) => assert!(
-                matches!(result, Err(ClientError::Protocol(ref err)) if err.code == code),
-                "expected {code:?} for {path}, got {result:?}"
-            ),
+            Expected::Rejected => {
+                let err = result.expect_err("expected Rejected");
+                assert!(matches!(err, ClientError::Rejected), "{path}: {err:?}");
+                assert_eq!(err.to_string(), "OperationRejected");
+            }
             Expected::RateLimited(expected_secs) => {
                 let err = result.expect_err("expected RateLimited");
                 assert!(
                     matches!(err, ClientError::RateLimited { retry_after_secs } if retry_after_secs == expected_secs),
                     "expected RateLimited({expected_secs:?}) for {path}, got {err:?}"
                 );
-                assert_eq!(err.to_string(), "RateLimited");
+                assert_eq!(err.to_string(), "OperationRateLimited");
             }
-            Expected::Transport => assert!(
-                matches!(result, Err(ClientError::Transport)),
-                "expected Transport for 5xx on {path}, got {result:?}"
-            ),
+            Expected::Unavailable => {
+                let err = result.expect_err("expected Unavailable");
+                assert!(matches!(err, ClientError::Unavailable), "{path}: {err:?}");
+                assert_eq!(err.to_string(), "OperationUnavailable");
+            }
         }
     }
     server.join().unwrap();

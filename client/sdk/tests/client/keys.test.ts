@@ -1,18 +1,25 @@
-// Covers INV-13 (indexed commitment verification and deterministic per-nullifier transaction keys).
+// Covers INV-13 (shared decrypt calls, deterministic per-nullifier transaction keys, and destroy).
 
-import { NullifierKey, ShieldedAddress, ShieldedPublicKey, initializePoseidon, type Bytes32 } from "@heliuslabs/spr";
+import {
+  LocalShieldedKeys,
+  NullifierKey,
+  ShieldedAddress,
+  ShieldedPublicKey,
+  initializePoseidon,
+  type Bytes32,
+} from "@heliuslabs/spr";
 import { X25519Keypair, type Bytes31 } from "@heliuslabs/spr/keypair";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-import { decodeLowerHex, encodeLowerHex } from "../../src/wire/hex.js";
-import type { DecryptItem } from "../../src/wire/types.js";
-import { ServiceKeys, type OpenedNotes } from "../../src/client/keys.js";
+import { decodeLowerHex, encodeLowerHex } from "../../src/wire/encoding.js";
+import type { DecryptItem } from "../../src/wire/protocol.js";
+import { ServiceKeys, type OpenedUtxos } from "../../src/client/keys.js";
 
 const bytes = (fill: number, length = 32) => new Uint8Array(length).fill(fill);
 
 beforeAll(() => initializePoseidon());
 
-function opened(secret: Bytes31, items: readonly DecryptItem[]): OpenedNotes {
+function opened(secret: Bytes31, items: readonly DecryptItem[]): OpenedUtxos {
   return {
     plaintexts: items.map((item) => decodeLowerHex(item.ciphertext)),
     nullifierSecret: new Uint8Array(secret) as Bytes31,
@@ -67,13 +74,13 @@ describe("the keys of an address under the service", () => {
     expect(decrypt).toHaveBeenCalledOnce();
   });
 
-  it("shares one decrypt when a derive starts beside the notes", async () => {
+  it("shares one decrypt when a derive starts beside the UTXOs", async () => {
     const secret = bytes(5, 31) as Bytes31;
     const { address, nullifier, decrypt, keys: held } = keys(secret, vi.fn(async (items: readonly DecryptItem[]) => {
       await Promise.resolve();
       return opened(secret, items);
     }));
-    const note = {
+    const utxo = {
       ciphertext: bytes(7, 50),
       viewingPublicKey: address.viewingPublicKey,
       txViewingPublicKey: X25519Keypair.generate().publicKey(),
@@ -82,11 +89,11 @@ describe("the keys of an address under the service", () => {
       label: "transfer",
     } as const;
     const derivation = { kind: "nullifier", utxoHash: bytes(2) as Bytes32, blinding: bytes(3) as Bytes32 } as const;
-    const [nullifiers, openedNotes] = await Promise.all([
+    const [nullifiers, openedUtxos] = await Promise.all([
       held.derive([derivation]),
-      held.decrypt([note]),
+      held.decrypt([utxo]),
     ]);
-    expect(openedNotes).toEqual([bytes(7, 50)]);
+    expect(openedUtxos).toEqual([bytes(7, 50)]);
     expect(nullifiers).toEqual([nullifier.nullifier(derivation.utxoHash, derivation.blinding)]);
     expect(decrypt).toHaveBeenCalledOnce();
     expect(decrypt.mock.calls[0]?.[0]).toHaveLength(1);
@@ -94,9 +101,16 @@ describe("the keys of an address under the service", () => {
 
   it("wipes the nullifier secret and refuses further calls after destroy", async () => {
     const secret = bytes(5, 31) as Bytes31;
-    const { address, keys: held } = keys(secret);
+    const { address, decrypt, keys: held } = keys(secret);
+    const install = vi.spyOn(LocalShieldedKeys, "fromKeys");
     expect(await held.nullifierSecret()).toEqual(bytes(5, 31));
+    const local = install.mock.results[0]?.value as LocalShieldedKeys;
+    install.mockRestore();
+    // The buffer the service call returned is wiped once its key is installed.
+    expect((await decrypt.mock.results[0]?.value as OpenedUtxos).nullifierSecret).toEqual(new Uint8Array(31));
+    expect(local.withNullifierKey((key) => key.secretBytes())).toEqual(bytes(5, 31));
     held.destroy();
+    expect(() => local.withNullifierKey((key) => key.secretBytes())).toThrow("KEYPAIR_INVALID_SECRET_KEY");
     await expect(held.nullifierSecret()).rejects.toThrow("destroyed");
     await expect(held.decrypt([])).rejects.toThrow("destroyed");
     await expect(
@@ -105,5 +119,26 @@ describe("the keys of an address under the service", () => {
     await expect(
       held.transactionKeys([{ viewingPublicKey: address.viewingPublicKey, firstNullifier: bytes(1) as Bytes32 }]),
     ).rejects.toThrow("destroyed");
+  });
+
+  it("wipes a nullifier secret that arrives after destroy without installing it", async () => {
+    let arrive!: (opened: OpenedUtxos) => void;
+    const { keys: held } = keys(
+      bytes(5, 31) as Bytes31,
+      vi.fn(() => new Promise<OpenedUtxos>((resolve) => { arrive = resolve; })),
+    );
+    const install = vi.spyOn(LocalShieldedKeys, "fromKeys");
+    try {
+      const pending = expect(held.nullifierSecret()).rejects.toThrow("destroyed");
+      await vi.waitFor(() => expect(arrive).toBeDefined());
+      held.destroy();
+      const late = opened(bytes(5, 31) as Bytes31, []);
+      arrive(late);
+      await pending;
+      expect(late.nullifierSecret).toEqual(new Uint8Array(31));
+      expect(install).not.toHaveBeenCalled();
+    } finally {
+      install.mockRestore();
+    }
   });
 });

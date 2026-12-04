@@ -2,8 +2,6 @@ import js from "@eslint/js";
 import tsPlugin from "@typescript-eslint/eslint-plugin";
 import tsParser from "@typescript-eslint/parser";
 
-const TURNKEY_PROOF_SEAM = "client/sdk/src/attestation/turnkey.ts";
-
 export default [
   {
     ignores: ["**/dist/**", "**/node_modules/**"],
@@ -11,17 +9,15 @@ export default [
   js.configs.recommended,
   {
     files: [
-      "client/sdk/**/*.{ts,tsx}",
-      "examples/turnkey/**/*.{ts,tsx}",
-      "examples/typescript/**/*.{ts,tsx}",
-      "xtask/*.ts",
+      "client/sdk/**/*.ts",
+      "examples/turnkey/**/*.ts",
+      "examples/typescript/**/*.ts",
     ],
     languageOptions: {
       parser: tsParser,
       parserOptions: {
         ecmaVersion: 2022,
         sourceType: "module",
-        ecmaFeatures: { jsx: true },
       },
     },
     plugins: {
@@ -35,9 +31,9 @@ export default [
         {
           patterns: [
             {
-              group: ["@turnkey/*", "@turnkey/*/**"],
+              group: ["@turnkey/*", "@turnkey/*/**", "!@turnkey/crypto"],
               message:
-                "@turnkey/* imports are only allowed in the TVC Turnkey proof seam.",
+                "client/sdk may import only @turnkey/crypto (the attestation verifier); only examples/turnkey may import @turnkey/sdk-server.",
             },
           ],
         },
@@ -49,13 +45,7 @@ export default [
     },
   },
   {
-    files: [TURNKEY_PROOF_SEAM],
-    rules: {
-      "no-restricted-imports": "off",
-    },
-  },
-  {
-    files: ["examples/turnkey/turnkey.ts", "xtask/release-api.ts"],
+    files: ["examples/turnkey/turnkey.ts"],
     rules: {
       "no-restricted-imports": "off",
     },

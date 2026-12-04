@@ -1,0 +1,306 @@
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use qos_core::protocol::services::boot::manifest::{canonical_json_hash, ManifestV2};
+use qos_p256::P256Public;
+use serde::Deserialize;
+use spr_decryption_wire::constants::MIN_MAINNET_THRESHOLD;
+use spr_decryption_wire::encoding::encode_lower_hex;
+use spr_decryption_wire::protocol::Network;
+use spr_decryption_wire::trust::{ManifestSet, ManifestSetMember};
+
+use super::tvc::{expected_pivot_args, Descriptor};
+use crate::config::{app_config, lower_hex, ReleaseContext, SHA256_HEX_LEN};
+use crate::tools::Credentials;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TurnkeyDeployment {
+    pub(crate) id: String,
+    organization_id: String,
+    app_id: String,
+    pub(crate) qos_version: String,
+    debug_mode: bool,
+    #[serde(default)]
+    delete: bool,
+    pivot_container: Option<Pivot>,
+    manifest: Manifest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pivot {
+    container_url: String,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    manifest: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Approved {
+    pub(crate) manifest_digest: String,
+    pub(crate) executable_digest: String,
+    pub(crate) quorum_public_key: Vec<u8>,
+    pub(crate) namespace: String,
+    pub(crate) manifest_set: ManifestSet,
+    pub(crate) manifest_nonce: u32,
+    pub(crate) share_set_threshold: u32,
+    pub(crate) qos_version: String,
+    pub(crate) pivot_args: Vec<String>,
+    pub(crate) container_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeploymentSummary {
+    pub(crate) deploy_id: String,
+    pub(crate) container_url: String,
+    pub(crate) qos_version: String,
+    pub(crate) executable_digest: String,
+    pub(crate) manifest_digest: String,
+    pub(crate) manifest_nonce: u32,
+    pub(crate) pivot_args: Vec<String>,
+    pub(crate) manifest_set_threshold: u32,
+    pub(crate) manifest_set_members: Vec<String>,
+    pub(crate) share_set_threshold: u32,
+}
+
+impl Approved {
+    pub(crate) fn summary(&self, deploy_id: &str) -> DeploymentSummary {
+        DeploymentSummary {
+            deploy_id: deploy_id.to_owned(),
+            container_url: self.container_url.clone(),
+            qos_version: self.qos_version.clone(),
+            executable_digest: self.executable_digest.clone(),
+            manifest_digest: self.manifest_digest.clone(),
+            manifest_nonce: self.manifest_nonce,
+            pivot_args: self.pivot_args.clone(),
+            manifest_set_threshold: self.manifest_set.threshold,
+            manifest_set_members: self
+                .manifest_set
+                .members
+                .iter()
+                .map(|m| m.alias.clone())
+                .collect(),
+            share_set_threshold: self.share_set_threshold,
+        }
+    }
+}
+
+impl TurnkeyDeployment {
+    pub(crate) fn container_url(&self) -> Option<&str> {
+        self.pivot_container
+            .as_ref()
+            .map(|pivot| pivot.container_url.as_str())
+    }
+
+    fn decode_manifest(&self) -> Result<ManifestV2> {
+        let encoded = &self.manifest.manifest;
+        ensure!(
+            !encoded.is_empty() && encoded.len() <= 1024 * 1024,
+            "deployment has no supported manifest"
+        );
+        serde_json::from_slice(&STANDARD.decode(encoded)?).context("decode ManifestV2")
+    }
+
+    /// Strict verification against a locally constructed `Descriptor` (used by `stage` and `review`).
+    pub(crate) fn approve(
+        &self,
+        release: &ReleaseContext<'_>,
+        deploy_id: &str,
+        organization_id: &str,
+        descriptor: &Descriptor,
+        quorum_public_key: &[u8],
+    ) -> Result<Approved> {
+        let tagged_image = &descriptor.pivot_container_image_url;
+        let (_, digest) = tagged_image
+            .split_once("@sha256:")
+            .context("missing image digest")?;
+        let canonical_image = format!("{}@sha256:{digest}", release.config.image_repository);
+        let container_url = self
+            .container_url()
+            .filter(|url| *url == tagged_image || *url == canonical_image)
+            .context("deployment does not match the reviewed image digest")?
+            .to_owned();
+        let approved = self.verify_common(
+            release,
+            deploy_id,
+            organization_id,
+            &descriptor.pivot_args,
+            quorum_public_key,
+            container_url,
+        )?;
+        ensure!(
+            approved.executable_digest == descriptor.expected_pivot_digest,
+            "approved manifest does not match the locally built executable"
+        );
+        Ok(approved)
+    }
+
+    /// Verification of an existing Turnkey deployment against declarative app config without
+    /// rebuilding a Docker descriptor (used by `promote` and `trust`).
+    pub(crate) fn approve_live(
+        &self,
+        release: &ReleaseContext<'_>,
+        deploy_id: &str,
+        organization_id: &str,
+        quorum_public_key: &[u8],
+    ) -> Result<Approved> {
+        let container_url = self
+            .container_url()
+            .context("deployment has no pivot container image")?
+            .to_owned();
+        let (prefix, digest) = container_url
+            .split_once("@sha256:")
+            .context("deployment image needs an immutable SHA-256 digest")?;
+        ensure!(
+            lower_hex(digest, SHA256_HEX_LEN)
+                && (prefix == release.config.image_repository
+                    || prefix.starts_with(&format!("{}:", release.config.image_repository))),
+            "deployment image does not belong to the configured repository"
+        );
+        let manifest = self.decode_manifest()?;
+        let release_id = extract_release_id(&manifest.pivot.args)
+            .filter(|id| valid_release_id(id))
+            .context("deployment manifest is missing a valid --release-id launch argument")?;
+        let expected_args = expected_pivot_args(release, &release_id);
+        self.verify_common(
+            release,
+            deploy_id,
+            organization_id,
+            &expected_args,
+            quorum_public_key,
+            container_url,
+        )
+    }
+
+    fn verify_common(
+        &self,
+        release: &ReleaseContext<'_>,
+        deploy_id: &str,
+        organization_id: &str,
+        expected_args: &[String],
+        quorum_public_key: &[u8],
+        container_url: String,
+    ) -> Result<Approved> {
+        ensure!(
+            !self.debug_mode
+                && !self.delete
+                && self.id == deploy_id
+                && self.organization_id == organization_id
+                && self.app_id == release.app.app_id
+                && self.qos_version == release.qos_version(),
+            "deployment does not match the approved app and QOS runtime"
+        );
+        let manifest = self.decode_manifest()?;
+        ensure!(
+            manifest.pivot.args == expected_args
+                && !manifest.pivot.debug_mode
+                && manifest.pivot.env.is_empty(),
+            "measured launch arguments, environment, or debug mode differ from the declarative config"
+        );
+        if release.network == Network::Mainnet {
+            let min_threshold = u32::from(MIN_MAINNET_THRESHOLD);
+            ensure!(
+                manifest.manifest_set.threshold >= min_threshold
+                    && manifest.share_set.threshold >= min_threshold,
+                "mainnet requires threshold manifest approval and share recovery"
+            );
+        }
+        ensure!(
+            manifest.namespace.quorum_key == quorum_public_key,
+            "approved manifest does not match the configured Quorum public key"
+        );
+        Ok(Approved {
+            manifest_digest: encode_lower_hex(&canonical_json_hash(&manifest)),
+            executable_digest: encode_lower_hex(&manifest.pivot.hash),
+            quorum_public_key: quorum_public_key.to_vec(),
+            namespace: manifest.namespace.name.clone(),
+            manifest_set: ManifestSet {
+                threshold: manifest.manifest_set.threshold,
+                members: manifest
+                    .manifest_set
+                    .members
+                    .iter()
+                    .map(|member| ManifestSetMember {
+                        alias: member.alias.clone(),
+                        public_key: member.pub_key.clone(),
+                    })
+                    .collect(),
+            },
+            manifest_nonce: manifest.namespace.nonce,
+            share_set_threshold: manifest.share_set.threshold,
+            qos_version: self.qos_version.clone(),
+            pivot_args: manifest.pivot.args,
+            container_url,
+        })
+    }
+
+    /// Reads manifest summary for an existing live deployment during `review` diff printing.
+    pub(crate) fn summarize_for_diff(&self) -> Result<DeploymentSummary> {
+        let manifest = self.decode_manifest()?;
+        Ok(DeploymentSummary {
+            deploy_id: self.id.clone(),
+            container_url: self.container_url().unwrap_or("<none>").to_owned(),
+            qos_version: self.qos_version.clone(),
+            executable_digest: encode_lower_hex(&manifest.pivot.hash),
+            manifest_digest: encode_lower_hex(&canonical_json_hash(&manifest)),
+            manifest_nonce: manifest.namespace.nonce,
+            pivot_args: manifest.pivot.args,
+            manifest_set_threshold: manifest.manifest_set.threshold,
+            manifest_set_members: manifest
+                .manifest_set
+                .members
+                .into_iter()
+                .map(|m| m.alias)
+                .collect(),
+            share_set_threshold: manifest.share_set.threshold,
+        })
+    }
+}
+
+fn valid_release_id(value: &str) -> bool {
+    let valid_char = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    (2..=64).contains(&value.len())
+        && valid_char(value.as_bytes()[0])
+        && value.bytes().all(|byte| valid_char(byte) || byte == b'-')
+}
+
+fn extract_release_id(args: &[String]) -> Option<String> {
+    args.windows(2)
+        .find(|pair| pair[0] == "--release-id")
+        .map(|pair| pair[1].clone())
+}
+
+impl ReleaseContext<'_> {
+    pub(crate) fn ensure_separate_from_devnet(&self) -> Result<()> {
+        if self.network == Network::Mainnet {
+            let devnet = &self.config.networks.devnet;
+            ensure!(
+                devnet.app_id != self.app.app_id
+                    && devnet.security_domain_id != self.app.security_domain_id
+                    && app_config(Network::Devnet)?.quorum_public_key
+                        != app_config(Network::Mainnet)?.quorum_public_key,
+                "mainnet and devnet require separate apps, domains, and Quorum keys"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn quorum_public_key(&self) -> Result<Vec<u8>> {
+        let app = app_config(self.network)?;
+        P256Public::from_bytes(&app.quorum_public_key)
+            .map_err(|error| anyhow::anyhow!("invalid Turnkey app Quorum key ({error:?})"))?;
+        Ok(app.quorum_public_key)
+    }
+
+    pub(crate) fn approved_live_deployment(
+        &self,
+        deploy_id: &str,
+        credentials: &Credentials,
+    ) -> Result<Approved> {
+        let deployment: TurnkeyDeployment = credentials.get_tvc_deployment(deploy_id)?;
+        let quorum_key = self.quorum_public_key()?;
+        deployment.approve_live(self, deploy_id, &credentials.organization_id, &quorum_key)
+    }
+}

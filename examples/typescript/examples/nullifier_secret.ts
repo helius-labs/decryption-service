@@ -1,9 +1,9 @@
 import { initializePoseidon } from "@heliuslabs/spr";
 
-import { localService, owner } from "../src/lib.js";
+import { hostedService, owner } from "../src/lib.js";
 
 await initializePoseidon();
-const service = localService();
+const service = hostedService();
 const keys = await service.keys(await owner());
 try {
   const secret = await keys.nullifierSecret();

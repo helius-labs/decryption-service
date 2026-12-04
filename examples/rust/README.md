@@ -1,10 +1,9 @@
 # Rust client
 
-These programs run against the loopback enclave from `just decryption-e2e`. The [spec](../../docs/spec.md) is how the deployed service works.
+These programs run against a hosted devnet endpoint. Set `SPR_E2E_ENDPOINT` and `HELIUS_API_KEY` or `API_KEY`. The client verifies the endpoint against the devnet trust compiled into it. The [spec](../../docs/spec.md) describes how the deployed service works.
 
-`service_address` asks for the shielded address a sender pays. `open_note` opens one note. `open_batch` opens two, in order. `nullifier_secret` fetches the spend secret without opening notes. `hosted_operations` opens one note through a hosted endpoint. It needs `SPR_E2E_ENDPOINT`, `HELIUS_API_KEY` or `API_KEY`, and `SPR_E2E_RELEASE_PIN`.
+`service_address` asks for the shielded address a sender pays. `open_utxo` opens one UTXO. `open_batch` opens two, in order. `nullifier_secret` fetches the spend secret without opening UTXOs.
 
 ```sh
-just decryption-e2e
-cargo run -p decryption-service-rust-example --example open_note
+cargo run -p decryption-service-rust-example --example open_utxo
 ```

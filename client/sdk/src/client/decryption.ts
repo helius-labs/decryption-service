@@ -2,82 +2,56 @@ import { ShieldedAddress, ShieldedPublicKey, type Bytes32 } from "@heliuslabs/sp
 import { X25519PublicKey, type Bytes31 } from "@heliuslabs/spr/keypair";
 import { getAddressEncoder, type Address, type MessagePartialSigner } from "@solana/kit";
 
-import type { BootProofResolver, EnclaveBackend } from "../connection/backend.js";
-import type { DecryptionServiceTransport } from "../connection/http.js";
-import { createPolicyStore, defaultPolicyUrl, requireHttpsPolicyUrl } from "../connection/policy.js";
-import { requestScope, type DecryptionServiceRequestOptions } from "../connection/request.js";
-import { createDecryptionServiceSession, type DecryptionServiceSession } from "../connection/session.js";
+import {
+  requestScope,
+  type DecryptionServiceRequestOptions,
+  type DecryptionServiceTransport,
+} from "../connection/http.js";
+import { createAttestedSession, type DecryptionServiceSession } from "../connection/session.js";
 import {
   NULLIFIER_SECRET_LEN,
   SHA256_LEN,
   X25519_PUBLIC_KEY_LEN,
 } from "../wire/constants.js";
+import { decodeLowerHex, encodeLowerHex, requireHex } from "../wire/encoding.js";
+import { DecryptionServiceError } from "../wire/error.js";
 import {
   acceptViewGrantWindow,
+  requireNetwork,
   viewGrantDigest,
   viewGrantMessage,
   viewGrantWire,
+  type DecryptItem,
+  type Network,
   type ViewGrant,
-} from "../wire/decryption.js";
-import { DecryptionServiceError, DecryptionServiceHttpError } from "../wire/error.js";
-import { requireHex, decodeLowerHex, encodeLowerHex } from "../wire/hex.js";
-import { requireNetwork } from "../wire/network.js";
-import { connectionTrust, type ReleaseTrust } from "../wire/releases.js";
-import type { DecryptItem, Network } from "../wire/types.js";
-import { batched, checkHexList } from "./items.js";
+} from "../wire/protocol.js";
+import { trustFor, type NetworkTrust } from "../wire/trust.js";
 import {
   executeServiceCall,
   signOffchainMessage,
-  validateGrantForTarget,
+  validateGrant,
   validateGrantIdentity,
-  type ServiceCall,
-  type ServiceCallResult,
 } from "./exchange.js";
-import { ServiceKeys, type DecryptionServiceKeys } from "./keys.js";
+import {
+  batched,
+  checkHexList,
+  ServiceKeys,
+  type DecryptionServiceKeys,
+  type OpenedUtxos,
+} from "./keys.js";
+
 const addressEncoder = getAddressEncoder();
 
-type ServiceOptions = {
+/** Posts `/v1/decryption/operations`. Every reply carries that replica's Boot Proof. */
+export type DecryptionServiceConfig = {
   readonly network: Network;
   readonly endpoint: URL;
-  /** Mainnet uses only the policy from an override. The SDK pins its own trust anchors. */
-  readonly release?: ReleaseTrust;
-  /**
-   * Static HTTPS URL serving a `SignedReleasePolicy` JSON document (e.g. CloudFront/R2).
-   * On `mainnet`, defaults to `defaultPolicyUrl("mainnet")` when `release` is omitted; pass
-   * `null` to disable CDN fetching and rely solely on the bundled/supplied release.
-   * On `devnet`, defaults to `undefined` (uses the bundled/supplied release statically)
-   * because `--devnet-sign` mints a one-time authority key per pin; pass
-   * `defaultPolicyUrl("devnet")` explicitly when using a persistent devnet authority.
-   * Never receives `x-api-key`, rejects redirects, and caps responses at 64 KiB.
-   */
-  readonly policyUrl?: URL | null;
-  /** Optional CDN policy cache TTL in milliseconds (default 5 minutes). */
-  readonly policyCacheTtlMs?: number;
-  /** Optional cooldown in milliseconds between reactive refreshes on Boot Proof mismatch (default 10s). */
-  readonly policyRefreshCooldownMs?: number;
-  /** Verifier clock override for development. Mainnet uses the system clock. */
-  readonly nowMs?: () => bigint;
-  readonly transport?: DecryptionServiceTransport;
-  readonly requestTimeoutMs?: number;
-};
-
-/** Posts `/v1/decryption/operations`. The reply includes the Boot Proof. */
-export type DecryptionServiceConfig = ServiceOptions & {
   /** Sent as `x-api-key`. */
   readonly apiKey: string;
-  readonly resolveBootProof?: undefined;
-};
-
-/** Dials the enclave URL and fetches each Boot Proof. */
-export type EnclaveDecryptionServiceConfig = ServiceOptions & {
-  readonly resolveBootProof: BootProofResolver;
-  readonly apiKey?: undefined;
-};
-
-/** Plaintexts in item order, plus the address's nullifier secret. The caller owns `nullifierSecret` and wipes it. */
-type DecryptedNotes = {
-  readonly plaintexts: readonly Uint8Array[];
-  readonly nullifierSecret: Bytes31;
+  /** Replaces the trust this package pins for `network`, for tests and custom deployments. */
+  readonly trust?: NetworkTrust;
+  readonly transport?: DecryptionServiceTransport;
+  readonly requestTimeoutMs?: number;
 };
 
 export type DecryptionService = {
@@ -94,14 +68,12 @@ export type DecryptionService = {
   ): Promise<DecryptionServiceKeys>;
 };
 
-/** The owner signs a 30-minute view grant for `grantee` on this Quorum key. */
+/** The owner signs a view grant of at most 30 minutes for `grantee` on `network`. */
 export async function signViewGrant(
   owner: MessagePartialSigner,
   input: {
     readonly grantee: Address;
     readonly network: Network;
-    readonly quorumKeyId: string;
-    readonly quorumKeyEpoch: bigint;
     readonly notBeforeMs: bigint;
     readonly expiryMs: bigint;
   },
@@ -142,21 +114,12 @@ export function decryptionServiceFromSession(
     }
   }
 
-  async function call<T extends ServiceCall>(
-    operation: T,
-    signal: AbortSignal,
-  ): Promise<ServiceCallResult<T>> {
-    const context = await session.context(signal);
-    try {
-      return await executeServiceCall(context, operation, signal);
-    } catch (error) {
-      if (error instanceof DecryptionServiceHttpError) session.forget(context);
-      throw error;
-    }
-  }
-
   async function address(owner: Address, signal: AbortSignal): Promise<ShieldedAddress> {
-    const keys = await call({ type: "PublicKeys", address: owner }, signal);
+    const keys = await executeServiceCall(
+      session,
+      { type: "PublicKeys", address: owner },
+      signal,
+    );
     return ShieldedAddress.fromPublicKeys(
       ShieldedPublicKey.fromEd25519(new Uint8Array(addressEncoder.encode(owner)) as Bytes32),
       requireHex(keys.nullifier_public_key, SHA256_LEN) as Bytes32,
@@ -169,16 +132,20 @@ export function decryptionServiceFromSession(
     items: readonly DecryptItem[],
     signal: AbortSignal,
     grant: ViewGrant | undefined,
-  ): Promise<DecryptedNotes> {
+  ): Promise<OpenedUtxos> {
     let secret: Bytes31 | undefined;
     try {
       const take = async (batch: readonly DecryptItem[]): Promise<readonly Uint8Array[]> => {
-        const result = await call({
-          type: "Decrypt",
-          owner: signer,
-          items: batch,
-          ...(grant === undefined ? {} : { grant }),
-        }, signal);
+        const result = await executeServiceCall(
+          session,
+          {
+            type: "Decrypt",
+            owner: signer,
+            items: batch,
+            ...(grant === undefined ? {} : { grant }),
+          },
+          signal,
+        );
         checkHexList(result.plaintexts, batch.length);
         const next = requireHex(result.nullifier_secret, NULLIFIER_SECRET_LEN) as Bytes31;
         secret?.fill(0);
@@ -186,7 +153,7 @@ export function decryptionServiceFromSession(
         return result.plaintexts.map((plaintext) => decodeLowerHex(plaintext));
       };
       const plaintexts = items.length === 0 ? await take([]) : await batched(items, take);
-      if (secret === undefined) throw new DecryptionServiceError("ReleaseBindingMismatch");
+      if (secret === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
       const nullifierSecret = secret;
       secret = undefined;
       return { plaintexts, nullifierSecret };
@@ -205,32 +172,25 @@ export function decryptionServiceFromSession(
         let owner: Address = signer.address;
         if (grant !== undefined) {
           owner = validateGrantIdentity(grant, signer.address);
-          const context = await session.context(signal);
-          validateGrantForTarget(grant, signer.address, context.target, context.nowMs());
+          validateGrant(grant, signer.address, session.trust);
         }
         const shielded = await address(owner, signal);
         return new ServiceKeys(shielded, (items, context) =>
-          withinRequest(context, (batchSignal) => decryptItems(signer, items, batchSignal, grant)));
+          withinRequest(context, (batchSignal) => decryptItems(signer, items, batchSignal, grant)),
+        );
       });
     },
   };
 }
 
 /**
- * `keys` and `decrypt` against `config.endpoint`. The request names the Quorum
- * key in the signed pin. With `apiKey`, each call posts `/v1/decryption/operations`
- * and checks that reply's Boot Proof together with its App Proof. With
- * `resolveBootProof`, the client dials the enclave and fetches each proof.
+ * `keys` and `decrypt` against `config.endpoint`. Each request names the Quorum
+ * key in the pinned trust, posts `POST /v1/decryption/operations`, and checks that
+ * reply's Boot Proof together with its App Proof before opening the result.
  */
 export function createDecryptionService(
-  config: DecryptionServiceConfig | EnclaveDecryptionServiceConfig,
+  config: DecryptionServiceConfig,
 ): DecryptionService {
-  if (config.resolveBootProof !== undefined) {
-    return createClient(config, {
-      endpoint: config.endpoint,
-      resolveBootProof: config.resolveBootProof,
-    });
-  }
   const endpoint = new URL(config.endpoint);
   if (
     endpoint.protocol !== "https:" ||
@@ -243,50 +203,13 @@ export function createDecryptionService(
   ) {
     throw new DecryptionServiceError("InvalidServiceConfig");
   }
-  return createClient(config, { endpoint, apiKey: config.apiKey });
-}
-
-export function resolvePolicyUrl(
-  network: Network,
-  release: ReleaseTrust | undefined,
-  policyUrl: URL | null | undefined,
-): URL | undefined {
-  if (policyUrl === null) return undefined;
-  if (policyUrl !== undefined) return requireHttpsPolicyUrl(policyUrl);
-  return network === "mainnet" && release === undefined ? defaultPolicyUrl("mainnet") : undefined;
-}
-
-function createClient(
-  config: ServiceOptions,
-  backend: EnclaveBackend,
-): DecryptionService {
-  const network = requireNetwork(config.network);
-  const { nowMs, transport, requestTimeoutMs } = config;
-  const policyUrl = resolvePolicyUrl(network, config.release, config.policyUrl);
-  const trust = connectionTrust(network, config.release, policyUrl !== undefined);
-  const effectiveNowMs = network === "devnet" && nowMs !== undefined ? nowMs : undefined;
-  const policyStore = createPolicyStore({
-    network,
-    initialPolicy: trust.initialPolicy,
-    releaseAuthorities: trust.releaseAuthorities,
-    mainnetTrust: trust.mainnetTrust,
-    requireMainnetTrust: true,
-    ...(policyUrl ? { policyUrl } : {}),
-    ...(config.policyCacheTtlMs !== undefined ? { cacheTtlMs: config.policyCacheTtlMs } : {}),
-    ...(config.policyRefreshCooldownMs !== undefined
-      ? { refreshCooldownMs: config.policyRefreshCooldownMs }
-      : {}),
-    ...(transport === undefined ? {} : { transport }),
-    ...(effectiveNowMs === undefined ? {} : { nowMs: effectiveNowMs }),
-  });
   return decryptionServiceFromSession(
-    createDecryptionServiceSession({
-      network,
-      backend,
-      policyStore,
-      ...(effectiveNowMs === undefined ? {} : { nowMs: effectiveNowMs }),
-      ...(transport === undefined ? {} : { transport }),
+    createAttestedSession({
+      endpoint,
+      apiKey: config.apiKey,
+      trust: trustFor(requireNetwork(config.network), config.trust),
+      ...(config.transport === undefined ? {} : { transport: config.transport }),
     }),
-    requestTimeoutMs,
+    config.requestTimeoutMs,
   );
 }

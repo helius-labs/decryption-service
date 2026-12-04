@@ -2,21 +2,18 @@
 
 import { describe, expect, it } from "vitest";
 
-import { encodeLowerHex } from "../../src/wire/hex.js";
+import { encodeLowerHex } from "../../src/wire/encoding.js";
 import {
   acceptViewGrantWindow,
   decryptMessage,
   MAX_VIEW_GRANT_MS,
   serviceRequestDigest,
   type ServiceRequest,
-} from "../../src/wire/decryption.js";
+} from "../../src/wire/protocol.js";
 
 // The same request and vectors as `wire/tests/unit/decryption_request_binding.rs`.
 const request: ServiceRequest = {
   version: 1,
-  request_id: "01".repeat(32),
-  quorum_key_id: "quorum",
-  quorum_key_epoch: "1",
   client_response_public_key: "04".repeat(65),
   operation: {
     type: "Decrypt",
@@ -28,11 +25,10 @@ const request: ServiceRequest = {
       salt: "00".repeat(16),
       slot_index: "0",
       label: "Transfer",
-      kdf: "HkdfSha256Ctr",
     }],
   },
 };
-const DIGEST = "faf444007002b7bd31641484f9b07ebc4447d7f78e9e6c5a2f8e5f4f5a033225";
+const DIGEST = "1e2ed50c7764cae581de096e4d2a605a8cadf63a2989c07190cb6ec3be235da4";
 const MESSAGE =
   "ff736f6c616e61206f6666636861696e005be1ef179167714826436f2f8f69579bd2bd3f7b3ad3cf18e4a0b6a1a0700e27000107070707070707070707070707070707070707070707070707070707070707076b00545350502f64656372797074696f6e2d736572766963652f646563727970742f76312f6d61696e6e65742f30393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039";
 
@@ -53,8 +49,6 @@ describe("the decryption service's request", () => {
       owner: "owner",
       grantee: "grantee",
       network: "devnet" as const,
-      quorum_key_id: "quorum",
-      quorum_key_epoch: "1",
       not_before_ms: "1000",
       expiry_ms: "2000",
       signature: "ab".repeat(64),
@@ -72,8 +66,10 @@ describe("the decryption service's request", () => {
     expect(() => acceptViewGrantWindow(now, now + MAX_VIEW_GRANT_MS + 1n, now)).toThrow(/ExpiredRequest/);
   });
 
-  it("binds the Quorum key and rejects invalid Unicode before hashing", () => {
-    expect(encodeLowerHex(serviceRequestDigest({ ...request, quorum_key_id: "quorum-2" }))).not.toBe(DIGEST);
-    expect(() => serviceRequestDigest({ ...request, quorum_key_id: "\ud800" })).toThrow("InvalidCanonicalJson");
+  it("binds the response key and rejects invalid Unicode before hashing", () => {
+    const other = { ...request, client_response_public_key: "05".repeat(65) };
+    expect(encodeLowerHex(serviceRequestDigest(other))).not.toBe(DIGEST);
+    const lone = { ...request, operation: { ...request.operation, signer: "\ud800" } };
+    expect(() => serviceRequestDigest(lone)).toThrow("InvalidCanonicalJson");
   });
 });

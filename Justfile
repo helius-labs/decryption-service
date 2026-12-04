@@ -1,5 +1,4 @@
 set dotenv-load
-set positional-arguments
 
 pnpm := "npx --yes pnpm@9.15.0"
 
@@ -21,6 +20,18 @@ lint:
 test:
     cargo test --workspace --all-targets --all-features --locked
 
+# Fails if a production `src/` directory holds test code. The only `#[cfg(test)]` allowed there
+# is the hook that mounts a file from the crate's `tests/` directory.
+test-isolation:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    src=(wire/src decryption-service/src client/rust/src xtask/src client/sdk/src)
+    bad="$(git grep --untracked -n -E '#\[(tokio::)?test|(^|[^.A-Za-z0-9_])(describe|it|test)\(' -- "${src[@]}" || true)"
+    bad+="$(git ls-files -co --exclude-standard -- "${src[@]}" | grep -E '\.(test|spec)\.ts$' || true)"
+    bad+="$(git grep --untracked -n -A1 -E 'cfg\((any\()?test' -- "${src[@]}" \
+      | grep -v -E 'cfg\(test\)\]$|#\[path = "(\.\./)+tests/|^--$' || true)"
+    if [ -n "$bad" ]; then echo "test code in src/:"; echo "$bad"; exit 1; fi
+
 # Times one transfer, one indexer page, and one max-size Quorum envelope. Not part of `just ci`.
 bench:
     cargo bench -p spr-decryption-service --bench decrypt --features bench
@@ -34,12 +45,8 @@ setup:
 build-ts:
     {{pnpm}} build:ts
 
-# Send, claim and sweep on a fresh localnet. See tests/README.md.
-headless-e2e port_offset="200": setup build-ts
-    bash tests/localnet.sh "$1" bash tests/with-local-decryption.sh {{pnpm}} --filter decryption-service-typescript-client-example example
-
-ci: fmt-check lint test setup
-    bash tests/with-local-decryption.sh bash -c '{{pnpm}} ci:ts && cargo test -p spr-decryption-client --features local-dev --test loopback --locked -- --nocapture'
+ci: fmt-check test-isolation lint test setup
+    {{pnpm}} ci:ts
 
 image *args:
     docker build --platform linux/amd64 --provenance=false --sbom=false -f decryption-service/Dockerfile {{args}} .
@@ -55,6 +62,3 @@ image-reproducible:
     echo "build 1: $h1"
     echo "build 2: $h2"
     test "$h1" = "$h2"
-
-decryption-e2e: setup build-ts
-    bash tests/with-local-decryption.sh bash -c '{{pnpm}} --filter @heliuslabs/spr-decryption-service exec vitest run tests/client/loopback.test.ts && {{pnpm}} --filter decryption-service-typescript-client-example test && for example in service_address open_note open_batch nullifier_secret; do {{pnpm}} --filter decryption-service-typescript-sdk-example example examples/$example.ts && cargo run -p decryption-service-rust-example --locked --quiet --example $example; done && cargo test -p spr-decryption-client --features local-dev --test loopback --locked -- --nocapture'

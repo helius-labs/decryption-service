@@ -1,28 +1,29 @@
 //! Enclave App Proof low-S normalization and response size ceiling tests (INV-07, INV-08).
 
-use p256::ecdsa::Signature;
 use qos_p256::encrypt::P256EncryptPublic;
 use qos_p256::P256Pair;
 use spr_decryption_wire::constants::{API_VERSION, MAX_ENCRYPTED_RESPONSE_BYTES};
-use spr_decryption_wire::decryption_service::{ServiceRequest, ServiceResult};
+use spr_decryption_wire::crypto::verify_p256_message;
+use spr_decryption_wire::error::ErrorCode;
+use spr_decryption_wire::protocol::{ServiceRequest, ServiceResult};
 use zeroize::Zeroizing;
 
-use crate::request::{respond, sign_ephemeral_low_s, Failure};
+use crate::error::OperationError;
+use crate::ops::envelope::{seal_response, sign_ephemeral_low_s};
 
 #[test]
 fn qos_signatures_are_normalized_to_low_s_for_the_wire() {
     let message = b"spr tvc low-s interop";
     for seed_byte in 0u8..=u8::MAX {
         let pair = P256Pair::from_master_seed(&Zeroizing::new([seed_byte; 32])).unwrap();
+        let signing_sec1 = pair.public_key().signing_public_key_bytes();
         let raw = pair.sign(message).unwrap();
-        let raw = Signature::from_slice(&raw).unwrap();
-        if raw.normalize_s() != raw {
+        if verify_p256_message(&signing_sec1, message, &raw)
+            .is_err_and(|error| error.code == ErrorCode::HighSSignature)
+        {
             let normalized = sign_ephemeral_low_s(&pair, message).unwrap();
-            let normalized = Signature::from_slice(&normalized).unwrap();
-            assert_eq!(normalized.normalize_s(), normalized);
-            pair.public_key()
-                .verify(message, &normalized.to_bytes())
-                .unwrap();
+            verify_p256_message(&signing_sec1, message, &normalized).unwrap();
+            pair.public_key().verify(message, &normalized).unwrap();
             return;
         }
     }
@@ -31,14 +32,11 @@ fn qos_signatures_are_normalized_to_low_s_for_the_wire() {
 
 #[test]
 fn an_encrypted_result_must_fit_the_response_ceiling() {
-    use spr_decryption_wire::decryption_service::{DecryptedOutputs, ServiceOperation};
+    use spr_decryption_wire::protocol::{DecryptedOutputs, ServiceOperation};
 
     let pair = P256Pair::generate().unwrap();
     let request = ServiceRequest {
         version: API_VERSION,
-        request_id: [1; 32],
-        quorum_key_id: "quorum".into(),
-        quorum_key_epoch: 1,
         client_response_public_key: Vec::new(),
         operation: ServiceOperation::Decrypt {
             signer: "unused".into(),
@@ -53,7 +51,7 @@ fn an_encrypted_result_must_fit_the_response_ceiling() {
         plaintexts: vec![vec![0; MAX_ENCRYPTED_RESPONSE_BYTES as usize / 2]],
     });
     assert_eq!(
-        respond(&pair, &request, [0; 32], &response_key, &oversized).unwrap_err(),
-        Failure::Unavailable,
+        seal_response(&pair, 0, &request, [0; 32], &response_key, &oversized).unwrap_err(),
+        OperationError::Unavailable,
     );
 }

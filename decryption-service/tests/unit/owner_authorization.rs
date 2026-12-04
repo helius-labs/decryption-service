@@ -49,7 +49,9 @@ fn a_decrypt_needs_the_owner_signature_over_this_request_and_network() {
         ("cipher label", |request| {
             request_items(request)[0].label = DecryptLabel::RingDeposit
         }),
-        ("request id", |request| request.request_id[0] ^= 1),
+        ("response key", |request| {
+            request.client_response_public_key[1] ^= 1
+        }),
     ];
     let digest = service_request_digest(&valid).unwrap();
     for (field, edit) in edits {
@@ -62,7 +64,7 @@ fn a_decrypt_needs_the_owner_signature_over_this_request_and_network() {
         );
         assert_eq!(
             encrypted_response(&service, &request).unwrap_err(),
-            Failure::Invalid,
+            OperationError::Invalid,
             "{field}",
         );
     }
@@ -131,11 +133,22 @@ fn only_an_address_a_key_can_sign_for_has_service_keys() {
         .find(|bytes| ed25519_dalek::VerifyingKey::from_bytes(bytes).is_err())
         .expect("an off-curve address");
     // The identity point, of order one.
-    let mut small_order = [0u8; 32];
-    small_order[0] = 1;
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    // The point (0, -1), of order two: y = p - 1.
+    let mut order_two = [0xff; 32];
+    order_two[0] = 0xec;
+    order_two[31] = 0x7f;
+    // A point with y = 0, of order four.
+    let order_four = [0u8; 32];
+    for small_order in [identity, order_two, order_four] {
+        assert!(ed25519_dalek::VerifyingKey::from_bytes(&small_order).is_ok());
+    }
     for address in [
-        Pubkey::new_from_array(off_curve).to_string(),
-        Pubkey::new_from_array(small_order).to_string(),
+        bs58::encode(off_curve).into_string(),
+        bs58::encode(identity).into_string(),
+        bs58::encode(order_two).into_string(),
+        bs58::encode(order_four).into_string(),
         "not base58!".to_owned(),
     ] {
         for operation in [

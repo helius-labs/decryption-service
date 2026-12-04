@@ -1,9 +1,9 @@
-// Covers INV-07 (pre-signing batch splitting, order preservation, incomplete result refusal).
+// Covers INV-07 (pre-signing batch splitting and order preservation).
 
 import { expect, it, vi } from "vitest";
 
 import { DecryptionServiceError } from "../../src/wire/error.js";
-import { batched } from "../../src/client/items.js";
+import { batched } from "../../src/client/keys.js";
 
 it("sends a full indexer page as one batch and preserves the result order", async () => {
   const items = Array.from({ length: 1000 }, (_, i) => i);
@@ -27,9 +27,8 @@ it("splits only on the pre-signing byte limit and stops on any other refusal", a
   expect(refuse).toHaveBeenCalledTimes(1);
 });
 
-it("refuses incomplete results and does not send an empty batch", async () => {
+it("does not send an empty batch", async () => {
   const call = vi.fn(async () => []);
   expect(await batched([], call)).toEqual([]);
   expect(call).not.toHaveBeenCalled();
-  await expect(batched([1], call)).rejects.toThrow("BatchMismatch");
 });

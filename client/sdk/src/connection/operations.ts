@@ -1,217 +1,233 @@
-import { parseQosP256Public, qosDecrypt, qosEncrypt } from "../crypto/qos.js";
 import { verifyP256Message } from "../crypto/p256.js";
-import { SERVICE_PROOF_TYPE } from "../wire/decryption.js";
-import { resultDigest } from "../wire/digest.js";
-import { DecryptionServiceError } from "../wire/error.js";
-import { bytesEqual, encodeLowerHex, requireHex } from "../wire/hex.js";
-import { canonicalizeJsonValue, isRfc8785 } from "../wire/jcs.js";
-import { assertExactObjectKeys, parseStrictJson } from "../wire/json.js";
-import { API_VERSION, QOS_ENVELOPE_OVERHEAD, QOS_P256_PUBLIC_LEN,
-  RAW_P256_SIGNATURE_LEN, SHA256_LEN, TVC_APP_PROOF_KEYS, TVC_APP_PROOF_SCHEME,
+import { parseQosP256Public, qosDecrypt, qosEncrypt } from "../crypto/qos.js";
+import { parseBootProof, type AppProofWire, type BootProofWire } from "../attestation/boot-proof.js";
+import {
+  MAX_ENCRYPTED_REQUEST_BYTES,
+  MAX_ENCRYPTED_RESPONSE_BYTES,
+  QOS_ENVELOPE_OVERHEAD,
+  QOS_P256_PUBLIC_LEN,
+  TVC_APP_PROOF_KEYS,
+  TVC_APP_PROOF_SCHEME,
 } from "../wire/constants.js";
-import type { OperationKind } from "../wire/types.js";
-import type { TurnkeyAppProofWire, TurnkeyBootProofWire } from "../attestation/turnkey.js";
-import { sendOperation, type EncryptedRequestWire } from "./backend.js";
-import type { ConnectedTvcRuntime, ServiceTarget } from "./connect.js";
-import { awaitWithSignal } from "./request.js";
+import {
+  assertExactObjectKeys,
+  canonicalizeJsonValue,
+  decodeDecimalU64,
+  decodeLowerHex,
+  encodeLowerHex,
+  parseCanonicalJson,
+  parseStrictJson,
+  requireHex,
+} from "../wire/encoding.js";
+import { DecryptionServiceError } from "../wire/error.js";
+import {
+  resultDigest,
+  SERVICE_PROOF_TYPE,
+  type OperationKind,
+} from "../wire/protocol.js";
+import {
+  awaitWithSignal,
+  endpointUrl,
+  fetchWithSignal,
+  httpError,
+  readBoundedText,
+  type DecryptionServiceTransport,
+} from "./http.js";
+import type { DecryptionServiceSession } from "./session.js";
 
 const te = new TextEncoder();
 const td = new TextDecoder("utf-8", { fatal: true });
+const MAX_BOOT_PROOF_BYTES = 512 * 1024;
+
 const ENCRYPTED_RESPONSE_KEYS = [
-  "version",
-  "request_id",
   "encrypted_result",
   "tvc_app_proof",
 ] as const;
 /** Room for the JSON envelope and App Proof around the hex ciphertext. */
-const RESPONSE_ENVELOPE_SLACK = 65_536n;
+const RESPONSE_ENVELOPE_SLACK = 65_536;
 
 const OPERATION_PROOF_KEYS = [
   "type",
-  "version",
-  "request_id",
   "request_digest",
   "result_digest",
   "operation",
+  "timestampMs",
 ] as const;
 
+type EncryptedRequestWire = {
+  readonly ciphertext: string;
+};
+
 type EncryptedResponse = {
-  version: number;
-  request_id: string;
   encrypted_result: string;
-  tvc_app_proof: {
-    scheme: string;
-    public_key: string;
-    proof_payload: string;
-    signature: string;
-  };
+  tvc_app_proof: AppProofWire;
 };
 
 type OperationProofPayload = {
   type: string;
-  version: number;
-  request_id: string;
   request_digest: string;
   result_digest: string;
   operation: OperationKind;
+  /** The replica's Boot Proof attestation time. Required by Turnkey's verifier; not otherwise used. */
+  timestampMs: string;
 };
-
-export function requireCurrentReleasePolicy(
-  window: {
-    readonly releasePolicyValidFromMs: bigint;
-    readonly releasePolicyExpiresAtMs: bigint;
-  },
-  nowMs: bigint,
-): void {
-  if (nowMs < window.releasePolicyValidFromMs || nowMs > window.releasePolicyExpiresAtMs) {
-    throw new DecryptionServiceError("ExpiredRequest");
-  }
-}
 
 /** One request, complete and signed, and what its answer must prove. */
 export type Exchange = {
-  readonly request: Readonly<{ request_id: string }>;
+  readonly request: object;
+  /** Covers the fresh response key, so it identifies this request among all others. */
   readonly requestDigest: Uint8Array;
   /** The secret half of the request's `client_response_public_key`. */
   readonly responseSecret: Uint8Array;
   readonly operation: OperationKind;
 };
 
-function encryptedRequest(
-  target: ServiceTarget,
-  ciphertext: string,
-): EncryptedRequestWire {
-  return {
-    version: API_VERSION,
-    quorum_key_id: target.quorumKeyId,
-    quorum_key_epoch: target.quorumKeyEpoch,
-    ciphertext,
-  };
+function operationHttpErrorCode(status: number): string {
+  if (status === 429) return "OperationRateLimited";
+  if (status >= 500) return "OperationUnavailable";
+  return "OperationRejected";
 }
 
-/** The size of the request the enclave receives, including anything the backend adds. */
-function enclaveRequestBytes(request: EncryptedRequestWire): number {
-  return te.encode(canonicalizeJsonValue(request)).length;
+/** Posts one encrypted operation to `POST /v1/decryption/operations`. */
+export async function sendOperation(
+  target: {
+    readonly endpoint: URL;
+    readonly apiKey: string;
+  },
+  body: string,
+  transport: DecryptionServiceTransport,
+  maxAnswerBytes: number,
+  signal?: AbortSignal,
+): Promise<{ response: EncryptedResponse; bootProof: BootProofWire }> {
+  const response = await fetchWithSignal(
+    transport,
+    endpointUrl(target.endpoint, "/v1/decryption/operations"),
+    {
+      method: "POST",
+      redirect: "error",
+      headers: { "content-type": "application/json", "x-api-key": target.apiKey },
+      body,
+    },
+    signal,
+  );
+  if (!response.ok) {
+    throw httpError(response, operationHttpErrorCode(response.status));
+  }
+  const text = await readBoundedText(response, maxAnswerBytes + MAX_BOOT_PROOF_BYTES, signal);
+  const answer = parseStrictJson<{ response?: unknown; bootProof?: unknown }>(text);
+  assertExactObjectKeys(
+    answer,
+    answer?.bootProof === undefined ? ["response"] : ["response", "bootProof"],
+    "InvalidCanonicalJson",
+  );
+  const bootProof = parseBootProof(answer.bootProof);
+  assertExactObjectKeys(answer.response, ENCRYPTED_RESPONSE_KEYS, "InvalidCanonicalJson");
+  return { response: answer.response as EncryptedResponse, bootProof };
 }
 
-/** The advertised request ceiling covers the entire UTF-8 HTTP body. */
-function checkRequestSize(target: ServiceTarget, bytes: number): void {
-  if (BigInt(bytes) > target.maxEncryptedRequestBytes) {
+function encryptedRequest(ciphertext: string): EncryptedRequestWire {
+  return { ciphertext };
+}
+
+function checkRequestSize(bytes: number): void {
+  if (bytes > MAX_ENCRYPTED_REQUEST_BYTES) {
     throw new DecryptionServiceError("RequestTooLarge");
   }
 }
 
 /**
- * Refuses a request too large to send before anyone signs it, so a caller can
- * split the batch. `signed` is the request with its signature at full width.
+ * Refuses a request whose canonical inner byte length would exceed the encrypted
+ * HTTP request ceiling, before anyone signs it, so a caller can split the batch.
  */
-export function checkSignedRequestSize(
-  context: ConnectedTvcRuntime,
-  signed: object,
-): void {
-  const ciphertextBytes =
-    te.encode(canonicalizeJsonValue(signed)).length + QOS_ENVELOPE_OVERHEAD;
-  checkRequestSize(
-    context.target,
-    enclaveRequestBytes(encryptedRequest(context.target, "")) + 2 * ciphertextBytes,
-  );
-}
-
-function asAppProof(proof: EncryptedResponse["tvc_app_proof"]): TurnkeyAppProofWire {
-  return {
-    scheme: TVC_APP_PROOF_SCHEME,
-    publicKey: proof.public_key,
-    proofPayload: proof.proof_payload,
-    signature: proof.signature,
-  };
+export function checkSignedRequestByteSize(signedInnerBytes: number): void {
+  const wrapperBytes = te.encode(canonicalizeJsonValue(encryptedRequest(""))).length;
+  checkRequestSize(wrapperBytes + 2 * (signedInnerBytes + QOS_ENVELOPE_OVERHEAD));
 }
 
 async function verifyOperationProof(
-  context: ConnectedTvcRuntime,
+  session: DecryptionServiceSession,
   exchange: Exchange,
   response: EncryptedResponse,
   encryptedResult: Uint8Array,
+  bootProof: BootProofWire,
   signal?: AbortSignal,
-  bootProof?: TurnkeyBootProofWire,
 ): Promise<void> {
   assertExactObjectKeys(response.tvc_app_proof, TVC_APP_PROOF_KEYS, "InvalidCanonicalJson");
   const proof = response.tvc_app_proof;
-  if (proof.scheme !== TVC_APP_PROOF_SCHEME || !isRfc8785(proof.proof_payload)) {
+  if (proof.scheme !== TVC_APP_PROOF_SCHEME) {
     throw new DecryptionServiceError("TurnkeyEvidenceInvalid");
   }
   const proofPublic = parseQosP256Public(requireHex(proof.public_key, QOS_P256_PUBLIC_LEN));
-  verifyP256Message(
-    proofPublic.signing,
-    te.encode(proof.proof_payload),
-    requireHex(proof.signature, RAW_P256_SIGNATURE_LEN),
-  );
-  const verified = bootProof === undefined
-    ? context.trustVerifier.verifyOperationAppProof(asAppProof(proof), signal)
-    : context.trustVerifier.verifyOperationAppProof(asAppProof(proof), signal, bootProof);
-  await awaitWithSignal(verified, signal);
-  const payload = parseStrictJson<OperationProofPayload>(
-    proof.proof_payload,
-    OPERATION_PROOF_KEYS,
-  );
+  verifyP256Message(proofPublic.signing, te.encode(proof.proof_payload), decodeLowerHex(proof.signature));
+  let payload: OperationProofPayload;
+  try {
+    payload = parseCanonicalJson<OperationProofPayload>(proof.proof_payload);
+  } catch (error) {
+    if (error instanceof DecryptionServiceError && error.code === "InvalidCanonicalJson") {
+      throw new DecryptionServiceError("TurnkeyEvidenceInvalid");
+    }
+    throw error;
+  }
+  assertExactObjectKeys(payload, OPERATION_PROOF_KEYS, "TurnkeyEvidenceInvalid");
+  try {
+    decodeDecimalU64(payload.timestampMs);
+  } catch {
+    throw new DecryptionServiceError("TurnkeyEvidenceInvalid");
+  }
+  await awaitWithSignal(session.verifyReplyTrust(proof, bootProof, signal), signal);
   if (
     payload.type !== SERVICE_PROOF_TYPE ||
-    payload.version !== API_VERSION ||
-    payload.request_id !== exchange.request.request_id ||
     payload.request_digest !== encodeLowerHex(exchange.requestDigest) ||
     payload.result_digest !== encodeLowerHex(resultDigest(encryptedResult)) ||
     payload.operation !== exchange.operation
   ) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
+    throw new DecryptionServiceError("ReplyBindingMismatch");
   }
 }
 
 /**
  * Encrypts the request to the Quorum key, sends it, and opens the answer once
- * its App Proof names this request and its result. The caller owns the response secret.
+ * its App Proof and Boot Proof authenticate this request and its result. The
+ * reply must be canonical JSON carrying exactly `exactKeys`.
  */
-export async function sealedExchange(
-  context: ConnectedTvcRuntime,
+export async function sealedExchangeJson<T>(
+  session: DecryptionServiceSession,
   exchange: Exchange,
+  exactKeys: readonly string[],
   signal?: AbortSignal,
-): Promise<string> {
+): Promise<T> {
   signal?.throwIfAborted();
   const quorum = parseQosP256Public(
-    requireHex(context.target.quorumPublicKey, QOS_P256_PUBLIC_LEN),
+    requireHex(session.trust.quorumPublicKey, QOS_P256_PUBLIC_LEN),
   );
-  const ciphertext = await qosEncrypt(
+  const ciphertext = qosEncrypt(
     quorum.encryption,
     te.encode(canonicalizeJsonValue(exchange.request)),
   );
-  const encrypted = encryptedRequest(context.target, encodeLowerHex(ciphertext));
-  checkRequestSize(context.target, enclaveRequestBytes(encrypted));
+  const body = canonicalizeJsonValue(encryptedRequest(encodeLowerHex(ciphertext)));
+  checkRequestSize(te.encode(body).length);
   // The ciphertext is hex, so it cannot exceed twice the byte ceiling;
   // RESPONSE_ENVELOPE_SLACK covers the surrounding JSON and App Proof.
-  const maxResponseBytes = context.target.maxEncryptedResponseBytes;
-  const { responseText, bootProof } = await sendOperation(
-    context.backend, encrypted, context.transport,
-    maxResponseBytes * 2n + RESPONSE_ENVELOPE_SLACK, signal,
+  const { response, bootProof } = await sendOperation(
+    session,
+    body,
+    session.transport,
+    MAX_ENCRYPTED_RESPONSE_BYTES * 2 + RESPONSE_ENVELOPE_SLACK,
+    signal,
   );
-  const response = parseStrictJson<EncryptedResponse>(responseText, ENCRYPTED_RESPONSE_KEYS);
   if (
-    response.version !== API_VERSION ||
-    !bytesEqual(
-      requireHex(response.request_id, SHA256_LEN),
-      requireHex(exchange.request.request_id, SHA256_LEN),
-    )
+    typeof response.encrypted_result === "string" &&
+    response.encrypted_result.length > MAX_ENCRYPTED_RESPONSE_BYTES * 2
   ) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
-  }
-  const encryptedResult = requireHex(response.encrypted_result);
-  if (BigInt(encryptedResult.length) > maxResponseBytes) {
     throw new DecryptionServiceError("ResponseTooLarge");
   }
-  await verifyOperationProof(context, exchange, response, encryptedResult, signal, bootProof);
+  const encryptedResult = requireHex(response.encrypted_result);
+  await verifyOperationProof(session, exchange, response, encryptedResult, bootProof, signal);
   let plaintext: string;
   try {
     plaintext = td.decode(qosDecrypt(exchange.responseSecret, encryptedResult));
   } catch {
     throw new DecryptionServiceError("InvalidEncryptedEnvelope");
   }
-  if (!isRfc8785(plaintext)) throw new DecryptionServiceError("InvalidCanonicalJson");
-  return plaintext;
+  return parseCanonicalJson<T>(plaintext, exactKeys);
 }

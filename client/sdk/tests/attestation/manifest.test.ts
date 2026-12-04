@@ -1,17 +1,17 @@
-// Covers INV-17 (strict JSON/UTF-8 manifest envelopes, approved manifest-set signatures, debug/env refusal).
+// Covers INV-17 (strict JSON/UTF-8 manifest envelopes, a threshold of pinned manifest-set approvals,
+// the namespace and Quorum key, debug/env refusal). The checks behind the approval are run on
+// manifests re-signed by test operators, so each fails on the named field and not on a broken signature.
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { sha256 } from "@noble/hashes/sha256";
+import { sha256 } from "@noble/hashes/sha2";
 
-import { approvedManifest, approvedManifestSha256 } from "../../src/attestation/manifest.js";
-import { qosJsonHash } from "../../src/attestation/qos-json.js";
-import type { TurnkeyBootProofWire } from "../../src/attestation/turnkey.js";
-import type { QosIdentityPcrs } from "../../src/attestation/boot-proof.js";
-import type { ReleasePolicy } from "../../src/wire/types.js";
-import { encodeLowerHex } from "../../src/wire/hex.js";
+import { approvedManifest, qosJsonHash } from "../../src/attestation/manifest.js";
+import { canonicalizeJsonValue, decodeLowerHex, encodeLowerHex } from "../../src/wire/encoding.js";
+import type { NetworkTrust } from "../../src/wire/trust.js";
+import { approval, deployment, envelopeB64, operator, signedManifestEnvelopeB64 } from "../support/manifest.js";
 
 const FIXTURE = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -34,45 +34,20 @@ function load(): Envelope {
   return JSON.parse(readFileSync(FIXTURE, "utf8")) as Envelope;
 }
 
-function policyFor(envelope: Envelope): ReleasePolicy {
+function trustFor(envelope: Envelope): NetworkTrust {
   const { namespace, manifestSet } = envelope.manifest;
   return {
-    version: 1,
     network: "devnet",
-    securityDomainId: "00".repeat(32),
     namespace: namespace.name,
     manifestSet: {
       threshold: Number(manifestSet.threshold),
-      members: manifestSet.members.map((member) => ({
-        alias: member.alias,
-        publicKey: member.pubKey,
-      })),
+      members: manifestSet.members.map((member) => ({ alias: member.alias, publicKey: member.pubKey })),
     },
-    minimumManifestNonce: "0",
-    allowedQosIdentityPcrs: [pcrsFor(envelope)],
-    quorumKeyId: "quorum",
-    quorumKeyEpoch: "1",
     quorumPublicKey: namespace.quorumKey,
-    allowedOperations: [],
-    maxEncryptedRequestBytes: 1,
-    maxEncryptedResponseBytes: 1,
-    turnkeyTrustRootId: "aws-nitro-root-g1",
-    validFromMs: "0",
-    expiresAtMs: "1",
-    revocationEpoch: "0",
   };
 }
 
-function pcrsFor(envelope: Envelope): QosIdentityPcrs {
-  const { enclave } = envelope.manifest;
-  return { 0: enclave.pcr0, 1: enclave.pcr1, 2: enclave.pcr2, 3: enclave.pcr3 };
-}
-
-function boot(envelope: unknown): TurnkeyBootProofWire {
-  return {
-    qosManifestEnvelopeB64: Buffer.from(JSON.stringify(envelope)).toString("base64"),
-  } as TurnkeyBootProofWire;
-}
+const b64 = (envelope: unknown) => Buffer.from(JSON.stringify(envelope)).toString("base64");
 
 describe("QOS canonical JSON", () => {
   it("matches the published vectors", () => {
@@ -98,101 +73,159 @@ describe("QOS canonical JSON", () => {
 
 describe("approved manifest", () => {
   const envelope = load();
-  const policy = policyFor(envelope);
-  const pcrs = pcrsFor(envelope);
+  const trust = trustFor(envelope);
 
-  it("accepts the fixture envelope the manifest set signed", () => {
-    expect(encodeLowerHex(qosJsonHash(envelope.manifest))).toBe(MANIFEST_SHA256);
-    expect(approvedManifestSha256(boot(envelope), policy)).toBe(MANIFEST_SHA256);
-    expect(approvedManifest(boot(envelope), policy)).toEqual({
-      manifestSha256: MANIFEST_SHA256,
-      matchedPcrs: pcrs,
+  it("accepts the fixture envelope the manifest set signed and returns its hash and own PCR0-3", () => {
+    const { enclave } = envelope.manifest;
+    expect(approvedManifest(b64(envelope), trust)).toEqual({
+      allowedManifestSha256: [decodeLowerHex(MANIFEST_SHA256)],
+      expectedPcrs: {
+        0: decodeLowerHex(enclave.pcr0),
+        1: decodeLowerHex(enclave.pcr1),
+        2: decodeLowerHex(enclave.pcr2),
+        3: decodeLowerHex(enclave.pcr3),
+      },
     });
   });
 
-  it("matches one exact PCR tuple during a 2-tuple transition and refuses cross-entry mixing", () => {
-    const otherPcrs: QosIdentityPcrs = {
-      0: "99".repeat(48),
-      1: "88".repeat(48),
-      2: "77".repeat(48),
-      3: "66".repeat(48),
-    };
-    const transition: ReleasePolicy = {
-      ...policy,
-      allowedQosIdentityPcrs: [otherPcrs, pcrs],
-    };
-    expect(approvedManifest(boot(envelope), transition)).toEqual({
-      manifestSha256: MANIFEST_SHA256,
-      matchedPcrs: pcrs,
-    });
-
-    // Split tuple (PCR0-1 in entry 0, PCR2-3 in entry 1) must be rejected.
-    const split: ReleasePolicy = {
-      ...policy,
-      allowedQosIdentityPcrs: [
-        { 0: pcrs[0], 1: pcrs[1], 2: otherPcrs[2], 3: otherPcrs[3] },
-        { 0: otherPcrs[0], 1: otherPcrs[1], 2: pcrs[2], 3: pcrs[3] },
-      ],
-    };
-    expect(() => approvedManifest(boot(envelope), split)).toThrow(
-      "BootProofUnverified: manifest",
-    );
-  });
-
-  it("rejects a mutated manifest, a missing signature, a foreign set, debug mode, and non-empty env", () => {
+  it("rejects a mutated manifest, a missing signature, a foreign set, duplicate keys, and non-base64", () => {
     const mutated = structuredClone(envelope);
-    mutated.manifest.namespace.name = "other-namespace";
-    expect(() => approvedManifestSha256(boot(mutated), policy)).toThrow(
-      "BootProofUnverified: manifest",
-    );
+    mutated.manifest.enclave.pcr0 = "00".repeat(48);
+    expect(() => approvedManifest(b64(mutated), trust)).toThrow();
 
     const missing = structuredClone(envelope);
     missing.manifestSetApprovals = [];
-    expect(() => approvedManifestSha256(boot(missing), policy)).toThrow(
-      "BootProofUnverified: manifest",
-    );
+    expect(() => approvedManifest(b64(missing), trust)).toThrow();
 
-    const foreign = structuredClone(policy);
-    foreign.manifestSet = {
-      ...foreign.manifestSet,
-      members: foreign.manifestSet.members.map((member) => ({ ...member, alias: "someone-else" })),
+    const foreign: NetworkTrust = {
+      ...trust,
+      manifestSet: {
+        ...trust.manifestSet,
+        members: trust.manifestSet.members.map((member) => ({ ...member, alias: "someone-else" })),
+      },
     };
-    expect(() => approvedManifestSha256(boot(envelope), foreign)).toThrow(
-      "BootProofUnverified: manifest",
-    );
+    expect(() => approvedManifest(b64(envelope), foreign)).toThrow();
 
-    const wrongVersion = structuredClone(envelope);
-    wrongVersion.manifest.version = "v1";
-    expect(() => approvedManifestSha256(boot(wrongVersion), policy)).toThrow(
-      "BootProofUnverified: manifest",
-    );
+    const duplicateKeyJson = JSON.stringify(envelope).replace('"version":"v2"', '"version":"v2","version":"v2"');
+    expect(duplicateKeyJson).not.toBe(JSON.stringify(envelope));
+    expect(() => approvedManifest(Buffer.from(duplicateKeyJson).toString("base64"), trust)).toThrow();
 
-    const debug = structuredClone(envelope);
-    debug.manifest.pivot.debugMode = true;
-    expect(() => approvedManifestSha256(boot(debug), policy)).toThrow(
-      "BootProofUnverified: manifest",
-    );
+    expect(() => approvedManifest(b64(envelope).replace(/=*$/, "") + "!", trust)).toThrow();
+  });
+});
 
-    const withEnv = structuredClone(envelope);
-    withEnv.manifest.pivot.env = { FOO: "bar" };
-    expect(() => approvedManifestSha256(boot(withEnv), policy)).toThrow(
-      "BootProofUnverified: manifest",
-    );
+describe("manifest re-signed by its operators", () => {
+  const { operators: [op1, op2], trust, manifest } = deployment("resigned");
+  const outsider = operator("outsider");
+  const op3 = operator("resigned-op3");
+  const approvedBy = (...approvals: unknown[]) => () =>
+    approvedManifest(envelopeB64(manifest(), approvals), trust);
+  const digest = qosJsonHash(manifest());
 
-    const rawJson = JSON.stringify(envelope);
-    const duplicateKeyJson = rawJson.replace('"version":"v2"', '"version":"v2","version":"v2"');
-    const duplicateBoot = {
-      qosManifestEnvelopeB64: Buffer.from(duplicateKeyJson).toString("base64"),
-    } as TurnkeyBootProofWire;
-    expect(() => approvedManifestSha256(duplicateBoot, policy)).toThrow(
-      "BootProofUnverified: manifest",
-    );
+  it("accepts a manifest both members approved, at any nonce", () => {
+    expect(approvedBy(approval(digest, op1), approval(digest, op2))().allowedManifestSha256).toEqual([digest]);
+    const earlier = { ...manifest(), namespace: { ...manifest().namespace, nonce: "0" } };
+    expect(() => approvedManifest(signedManifestEnvelopeB64(earlier, [op1, op2]), trust)).not.toThrow();
+  });
 
-    const invalidUtf8Boot = {
-      qosManifestEnvelopeB64: Buffer.from([0xff, 0xfe, 0xfd]).toString("base64"),
-    } as TurnkeyBootProofWire;
-    expect(() => approvedManifestSha256(invalidUtf8Boot, policy)).toThrow(
-      "BootProofUnverified: manifest",
-    );
+  it("accepts a 2-of-3 set listed in another order with exactly two approvals, and refuses one", () => {
+    const pinned = [op1, op2, op3].map(({ alias, pubKey }) => ({ alias, publicKey: pubKey }));
+    const twoOfThree: NetworkTrust = { ...trust, manifestSet: { threshold: 2, members: pinned } };
+    const listed = manifest();
+    listed.manifestSet.members = [op3, op1, op2].map(({ alias, pubKey }) => ({ alias, pubKey }));
+    const approvedBySet = (...approvers: (typeof op1)[]) => () =>
+      approvedManifest(signedManifestEnvelopeB64(listed, approvers), twoOfThree);
+    expect(approvedBySet(op3, op1)).not.toThrow();
+    expect(approvedBySet(op2, op3)).not.toThrow();
+    expect(approvedBySet(op2)).toThrow();
+  });
+
+  it("rejects invalid UTF-8 that a lenient decoder would read as the approved manifest", () => {
+    const body = { ...manifest(), pivot: { ...manifest().pivot, args: ["\ufffd"] } };
+    const approved = Buffer.from(signedManifestEnvelopeB64(body, [op1, op2]), "base64");
+    expect(() => approvedManifest(approved.toString("base64"), trust)).not.toThrow();
+
+    const at = approved.indexOf("\ufffd");
+    const invalid = Buffer.concat([approved.subarray(0, at), Buffer.from([0xff]), approved.subarray(at + 3)]);
+    expect(new TextDecoder().decode(invalid)).toBe(approved.toString());
+    expect(() => approvedManifest(invalid.toString("base64"), trust)).toThrow();
+  });
+
+  it("rejects an envelope, manifest, or pivot with a field QOS does not define, or without one it requires", () => {
+    const approvals = (body: object) =>
+      JSON.parse(Buffer.from(signedManifestEnvelopeB64(body as Envelope["manifest"], [op1, op2]), "base64").toString()) as Record<string, unknown>;
+    const encode = (envelope: object) => Buffer.from(JSON.stringify(envelope)).toString("base64");
+    const good = approvals(manifest());
+    expect(() => approvedManifest(encode(good), trust)).not.toThrow();
+
+    expect(() => approvedManifest(encode({ ...good, extra: 1 }), trust)).toThrow(/BootProofUnverified/);
+    const { shareSetApprovals: _shareSetApprovals, ...withoutShareSetApprovals } = good;
+    expect(() => approvedManifest(encode(withoutShareSetApprovals), trust)).toThrow(/BootProofUnverified/);
+    // A null field is left out of the manifest hash, so the approvals still cover these.
+    const nullField = { ...good, manifest: { ...(good.manifest as object), extra: null } };
+    expect(() => approvedManifest(encode(nullField), trust)).toThrow(/BootProofUnverified/);
+    const nullPivotField = {
+      ...good,
+      manifest: { ...(good.manifest as object), pivot: { ...manifest().pivot, extra: null } },
+    };
+    expect(() => approvedManifest(encode(nullPivotField), trust)).toThrow(/BootProofUnverified/);
+  });
+
+  it.each<[string, (manifest: Envelope["manifest"]) => void]>([
+    ["debug mode", (m) => { m.pivot.debugMode = true; }],
+    ["a non-empty pivot environment", (m) => { m.pivot.env = { FOO: "bar" }; }],
+    ["another namespace", (m) => { m.namespace.name = "other-ns"; }],
+    ["another manifest version", (m) => { m.version = "v1"; }],
+    ["another Quorum key", (m) => { m.namespace.quorumKey = op1.pubKey; }],
+    ["another threshold", (m) => { m.manifestSet.threshold = "1"; }],
+    ["an extra manifest-set member", (m) => { m.manifestSet.members.push({ alias: outsider.alias, pubKey: outsider.pubKey }); }],
+    ["a PCR that is not 48 bytes of lowercase hex", (m) => { m.enclave.pcr3 = "AA".repeat(48); }],
+  ])("rejects a fully approved manifest with %s", (_name, change) => {
+    const changed = manifest();
+    change(changed);
+    expect(() => approvedManifest(signedManifestEnvelopeB64(changed, [op1, op2]), trust)).toThrow();
+  });
+
+  it("returns whatever PCR0-3 the approved manifest names, with no allow-list", () => {
+    const other = manifest();
+    other.enclave.pcr3 = "78".repeat(48);
+    expect(
+      approvedManifest(signedManifestEnvelopeB64(other, [op1, op2]), trust).expectedPcrs[3],
+    ).toEqual(decodeLowerHex("78".repeat(48)));
+  });
+
+  it("counts only distinct pinned members toward the threshold of 2 and refuses a repeated approval", () => {
+    for (const approvals of [
+      [approval(digest, op1)],
+      [approval(digest, op1), approval(digest, op1)],
+      // A key outside the set, under its own name and under a member's.
+      [approval(digest, op1), approval(digest, outsider)],
+      [approval(digest, op1), approval(digest, outsider, op2)],
+      // A repeated approval is refused even when the threshold is otherwise met.
+      [approval(digest, op1), approval(digest, op1), approval(digest, op2)],
+    ]) {
+      expect(approvedBy(...approvals)).toThrow();
+    }
+  });
+
+  it.each([
+    ["value", (text: string) => ({ args: [text] })],
+    ["key", (text: string) => ({ args: { [text]: "" } })],
+  ])("rejects a lone surrogate as a manifest %s", (_name, extra) => {
+    // The approvals cover the digest a verifier without the surrogate check would compute,
+    // so nothing else in the envelope can be what refuses it.
+    const approved = (text: string, escaped: string) => {
+      const body = { ...manifest(), pivot: { ...manifest().pivot, ...extra(text) } };
+      const lenient = sha256(
+        new TextEncoder().encode(
+          canonicalizeJsonValue({ ...body, pivot: { ...body.pivot, ...extra("PLACEHOLDER") } })
+            .replace("PLACEHOLDER", escaped),
+        ),
+      );
+      return () =>
+        approvedManifest(envelopeB64(body, [approval(lenient, op1), approval(lenient, op2)]), trust);
+    };
+    expect(approved("ok", "ok")).not.toThrow();
+    expect(approved("\ud800", "\\ud800")).toThrow();
   });
 });

@@ -1,28 +1,30 @@
-//! Protocol conformance: canonical encoding, P-256, QOS envelope, bindings, and HTTP (INV-08, INV-11, INV-12, INV-19, INV-22).
+//! Protocol conformance: canonical encoding, view-grant digest, P-256, QOS envelope, and pinned
+//! network trust (INV-09, INV-11, INV-12, INV-19, INV-20).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use p256::elliptic_curve::sec1::ToSec1Point;
-use p256::SecretKey;
-use sha2::{Digest, Sha256};
-use spr_decryption_wire::constants::API_VERSION;
-use spr_decryption_wire::crypto::{
-    parse_uncompressed_sec1, sign_p256_prehash, verify_p256_prehash,
-};
+use serde::Deserialize;
+use spr_decryption_wire::constants::MAX_IDENTIFIER_LEN;
+use spr_decryption_wire::crypto::{parse_uncompressed_sec1, verify_p256_prehash};
 use spr_decryption_wire::encoding::{
-    canonicalize_json_str, decode_decimal_u64, decode_lower_hex, parse_strict_json,
+    canonicalize_json_value, decode_decimal_u64, decode_lower_hex, encode_lower_hex,
+    parse_strict_json, parse_strict_struct,
 };
 use spr_decryption_wire::error::ErrorCode;
 mod fixtures;
 mod page;
 
-use fixtures::{
-    bind_discovery_to_policy, reject_double_hashed_signature, verify_fixtures, write_fixtures,
-};
-use spr_decryption_wire::release::{check_policy_monotonicity, verify_signed_release_policy};
-use spr_decryption_wire::types::{HealthResponse, Network, ServiceInfo};
-use spr_decryption_wire::{PinnedReleaseAuthorities, ReleasePolicy, SignedReleasePolicy};
+use fixtures::{reject_double_hashed_signature, verify_fixtures, write_fixtures};
+use spr_decryption_wire::protocol::{view_grant_digest, view_grant_message, Network, ViewGrant};
+use spr_decryption_wire::trust::NetworkTrust;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HealthBody {
+    #[expect(dead_code)]
+    status: String,
+}
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures")
@@ -47,11 +49,33 @@ fn regenerate_content_addressed_fixtures() {
 
 #[test]
 fn jcs_sorts_keys_and_round_trips() {
-    let canonical = canonicalize_json_str(r#"{"b":1,"a":2}"#).unwrap();
+    let canonical =
+        canonicalize_json_value(&serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap()).unwrap();
     assert_eq!(canonical, r#"{"a":2,"b":1}"#);
-    let unicode = canonicalize_json_str(r#"{"\ue000":1,"𝄞":"\u001B"}"#).unwrap();
+    let unicode =
+        canonicalize_json_value(&serde_json::from_str(r#"{"\ue000":1,"𝄞":"\u001B"}"#).unwrap())
+            .unwrap();
     assert_eq!(unicode, "{\"𝄞\":\"\\u001b\",\"\u{e000}\":1}");
-    assert!(canonicalize_json_str(r#"{"x":"\ud800"}"#).is_err());
+}
+
+#[test]
+fn strict_parsers_reject_a_lone_surrogate_as_key_and_as_value() {
+    for lone in [r#"{"status":"\ud800"}"#, r#"{"\ud800":"Healthy"}"#] {
+        assert_eq!(
+            parse_strict_json::<serde_json::Value>(lone)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidCanonicalJson,
+            "{lone}"
+        );
+        assert_eq!(
+            parse_strict_struct::<HealthBody>(lone).unwrap_err().code,
+            ErrorCode::InvalidCanonicalJson,
+            "{lone}"
+        );
+    }
+    // The paired form of the same escape is accepted, so the refusal is the lone half.
+    parse_strict_json::<serde_json::Value>(r#"{"status":"\ud834\udd1e"}"#).unwrap();
 }
 
 #[test]
@@ -78,10 +102,9 @@ fn canonical_u64_rejects_leading_zeros_and_signs() {
 
 #[test]
 fn unknown_and_duplicate_json_fields_are_rejected() {
-    let unknown = parse_strict_json::<HealthResponse>(r#"{"status":"Healthy","extra":true}"#);
+    let unknown = parse_strict_json::<HealthBody>(r#"{"status":"Healthy","extra":true}"#);
     assert_eq!(unknown.unwrap_err().code, ErrorCode::UnknownJsonField);
-    let duplicate =
-        parse_strict_json::<HealthResponse>(r#"{"status":"Healthy","status":"Healthy"}"#);
+    let duplicate = parse_strict_json::<HealthBody>(r#"{"status":"Healthy","status":"Healthy"}"#);
     assert_eq!(duplicate.unwrap_err().code, ErrorCode::DuplicateJsonField);
 }
 
@@ -122,18 +145,6 @@ fn p256_rejects_der_high_s_compressed_and_double_hash() {
 }
 
 #[test]
-fn health_does_not_leak_deployment_details() {
-    verify_committed_fixtures();
-    let body = std::fs::read_to_string(fixtures_dir().join("http-skeleton.json")).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(value["health_body"], r#"{"status":"Healthy"}"#);
-    assert_eq!(value["health_has_release_id"], false);
-    assert_eq!(value["health_status"], 200);
-    let info: ServiceInfo = parse_strict_json(value["info_body"].as_str().unwrap()).unwrap();
-    assert_eq!(info.version, API_VERSION);
-}
-
-#[test]
 fn uppercase_hex_is_rejected() {
     assert_eq!(
         decode_lower_hex("AA").unwrap_err().code,
@@ -146,172 +157,149 @@ fn uppercase_hex_is_rejected() {
 }
 
 #[test]
-fn sign_prehash_is_stable_for_test_scalar() {
-    let sk = Sha256::digest(b"decryption-service-test-client-sk");
-    let digest = Sha256::digest(b"digest");
-    let a = sign_p256_prehash(&sk.into(), &digest.into()).unwrap();
-    let b = sign_p256_prehash(&sk.into(), &digest.into()).unwrap();
-    assert_eq!(a, b);
-    let _ = SecretKey::from_slice(sk.as_slice())
-        .unwrap()
-        .public_key()
-        .to_sec1_point(false);
-}
-
-#[test]
-fn discovery_binding_matches_fixture() {
+fn network_trust_accepts_the_fixture_and_refuses_each_one_change_variant() {
     verify_committed_fixtures();
-    let body = std::fs::read_to_string(fixtures_dir().join("discovery-binding.json")).unwrap();
+    let body = std::fs::read_to_string(fixtures_dir().join("trust.json")).unwrap();
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let policy: ReleasePolicy = serde_json::from_value(value["policy"].clone()).unwrap();
-    let info: ServiceInfo = serde_json::from_value(value["info"].clone()).unwrap();
-    bind_discovery_to_policy(&info, &policy).unwrap();
-    for case in value["cases"].as_array().unwrap() {
-        let mutated: ServiceInfo = serde_json::from_value(case["info"].clone()).unwrap();
-        let error = bind_discovery_to_policy(&mutated, &policy).unwrap_err();
+    let check = |trust: &serde_json::Value| {
+        parse_strict_json::<NetworkTrust>(&trust.to_string())?.validate()
+    };
+
+    check(&value["valid"]).unwrap();
+    let invalid = value["invalid"].as_array().unwrap();
+    let names: Vec<&str> = invalid
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "zero_threshold",
+            "threshold_above_member_count",
+            "duplicate_alias",
+            "duplicate_member_key",
+            "bad_member_key",
+            "bad_quorum_key",
+            "empty_namespace",
+            "empty_alias",
+            "mainnet_threshold_1",
+            "unknown_field",
+        ]
+    );
+    for variant in invalid {
+        let name = variant["name"].as_str().unwrap();
+        let expected = if name == "unknown_field" {
+            ErrorCode::UnknownJsonField
+        } else {
+            ErrorCode::TrustInvalid
+        };
         assert_eq!(
-            error.code.as_str(),
-            case["error"].as_str().unwrap(),
-            "{}",
-            case["name"]
+            check(&variant["trust"]).unwrap_err().code,
+            expected,
+            "{name}"
         );
+        assert_eq!(variant["error"], expected.as_str(), "{name}");
     }
 }
 
+/// The bounds `validate` draws: a threshold equal to the member count passes, mainnet needs two
+/// approvals where devnet needs one, and an identifier may be exactly `MAX_IDENTIFIER_LEN` long.
 #[test]
-fn signed_release_policy_rejects_empty_duplicate_unknown_and_mutated() {
+fn network_trust_bounds_are_exact() {
     verify_committed_fixtures();
-    let body = std::fs::read_to_string(fixtures_dir().join("signed-release-policy.json")).unwrap();
+    let body = std::fs::read_to_string(fixtures_dir().join("trust.json")).unwrap();
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let signed: SignedReleasePolicy = serde_json::from_value(value["signed"].clone()).unwrap();
-    let authorities: PinnedReleaseAuthorities =
-        serde_json::from_value(value["authorities"].clone()).unwrap();
-    let now_ms = decode_decimal_u64(value["now_ms"].as_str().unwrap()).unwrap();
-    let network: Network = serde_json::from_value(value["network"].clone()).unwrap();
-    verify_signed_release_policy(&signed, &authorities, network, now_ms).unwrap();
-    let mut repeated_key = authorities.clone();
-    let mut alias = repeated_key.keys[0].clone();
-    alias.key_id = "distinct-id".to_owned();
-    repeated_key.keys.push(alias);
-    assert_eq!(
-        verify_signed_release_policy(&signed, &repeated_key, network, now_ms)
-            .unwrap_err()
-            .code,
-        ErrorCode::ReleasePolicyInvalid,
-    );
-    assert_eq!(value["empty_signatures"], "ReleasePolicyInvalid");
-    assert_eq!(value["duplicate_key_id"], "ReleasePolicyInvalid");
-    assert_eq!(value["unknown_key_id"], "ReleasePolicyInvalid");
-    assert_eq!(value["mutated_policy"], "InvalidSignature");
-    assert_eq!(value["wrong_trust_root"], "ReleasePolicyInvalid");
-    assert_eq!(value["revoked_epoch"], "ReleasePolicyInvalid");
-    assert_eq!(value["wrong_network"], "NetworkMismatch");
-    assert_eq!(value["empty_pcrs"], "ReleasePolicyInvalid");
-    assert_eq!(value["duplicate_pcrs"], "ReleasePolicyInvalid");
-    assert_eq!(value["too_many_pcrs"], "ReleasePolicyInvalid");
-    let two_pcrs: SignedReleasePolicy =
-        serde_json::from_value(value["two_pcrs_signed"].clone()).unwrap();
-    verify_signed_release_policy(&two_pcrs, &authorities, network, now_ms).unwrap();
-    let other: Network = serde_json::from_value(value["wrong_network_expected"].clone()).unwrap();
-    assert_eq!(
-        verify_signed_release_policy(&signed, &authorities, other, now_ms)
-            .unwrap_err()
-            .code,
-        ErrorCode::NetworkMismatch
-    );
+    let valid: NetworkTrust = serde_json::from_value(value["valid"].clone()).unwrap();
+    let refused = |trust: &NetworkTrust| {
+        assert_eq!(trust.validate().unwrap_err().code, ErrorCode::TrustInvalid);
+    };
+
+    let mut trust = valid.clone();
+    trust.manifest_set.threshold = 3;
+    trust.validate().unwrap();
+
+    trust.manifest_set.threshold = 1;
+    trust.validate().unwrap();
+    trust.network = Network::Mainnet;
+    refused(&trust);
+    trust.manifest_set.threshold = 2;
+    trust.validate().unwrap();
+
+    let fields: [fn(&mut NetworkTrust) -> &mut String; 2] = [
+        |t| &mut t.namespace,
+        |t| &mut t.manifest_set.members[0].alias,
+    ];
+    for field in fields {
+        let mut trust = valid.clone();
+        *field(&mut trust) = "n".repeat(MAX_IDENTIFIER_LEN);
+        trust.validate().unwrap();
+        field(&mut trust).push('n');
+        refused(&trust);
+    }
+
+    // Each half of a QOS key is checked, and so is its length.
+    for half in [0, 65] {
+        let mut trust = valid.clone();
+        trust.quorum_public_key[half] = 0x02;
+        refused(&trust);
+    }
+    let mut trust = valid.clone();
+    trust.quorum_public_key.truncate(65);
+    refused(&trust);
+    let mut trust = valid;
+    trust.manifest_set.members[0].public_key.push(0);
+    refused(&trust);
 }
 
+/// The digest and off-chain message of one view grant, which the TypeScript client checks from
+/// the same `digests.json` entry.
 #[test]
-fn policy_monotonicity_accepts_forward_transitions_and_rejects_rollbacks() {
+fn the_view_grant_digest_and_message_are_pinned() {
+    use sha2::{Digest, Sha256};
+
+    const DIGEST: &str = "0419634fc96a2612e0dce8445c59c081c2b95f675f040561b421b73c857531db";
+    const MESSAGE: &str = concat!(
+        "ff736f6c616e61206f6666636861696e00633f364747049cf5b201551ec5172cbcd6517ff59ad0b38ee572f6fe1b7f8e",
+        "15000107070707070707070707070707070707070707070707070707070707070707076600545350502f646563727970",
+        "74696f6e2d736572766963652f766965772d6772616e742f76312f303431393633346663393661323631326530646365",
+        "38343435633539633038316332623935663637356630343035363162343231623733633835373533316462",
+    );
+
     verify_committed_fixtures();
-    let body = std::fs::read_to_string(fixtures_dir().join("signed-release-policy.json")).unwrap();
+    let body = std::fs::read_to_string(fixtures_dir().join("digests.json")).unwrap();
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let signed: SignedReleasePolicy = serde_json::from_value(value["signed"].clone()).unwrap();
-    let mut current = signed.policy;
-    current.revocation_epoch = 2;
-    current.minimum_manifest_nonce = 5;
+    let vector = &value["view_grant"];
+    let grant: ViewGrant = serde_json::from_value(vector["grant"].clone()).unwrap();
+    let owner: [u8; 32] = decode_lower_hex(vector["owner_public_key"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
 
-    // Identical policy is accepted (idempotent refresh).
-    check_policy_monotonicity(&current, &current).unwrap();
-
-    // Renewal with later valid_from_ms and expires_at_ms is accepted.
-    let mut renewed = current.clone();
-    renewed.valid_from_ms += 1_000;
-    renewed.expires_at_ms += 86_400_000;
-    check_policy_monotonicity(&current, &renewed).unwrap();
-
-    // Raising revocation_epoch or minimum_manifest_nonce is accepted even with shorter lifetime.
-    let mut revoked = current.clone();
-    revoked.revocation_epoch += 1;
-    revoked.expires_at_ms -= 1_000;
-    check_policy_monotonicity(&current, &revoked).unwrap();
-
-    let mut bumped_nonce = current.clone();
-    bumped_nonce.minimum_manifest_nonce += 1;
-    check_policy_monotonicity(&current, &bumped_nonce).unwrap();
-
-    // Rolling back revocation_epoch is rejected, even with later timestamps.
-    let mut older_epoch = renewed.clone();
-    older_epoch.revocation_epoch = current.revocation_epoch - 1;
-    assert_eq!(
-        check_policy_monotonicity(&current, &older_epoch)
-            .unwrap_err()
-            .code,
-        ErrorCode::ReleasePolicyInvalid
+    let digest = view_grant_digest(&grant).unwrap();
+    assert_eq!(encode_lower_hex(&digest), DIGEST);
+    assert_eq!(vector["digest"], DIGEST);
+    // The digest is over the grant without its signature, under the grant's own domain.
+    let unsigned = concat!(
+        r#"{"expiry_ms":"1700001800000","grantee":"cGfHiC6Kgg3FpFZvgwGcswsCRtp4aBP2fzuXRQPizuN","#,
+        r#""network":"mainnet","not_before_ms":"1700000000000","#,
+        r#""owner":"US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx"}"#,
     );
+    let mut preimage = b"SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1\0".to_vec();
+    preimage.extend_from_slice(unsigned.as_bytes());
+    assert_eq!(encode_lower_hex(&Sha256::digest(&preimage)), DIGEST);
+    let mut resigned = grant.clone();
+    resigned.signature = [1; 64];
+    assert_eq!(view_grant_digest(&resigned).unwrap(), digest);
 
-    // Rolling back minimum_manifest_nonce is rejected, even when raising revocation_epoch.
-    let mut older_nonce = revoked.clone();
-    older_nonce.minimum_manifest_nonce = current.minimum_manifest_nonce - 1;
-    assert_eq!(
-        check_policy_monotonicity(&current, &older_nonce)
-            .unwrap_err()
-            .code,
-        ErrorCode::ReleasePolicyInvalid
-    );
-
-    // Replaying an older policy within the same (epoch, nonce) is rejected.
-    let mut older_valid_from = current.clone();
-    older_valid_from.valid_from_ms -= 1;
-    assert_eq!(
-        check_policy_monotonicity(&current, &older_valid_from)
-            .unwrap_err()
-            .code,
-        ErrorCode::ReleasePolicyInvalid
-    );
-
-    let mut shorter_expiry = current.clone();
-    shorter_expiry.expires_at_ms -= 1;
-    assert_eq!(
-        check_policy_monotonicity(&current, &shorter_expiry)
-            .unwrap_err()
-            .code,
-        ErrorCode::ReleasePolicyInvalid
-    );
-
-    // Cross-domain, cross-network, and cross-Quorum-key replacements are rejected.
-    let mut wrong_network = renewed.clone();
-    wrong_network.network = Network::Mainnet;
-    assert_eq!(
-        check_policy_monotonicity(&current, &wrong_network)
-            .unwrap_err()
-            .code,
-        ErrorCode::NetworkMismatch
-    );
-    let mut wrong_domain = renewed.clone();
-    wrong_domain.security_domain_id[0] ^= 1;
-    assert_eq!(
-        check_policy_monotonicity(&current, &wrong_domain)
-            .unwrap_err()
-            .code,
-        ErrorCode::ReleasePolicyInvalid
-    );
-    let mut wrong_key = renewed;
-    wrong_key.quorum_public_key[0] ^= 1;
-    assert_eq!(
-        check_policy_monotonicity(&current, &wrong_key)
-            .unwrap_err()
-            .code,
-        ErrorCode::ReleasePolicyInvalid
-    );
+    let message = view_grant_message(&owner, &digest);
+    assert_eq!(encode_lower_hex(&message), MESSAGE);
+    assert_eq!(vector["message"], MESSAGE);
+    let payload = format!("TSPP/decryption-service/view-grant/v1/{DIGEST}");
+    let mut expected = b"\xffsolana offchain\0".to_vec();
+    expected.extend_from_slice(&Sha256::digest(b"TSPP/decryption-service/view-grant/v1"));
+    expected.extend_from_slice(&[0, 1]);
+    expected.extend_from_slice(&owner);
+    expected.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    expected.extend_from_slice(payload.as_bytes());
+    assert_eq!(message, expected);
 }

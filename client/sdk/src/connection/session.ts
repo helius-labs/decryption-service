@@ -1,106 +1,75 @@
-import { awaitWithSignal } from "./request.js";
-import {
-  connectAndVerifyTvc,
-  type ConnectedTvcRuntime,
-  type DecryptionServiceConnectionConfig,
-} from "./connect.js";
-import { createPolicyStore, type PolicyStore } from "./policy.js";
+import { sha256 } from "@noble/hashes/sha2";
 
-/**
- * The client's one verified connection, made on first use. Verification runs
- * again once the release policy's validity window no longer holds, and after
- * `forget` or `reset`; nothing else replaces it.
- */
+import { verifyBootProof, type AppProofWire, type BootProofWire } from "../attestation/boot-proof.js";
+import { encodeLowerHex } from "../wire/encoding.js";
+import type { NetworkTrust } from "../wire/trust.js";
+import {
+  awaitWithSignal,
+  createDefaultTransport,
+  type DecryptionServiceTransport,
+} from "./http.js";
+
+const MAX_VERIFIED_BOOT_CACHE_ENTRIES = 64;
+const te = new TextEncoder();
+
+/** Transport, pinned trust, and Boot Proof verification state for one client instance. */
 export type DecryptionServiceSession = {
-  /** The verified connection, verifying first when there is none or it no longer holds. */
-  context(signal: AbortSignal): Promise<ConnectedTvcRuntime>;
-  /** Drops `context` if it is still the current one, so the next call verifies again. */
-  forget(context: ConnectedTvcRuntime): void;
-  /** Drops the current connection and any verification in flight, so the next call verifies anew. */
-  reset(): void;
+  readonly endpoint: URL;
+  /** Sent as `x-api-key`. */
+  readonly apiKey: string;
+  readonly transport: DecryptionServiceTransport;
+  readonly trust: NetworkTrust;
+  /** `appProof` must already carry a valid signature under its own key. */
+  verifyReplyTrust(appProof: AppProofWire, bootProof: BootProofWire, signal?: AbortSignal): Promise<void>;
 };
 
-/** Whether the connection's release policy is still in force and not due for a CDN refresh. */
-function holds(context: ConnectedTvcRuntime): boolean {
-  if (context.isPolicyStale?.()) return false;
-  const now = context.nowMs();
-  return now >= context.releasePolicyValidFromMs && now <= context.releasePolicyExpiresAtMs;
+/**
+ * Includes the App Proof's `timestampMs`, the date at which Turnkey's verifier validates the AWS
+ * certificate chain. A non-string field is left uncached, so it can never alias a verified proof.
+ */
+function cacheKey(appProof: AppProofWire, proof: BootProofWire): string | null {
+  let timestampMs: unknown;
+  try {
+    timestampMs = (JSON.parse(appProof.proof_payload) as { timestampMs?: unknown }).timestampMs;
+  } catch {
+    return null;
+  }
+  const fields = [
+    appProof.public_key,
+    timestampMs,
+    proof.awsAttestationDocB64,
+    proof.ephemeralPublicKeyHex,
+    proof.qosManifestEnvelopeB64,
+  ];
+  if (!fields.every((field) => typeof field === "string")) return null;
+  return encodeLowerHex(sha256(te.encode(JSON.stringify(fields))));
 }
 
-export function sessionFromConnector(
-  connect: (signal: AbortSignal) => Promise<ConnectedTvcRuntime>,
-): DecryptionServiceSession {
-  let active: ConnectedTvcRuntime | null = null;
-  type Flight = { controller: AbortController; promise: Promise<ConnectedTvcRuntime>; users: number };
-  let pending: Flight | null = null;
-
+/** A session that verifies each replica's Boot Proof once per (Boot Proof, ephemeral key, `timestampMs`). */
+export function createAttestedSession(config: {
+  readonly endpoint: URL;
+  readonly apiKey: string;
+  readonly trust: NetworkTrust;
+  readonly transport?: DecryptionServiceTransport;
+}): DecryptionServiceSession {
+  const { endpoint, apiKey, trust } = config;
+  const verified = new Set<string>();
   return {
-    async context(signal): Promise<ConnectedTvcRuntime> {
-      let flight: Flight | undefined;
-      try {
-        signal.throwIfAborted();
-        if (active && holds(active)) return active;
-        active = null;
-        if (!pending) {
-          const controller = new AbortController();
-          const current: Flight = { controller, users: 0, promise: Promise.resolve().then(async () => {
-            controller.signal.throwIfAborted();
-            const context = await connect(controller.signal);
-            // An abandoned connector may ignore cancellation and finish after its
-            // replacement, and a reset one must not become current.
-            controller.signal.throwIfAborted();
-            if (pending === current) active = context;
-            return context;
-          }).finally(() => { if (pending === current) pending = null; }) };
-          pending = current;
-        }
-        flight = pending;
-        flight.users += 1;
-        return await awaitWithSignal(flight.promise, signal);
-      } finally {
-        if (flight && --flight.users === 0 && pending === flight) {
-          pending = null;
-          // One cancelled caller must not cancel another caller's verification.
-          flight.controller.abort(signal.reason);
-        }
+    endpoint,
+    apiKey,
+    trust,
+    transport: config.transport ?? createDefaultTransport(),
+
+    async verifyReplyTrust(appProof, bootProof, signal): Promise<void> {
+      signal?.throwIfAborted();
+      const key = cacheKey(appProof, bootProof);
+      if (key !== null && verified.has(key)) return;
+      await awaitWithSignal(verifyBootProof(appProof, bootProof, trust), signal);
+      if (key === null) return;
+      if (verified.size >= MAX_VERIFIED_BOOT_CACHE_ENTRIES) {
+        verified.delete(verified.values().next().value!);
       }
-    },
-
-    forget(context): void {
-      if (active === context) active = null;
-    },
-
-    reset(): void {
-      active = null;
-      pending = null;
+      verified.add(key);
     },
   };
-}
-
-export function createDecryptionServiceSession(config: DecryptionServiceConnectionConfig): DecryptionServiceSession {
-  // Own one PolicyStore lazily across all reconnections so monotonic high-water marks
-  // learned from CDN fetches never reset across session.forget() or TTL expiry.
-  let sharedStore: PolicyStore | undefined = config.policyStore;
-  // Single-flighted: concurrent first calls share one verification.
-  return sessionFromConnector((signal) => {
-    if (!sharedStore && config.release) {
-      sharedStore = createPolicyStore({
-        network: config.network,
-        initialPolicy: config.release.releasePolicy,
-        releaseAuthorities: config.release.releaseAuthorities,
-        mainnetTrust: null,
-        ...(config.policyUrl ? { policyUrl: config.policyUrl } : {}),
-        ...(config.policyCacheTtlMs !== undefined ? { cacheTtlMs: config.policyCacheTtlMs } : {}),
-        ...(config.policyRefreshCooldownMs !== undefined
-          ? { refreshCooldownMs: config.policyRefreshCooldownMs }
-          : {}),
-        ...(config.transport ? { transport: config.transport } : {}),
-        ...(config.nowMs ? { nowMs: config.nowMs } : {}),
-      });
-    }
-    const effectiveConfig: DecryptionServiceConnectionConfig = sharedStore
-      ? { ...config, policyStore: sharedStore }
-      : config;
-    return connectAndVerifyTvc(effectiveConfig, signal);
-  });
 }

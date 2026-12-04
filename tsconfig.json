@@ -15,7 +15,6 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": false,
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "jsx": "preserve",
     "allowSyntheticDefaultImports": true
   },
   "exclude": ["node_modules", "dist", "**/dist/**"]

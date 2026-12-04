@@ -1,45 +1,56 @@
-//! SEC1 keys and low-S P-256 signatures.
+//! Domain-separated SHA-256 digests, SEC1 keys, and low-S P-256 signatures.
 
 use p256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::PublicKey;
 use sha2::{Digest, Sha256};
 
 use crate::constants::{
-    ASN1_SEQUENCE_TAG, RAW_P256_SIGNATURE_LEN, SEC1_COMPRESSED_EVEN, SEC1_COMPRESSED_LEN,
-    SEC1_COMPRESSED_ODD, SEC1_UNCOMPRESSED_LEN, SEC1_UNCOMPRESSED_PREFIX, SHA256_LEN,
+    RAW_P256_SIGNATURE_LEN, RESULT_DIGEST_DOMAIN, SEC1_COMPRESSED_LEN, SEC1_UNCOMPRESSED_LEN,
+    SHA256_LEN,
 };
 use crate::error::{ErrorCode, TvcError};
 
+pub fn domain_separated_hash(domain: &[u8], payload: &[u8]) -> [u8; SHA256_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update([0u8]);
+    hasher.update(payload);
+    hasher.finalize().into()
+}
+
+/// Digest of the encrypted result signed in the operation proof.
+pub fn result_digest(encrypted_result: &[u8]) -> [u8; SHA256_LEN] {
+    domain_separated_hash(RESULT_DIGEST_DOMAIN, encrypted_result)
+}
+
 pub fn parse_uncompressed_sec1(bytes: &[u8]) -> Result<PublicKey, TvcError> {
-    if bytes.len() == SEC1_COMPRESSED_LEN
-        && matches!(bytes[0], SEC1_COMPRESSED_EVEN | SEC1_COMPRESSED_ODD)
-    {
+    if bytes.len() == SEC1_COMPRESSED_LEN && matches!(bytes[0], 0x02 | 0x03) {
         return Err(TvcError::new(ErrorCode::CompressedKeyRejected));
     }
-    if bytes.len() != SEC1_UNCOMPRESSED_LEN || bytes[0] != SEC1_UNCOMPRESSED_PREFIX {
+    if bytes.len() != SEC1_UNCOMPRESSED_LEN || bytes[0] != 0x04 {
         return Err(TvcError::new(ErrorCode::InvalidPublicKey));
     }
     PublicKey::from_sec1_bytes(bytes).map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))
 }
 
 pub fn public_key_uncompressed(public: &PublicKey) -> [u8; SEC1_UNCOMPRESSED_LEN] {
-    let point = public.to_sec1_point(false);
-    let bytes = point.as_bytes();
+    let point = public.to_encoded_point(false);
     let mut out = [0u8; SEC1_UNCOMPRESSED_LEN];
-    out.copy_from_slice(bytes);
+    out.copy_from_slice(point.as_bytes());
     out
 }
 
-fn reject_der(signature: &[u8]) -> Result<(), TvcError> {
-    if signature.len() != RAW_P256_SIGNATURE_LEN {
-        if signature.first() == Some(&ASN1_SEQUENCE_TAG) {
-            return Err(TvcError::new(ErrorCode::DerSignatureRejected));
-        }
-        return Err(TvcError::new(ErrorCode::InvalidSignature));
-    }
-    Ok(())
+/// Normalizes a 64-byte raw P-256 ECDSA signature `(r || s)` to low-S.
+pub fn normalize_p256_low_s(raw: &[u8]) -> Result<[u8; RAW_P256_SIGNATURE_LEN], TvcError> {
+    let signature =
+        Signature::from_slice(raw).map_err(|_| TvcError::new(ErrorCode::InvalidSignature))?;
+    Ok(signature
+        .normalize_s()
+        .unwrap_or(signature)
+        .to_bytes()
+        .into())
 }
 
 /// Sign `digest` with a prehash API. The digest MUST already be SHA-256(message).
@@ -52,7 +63,11 @@ pub fn sign_p256_prehash(
     let signature: Signature = signing_key
         .sign_prehash(digest)
         .map_err(|_| TvcError::new(ErrorCode::InvalidSignature))?;
-    Ok(signature.normalize_s().to_bytes().into())
+    Ok(signature
+        .normalize_s()
+        .unwrap_or(signature)
+        .to_bytes()
+        .into())
 }
 
 /// Verify a 64-byte raw low-S signature over an already hashed digest.
@@ -62,10 +77,17 @@ pub fn verify_p256_prehash(
     signature: &[u8],
 ) -> Result<(), TvcError> {
     let public = parse_uncompressed_sec1(public_sec1)?;
-    reject_der(signature)?;
+    if signature.len() != RAW_P256_SIGNATURE_LEN {
+        let code = if signature.first() == Some(&0x30) {
+            ErrorCode::DerSignatureRejected
+        } else {
+            ErrorCode::InvalidSignature
+        };
+        return Err(TvcError::new(code));
+    }
     let signature =
         Signature::from_slice(signature).map_err(|_| TvcError::new(ErrorCode::InvalidSignature))?;
-    if signature.normalize_s() != signature {
+    if signature.normalize_s().is_some() {
         return Err(TvcError::new(ErrorCode::HighSSignature));
     }
     VerifyingKey::from(public)

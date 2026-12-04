@@ -1,5 +1,7 @@
-import { localService, lowerHex, owner } from "../src/lib.js";
+import { encodeLowerHex } from "@heliuslabs/spr-decryption-service";
 
-const service = localService();
+import { hostedService, owner } from "../src/lib.js";
+
+const service = hostedService();
 const recipient = await service.address((await owner()).address);
-console.log(`ok viewing_public_key=${lowerHex(recipient.viewingPublicKey.toBytes())}`);
+console.log(`ok viewing_public_key=${encodeLowerHex(recipient.viewingPublicKey.toBytes())}`);

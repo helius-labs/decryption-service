@@ -1,178 +1,128 @@
-// Covers INV-15 (ES384 COSE_Sign1 & X.509 chain) and INV-16 (attestation shape, PCR0-3, PCR17, replica key, clock skew).
+// Covers INV-15 and INV-16 (the Nitro attestation is checked by `@turnkey/crypto` against the hash and
+// PCR0-3 of the manifest the pinned set approved, and any refusal is `BootProofUnverified`).
+// No test here accepts a genuine attestation end to end: that needs a live enclave's document,
+// its manifest, and an App Proof from its ephemeral key.
 
-import { p256 } from "@noble/curves/p256";
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { MAX_CLOCK_SKEW_MS } from "../../src/wire/constants.js";
-import { encodeLowerHex } from "../../src/wire/hex.js";
-import {
-  appProof,
-  bootProof,
-  EXPECTED_PCRS,
-  label,
-  MANIFEST_DIGEST,
-  NOW_MS,
-  pcr,
-  type AttestationOverrides,
-} from "./boot-proof.testkit.js";
 
-const verifyChainMock = vi.hoisted(() => vi.fn());
+import { approvedManifest } from "../../src/attestation/manifest.js";
+import { TVC_APP_PROOF_SCHEME } from "../../src/wire/constants.js";
+import { canonicalizeJsonValue, encodeLowerHex } from "../../src/wire/encoding.js";
+import { deployment, signedManifestEnvelopeB64 } from "../support/manifest.js";
+import { qosPublic, secret, signP256Message } from "../support/p256.js";
 
-vi.mock("../../src/attestation/turnkey.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../src/attestation/turnkey.js")>()),
-  verifyTurnkeyAwsAttestation: verifyChainMock,
+const turnkey = vi.hoisted(() => ({
+  verifyWithQosPolicy: vi.fn(),
+  real: undefined as unknown as typeof import("@turnkey/crypto").verifyWithQosPolicy,
 }));
 
-const { isVerifiedBootProofValidAt, verifyBootProof } = await import("../../src/attestation/boot-proof.js");
+vi.mock("@turnkey/crypto", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@turnkey/crypto")>();
+  turnkey.real = actual.verifyWithQosPolicy;
+  return { ...actual, verifyWithQosPolicy: turnkey.verifyWithQosPolicy };
+});
 
-function verify(overrides: AttestationOverrides = {}, input: Record<string, unknown> = {}) {
-  return verifyBootProof({
-    ephemeralPublicKey: appProof().publicKey,
-    bootProof: bootProof(overrides),
-    expectedManifestSha256: encodeLowerHex(MANIFEST_DIGEST),
-    expectedPcrs: EXPECTED_PCRS,
-    nowMs: NOW_MS,
-    ...input,
-  } as Parameters<typeof verifyBootProof>[0]);
+const { verifyBootProof } = await import("../../src/attestation/boot-proof.js");
+
+/** A real AWS Nitro attestation document: the 2022 mock document from tkhq/qos. */
+const REAL_AWS_DOCUMENT_B64 = readFileSync(
+  new URL("../fixtures/qos-mock-attestation-doc.b64", import.meta.url),
+  "utf8",
+);
+
+const { operators, trust, manifest } = deployment("boot");
+const signingSecret = secret("boot-ephemeral-sign");
+const ephemeralPublicKey = qosPublic(secret("boot-ephemeral-enc"), signingSecret);
+const proofPayload = canonicalizeJsonValue({ timestampMs: "1750000000000" });
+const appProof = {
+  scheme: TVC_APP_PROOF_SCHEME,
+  public_key: ephemeralPublicKey,
+  proof_payload: proofPayload,
+  signature: encodeLowerHex(signP256Message(signingSecret, new TextEncoder().encode(proofPayload))),
+} as const;
+const bootProof = {
+  awsAttestationDocB64: "AA==",
+  ephemeralPublicKeyHex: ephemeralPublicKey,
+  qosManifestEnvelopeB64: signedManifestEnvelopeB64(manifest(), operators),
+};
+const UNVERIFIED = { code: "BootProofUnverified", message: "BootProofUnverified" };
+
+/** Runs Turnkey's own verifier and keeps the reason it gave, which `verifyBootProof` discards. */
+function throughRealVerifier(): { reason?: string } {
+  const seen: { reason?: string } = {};
+  turnkey.verifyWithQosPolicy.mockImplementation(async (...args: Parameters<typeof turnkey.real>) => {
+    try {
+      await turnkey.real(...args);
+    } catch (error) {
+      seen.reason = String(error);
+      throw error;
+    }
+  });
+  return seen;
 }
 
 describe("verifyBootProof", () => {
-  beforeEach(() => verifyChainMock.mockReset().mockResolvedValue(undefined));
-
-  it("accepts a well-formed attestation and validates the chain on the verifier clock", async () => {
-    const attestationMs = NOW_MS - 10_000n;
-    const verified = await verify();
-    expect(verified.attestationTimestampMs).toBe(attestationMs);
-    expect(verified.rootNotBeforeMs).toBeLessThan(NOW_MS);
-    expect(verified.rootNotAfterMs).toBeGreaterThan(NOW_MS);
-    expect(isVerifiedBootProofValidAt(verified, NOW_MS)).toBe(true);
-    expect(isVerifiedBootProofValidAt(verified, 0n)).toBe(false);
-    expect(isVerifiedBootProofValidAt(verified, attestationMs - MAX_CLOCK_SKEW_MS)).toBe(true);
-    expect(isVerifiedBootProofValidAt(verified, attestationMs - MAX_CLOCK_SKEW_MS - 1n)).toBe(false);
-    expect(isVerifiedBootProofValidAt(verified, verified.rootNotAfterMs + 1n)).toBe(false);
-    expect(verifyChainMock).toHaveBeenCalledTimes(1);
-    expect(verifyChainMock.mock.calls[0]?.[3]).toBe(Number(NOW_MS));
+  beforeEach(() => {
+    turnkey.verifyWithQosPolicy.mockReset().mockResolvedValue(undefined);
   });
 
-  it("accepts old boot evidence when a current App Proof proves the attested key is live", async () => {
-    const verified = await verify({}, { nowMs: NOW_MS + 86_400_000n });
-    expect(verified.attestationTimestampMs).toBe(NOW_MS - 10_000n);
-    expect(verifyChainMock).toHaveBeenCalledTimes(1);
-    expect(verifyChainMock.mock.calls[0]?.[3]).toBe(Number(NOW_MS + 86_400_000n));
+  it("hands Turnkey's verifier the proofs and the approved manifest's hash and PCR0-3", async () => {
+    await expect(verifyBootProof(appProof, bootProof, trust)).resolves.toBeUndefined();
+    const policy = approvedManifest(bootProof.qosManifestEnvelopeB64, trust);
+    expect(policy.allowedManifestSha256).toHaveLength(1);
+    expect(turnkey.verifyWithQosPolicy.mock.calls).toEqual([[
+      {
+        scheme: TVC_APP_PROOF_SCHEME,
+        publicKey: appProof.public_key,
+        proofPayload: appProof.proof_payload,
+        signature: appProof.signature,
+      },
+      {
+        awsAttestationDocB64: bootProof.awsAttestationDocB64,
+        ephemeralPublicKeyHex: bootProof.ephemeralPublicKeyHex,
+      },
+      policy,
+    ]]);
   });
 
-  it("rejects an attestation timestamped beyond the allowed clock skew", async () => {
-    await expect(verify({}, { nowMs: NOW_MS - 3_600_000n })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: timestamp",
+  it("reports a refusal by Turnkey's verifier as BootProofUnverified, without its reason", async () => {
+    turnkey.verifyWithQosPolicy.mockImplementation(async () => {
+      throw new Error("QOS PCR0 does not match policy");
     });
-    expect(verifyChainMock).not.toHaveBeenCalled();
+    await expect(verifyBootProof(appProof, bootProof, trust)).rejects.toMatchObject(UNVERIFIED);
   });
 
-  it("rejects a manifest digest that is not the attested user data", async () => {
-    await expect(
-      verify({}, { expectedManifestSha256: encodeLowerHex(label("other-manifest")) }),
-    ).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: bindings",
-    });
-    await expect(verify({}, { expectedManifestSha256: "" })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: bindings",
-    });
-    expect(verifyChainMock).not.toHaveBeenCalled();
+  it("never asks Turnkey's verifier about a manifest the pinned set did not approve", async () => {
+    const oneApproval = { ...bootProof, qosManifestEnvelopeB64: signedManifestEnvelopeB64(manifest(), [operators[0]]) };
+    await expect(verifyBootProof(appProof, oneApproval, trust)).rejects.toMatchObject(UNVERIFIED);
+    expect(turnkey.verifyWithQosPolicy).not.toHaveBeenCalled();
+  });
+});
+
+describe("verifyBootProof through the real @turnkey/crypto", () => {
+  it("passes an App Proof whose signature the real verifier accepts", async () => {
+    const seen = throughRealVerifier();
+    await expect(verifyBootProof(appProof, bootProof, trust)).rejects.toMatchObject(UNVERIFIED);
+    // The one-byte document is what it refuses, after the App Proof signature check.
+    expect(seen.reason).toBeDefined();
+    expect(seen.reason).not.toMatch(/signature|scheme|public key/i);
+
+    const forged = { ...appProof, signature: "11".repeat(64) };
+    await expect(verifyBootProof(forged, bootProof, trust)).rejects.toMatchObject(UNVERIFIED);
+    expect(seen.reason).toMatch(/Signature verification failed/);
   });
 
-  it("rejects identity PCRs that do not match the independently pinned values", async () => {
-    for (const index of [0, 1, 2, 3]) {
-      verifyChainMock.mockClear();
-      await expect(
-        verify({ pcrOverrides: { [index]: pcr(0xee) } }),
-      ).rejects.toMatchObject({
-        code: "BootProofUnverified",
-        message: "BootProofUnverified: bindings",
-      });
-      expect(verifyChainMock).not.toHaveBeenCalled();
-    }
-  });
+  it("gets a genuine AWS Nitro document through COSE and chain checks, then refuses its foreign key", async () => {
+    const seen = throughRealVerifier();
+    const real = { ...bootProof, awsAttestationDocB64: REAL_AWS_DOCUMENT_B64 };
+    await expect(verifyBootProof(appProof, real, trust)).rejects.toMatchObject(UNVERIFIED);
+    expect(seen.reason).toMatch(/Ephemeral pub keys .* should all match/);
 
-  it("rejects a live-manifest PCR17 that does not commit to this manifest and key", async () => {
-    await expect(verify({ pcrOverrides: { 17: pcr(0x99) } })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: bindings",
-    });
+    const bytes = Buffer.from(REAL_AWS_DOCUMENT_B64, "base64");
+    bytes[bytes.length - 1]! ^= 1;
+    const flipped = { ...real, awsAttestationDocB64: bytes.toString("base64") };
+    await expect(verifyBootProof(appProof, flipped, trust)).rejects.toMatchObject(UNVERIFIED);
+    expect(seen.reason).toMatch(/COSE_Sign1 ES384 verification failed/);
   });
-
-  it("rejects an attested key that differs from the App Proof key", async () => {
-    const other = Uint8Array.from([
-      ...p256.getPublicKey(label("other-encryption"), false),
-      ...p256.getPublicKey(label("other-signing"), false),
-    ]);
-    await expect(verify({ entries: { public_key: other } })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: bindings",
-    });
-  });
-
-  it("rejects a Boot Proof whose advertised ephemeral key is not the attested one", async () => {
-    const proof = bootProof();
-    await expect(
-      verify({}, { bootProof: { ...proof, ephemeralPublicKeyHex: "04".padEnd(260, "9") } }),
-    ).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: bindings",
-    });
-  });
-
-  it("rejects a non-null nonce, a non-SHA384 digest, and a missing module id", async () => {
-    await expect(verify({ entries: { nonce: label("n") } })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: shape",
-    });
-    await expect(verify({ entries: { digest: "SHA256" } })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: shape",
-    });
-    await expect(verify({ entries: { module_id: "" } })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: shape",
-    });
-  });
-
-  it("rejects an attestation that does not carry all 32 attestable PCRs", async () => {
-    await expect(verify({ pcrCount: 31 })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: shape",
-    });
-    await expect(verify({ pcrCount: 33 })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: shape",
-    });
-  });
-
-  it("rejects a truncated COSE_Sign1 envelope and undecodable base64", async () => {
-    await expect(verify({ coseLength: 3 })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: decode",
-    });
-    await expect(
-      verify({}, { bootProof: { ...bootProof(), awsAttestationDocB64: "!!!not base64!!!" } }),
-    ).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: decode",
-    });
-    expect(verifyChainMock).not.toHaveBeenCalled();
-  });
-
-  it("rejects a COSE_Sign1 protected header whose alg is not ES384", async () => {
-    await expect(verify({ protectedHeaders: Uint8Array.from([0xa1, 0x01, 0x26]) })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: shape",
-    });
-    await expect(verify({ protectedHeaders: new Uint8Array(0) })).rejects.toMatchObject({
-      code: "BootProofUnverified",
-      message: "BootProofUnverified: shape",
-    });
-    expect(verifyChainMock).not.toHaveBeenCalled();
-  });
-
 });

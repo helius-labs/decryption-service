@@ -1,129 +1,128 @@
 import { p256 } from "@noble/curves/p256";
-import { sha256 } from "@noble/hashes/sha256";
+import { sha256 } from "@noble/hashes/sha2";
 
-import {
-  MAX_U32,
-  MAX_U32_BIGINT,
-  SEC1_UNCOMPRESSED_LEN,
-  SHA384_LEN,
-} from "../wire/constants.js";
-import { decodeLowerHex, encodeLowerHex } from "../wire/hex.js";
-import { decodeDecimalU64 } from "../wire/decimal.js";
+import type { QosVerificationPolicy } from "@turnkey/crypto";
+
+import { SEC1_UNCOMPRESSED_LEN, SHA384_LEN } from "../wire/constants.js";
+import { decodeLowerHex, parseStrictJson, requireHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
-import { parseStrictJson } from "../wire/json.js";
-import type { ManifestSetPolicy, ReleasePolicy } from "../wire/types.js";
+import type { NetworkTrust } from "../wire/trust.js";
 import { parseUncompressedSec1 } from "../crypto/p256.js";
-import { decodeBase64, type QosIdentityPcrs } from "./boot-proof.js";
-import { qosJsonHash } from "./qos-json.js";
-import type { TurnkeyBootProofWire } from "./turnkey.js";
+
+/** Standard alphabet, padded, no whitespace, zero trailing bits: one encoding per byte string. */
+const CANONICAL_BASE64_RE =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/;
+
+export function isCanonicalBase64(value: unknown): value is string {
+  return typeof value === "string" && CANONICAL_BASE64_RE.test(value);
+}
 
 const td = new TextDecoder("utf-8", { fatal: true });
-const IDENTITY_PCR_INDICES = [0, 1, 2, 3] as const;
+const te = new TextEncoder();
 
-export type ApprovedManifest = {
-  readonly manifestSha256: string;
-  /** The exact PCR0–3 tuple from `policy.allowedQosIdentityPcrs` matched by the manifest. */
-  readonly matchedPcrs: QosIdentityPcrs;
-};
+export function qosJsonHash(value: unknown): Uint8Array {
+  return sha256(te.encode(canonicalizeQosJson(value)));
+}
+
+function qosJsonString(value: string): string {
+  if (/[\uD800-\uDFFF]/u.test(value)) throw new DecryptionServiceError("BootProofUnverified");
+  return JSON.stringify(value);
+}
 
 /**
- * Hash and matched PCR tuple of the Boot Proof manifest when the pinned manifest set approved it.
- * The caller must verify the Nitro attestation document against `matchedPcrs` so manifest and
- * attestation PCRs never mix across entries.
+ * QOS canonical JSON. Integer numbers become decimal strings, null object
+ * fields are omitted, and object keys sort by UTF-16 code units.
+ */
+function canonicalizeQosJson(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new DecryptionServiceError("BootProofUnverified");
+    return JSON.stringify(String(value));
+  }
+  if (typeof value === "string") return qosJsonString(value);
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalizeQosJson).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record)
+      .filter((key) => record[key] !== null && record[key] !== undefined)
+      .sort();
+    return `{${keys.map((key) => `${qosJsonString(key)}:${canonicalizeQosJson(record[key])}`).join(",")}}`;
+  }
+  throw new DecryptionServiceError("BootProofUnverified");
+}
+
+type Json = Record<string, unknown>;
+
+function object(value: unknown): Json {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new DecryptionServiceError("BootProofUnverified");
+  }
+  return value as Json;
+}
+
+/** An object with every `required` key and no key outside `required` and `optional`. */
+function fields(value: unknown, required: readonly string[], optional: readonly string[] = []): Json {
+  const record = object(value);
+  const known = Object.keys(record).every((key) => required.includes(key) || optional.includes(key));
+  if (!known || !required.every((key) => key in record)) {
+    throw new DecryptionServiceError("BootProofUnverified");
+  }
+  return record;
+}
+
+/**
+ * Accepts the QOS ManifestV2 envelope only when it is for the pinned namespace, manifest set, and
+ * Quorum key, runs without debug mode or a pivot environment, and carries approvals from a
+ * threshold of pinned members. Returns the manifest hash and the manifest's own PCR0-3, which the
+ * Nitro attestation must then match.
  */
 export function approvedManifest(
-  bootProof: TurnkeyBootProofWire,
-  policy: ReleasePolicy,
-): ApprovedManifest {
-  try {
-    const { digest, matchedPcrs } = approvedDigest(bootProof, policy);
-    return { manifestSha256: encodeLowerHex(digest), matchedPcrs };
-  } catch {
-    throw new DecryptionServiceError("BootProofUnverified", "manifest");
-  }
-}
-
-/**
- * Hash of the Boot Proof manifest when the pinned manifest set approved it.
- * The set, the Quorum key, the namespace, and allowed PCR0–3 tuples come from the policy.
- */
-export function approvedManifestSha256(
-  bootProof: TurnkeyBootProofWire,
-  policy: ReleasePolicy,
-): string {
-  return approvedManifest(bootProof, policy).manifestSha256;
-}
-
-function approvedDigest(
-  bootProof: TurnkeyBootProofWire,
-  policy: ReleasePolicy,
-): { digest: Uint8Array; matchedPcrs: QosIdentityPcrs } {
-  const envelope = parseStrictJson<unknown>(td.decode(decodeBase64(bootProof.qosManifestEnvelopeB64)));
-  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+  qosManifestEnvelopeB64: string,
+  trust: NetworkTrust,
+): QosVerificationPolicy {
+  if (!isCanonicalBase64(qosManifestEnvelopeB64)) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
-  const record = envelope as Record<string, unknown>;
-  const manifest = record.manifest;
-  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  const digest = qosJsonHash(manifest);
-  const body = manifest as Record<string, unknown>;
-  if (body.version !== "v2") {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  const pivot = body.pivot as Record<string, unknown> | undefined;
-  if (
-    !pivot ||
-    typeof pivot !== "object" ||
-    Array.isArray(pivot) ||
-    pivot.debugMode !== false ||
-    (pivot.env !== undefined &&
-      pivot.env !== null &&
-      (typeof pivot.env !== "object" || Array.isArray(pivot.env) || Object.keys(pivot.env).length > 0))
-  ) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  if (!sameManifestSet(policy.manifestSet, body.manifestSet)) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  requireApprovals(record.manifestSetApprovals, policy.manifestSet, digest);
-  const namespace = body.namespace as Record<string, unknown> | undefined;
-  const floor = decodeDecimalU64(policy.minimumManifestNonce);
-  if (
-    floor > MAX_U32_BIGINT ||
-    !namespace ||
-    namespace.name !== policy.namespace ||
-    nonce(namespace.nonce) < floor ||
-    namespace.quorumKey !== policy.quorumPublicKey
-  ) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  const enclave = body.enclave as Record<string, unknown> | undefined;
-  if (!enclave || !Array.isArray(policy.allowedQosIdentityPcrs)) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  const matchedPcrs = policy.allowedQosIdentityPcrs.find(
-    (pcrs) =>
-      enclave.pcr0 === pcrs[0] &&
-      enclave.pcr1 === pcrs[1] &&
-      enclave.pcr2 === pcrs[2] &&
-      enclave.pcr3 === pcrs[3],
+  const text = td.decode(Uint8Array.from(atob(qosManifestEnvelopeB64), (char) => char.charCodeAt(0)));
+  // The key sets `qos_core` accepts for a V2 envelope, its manifest, and its pivot.
+  const envelope = fields(parseStrictJson<unknown>(text), ["manifest", "manifestSetApprovals", "shareSetApprovals"]);
+  const manifest = fields(
+    envelope.manifest,
+    ["version", "namespace", "pivot", "manifestSet", "shareSet", "enclave"],
+    ["dns"],
   );
-  if (!matchedPcrs) {
+  const digest = qosJsonHash(manifest);
+  const pivot = fields(manifest.pivot, ["hash", "restart", "bridgeConfig", "debugMode", "args"], ["env"]);
+  const namespace = object(manifest.namespace);
+  const enclave = object(manifest.enclave);
+  if (
+    manifest.version !== "v2" ||
+    pivot.debugMode !== false ||
+    (pivot.env !== undefined && pivot.env !== null && Object.keys(object(pivot.env)).length > 0) ||
+    !sameManifestSet(trust.manifestSet, manifest.manifestSet) ||
+    namespace.name !== trust.namespace ||
+    namespace.quorumKey !== trust.quorumPublicKey
+  ) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
-  for (const index of IDENTITY_PCR_INDICES) {
-    if (decodeLowerHex(matchedPcrs[index]).length !== SHA384_LEN) {
-      throw new DecryptionServiceError("BootProofUnverified");
-    }
-  }
-  return { digest, matchedPcrs };
+  requireApprovals(envelope.manifestSetApprovals, trust.manifestSet, digest);
+  const pcr = (value: unknown) => requireHex(value as string, SHA384_LEN);
+  return {
+    allowedManifestSha256: [digest],
+    expectedPcrs: {
+      0: pcr(enclave.pcr0),
+      1: pcr(enclave.pcr1),
+      2: pcr(enclave.pcr2),
+      3: pcr(enclave.pcr3),
+    },
+  };
 }
 
-function sameManifestSet(pinned: ManifestSetPolicy, live: unknown): boolean {
-  if (!live || typeof live !== "object" || Array.isArray(live)) return false;
-  const set = live as Record<string, unknown>;
+function sameManifestSet(pinned: NetworkTrust["manifestSet"], live: unknown): boolean {
+  const set = object(live);
   const members = set.members;
   if (
     !Array.isArray(members) ||
@@ -135,52 +134,32 @@ function sameManifestSet(pinned: ManifestSetPolicy, live: unknown): boolean {
   return pinned.members.every((member) =>
     members.some((candidate) => {
       if (!candidate || typeof candidate !== "object") return false;
-      const liveMember = candidate as Record<string, unknown>;
+      const liveMember = candidate as Json;
       return liveMember.alias === member.alias && liveMember.pubKey === member.publicKey;
     }),
   );
 }
 
-function requireApprovals(live: unknown, pinned: ManifestSetPolicy, digest: Uint8Array): void {
+function requireApprovals(live: unknown, pinned: NetworkTrust["manifestSet"], digest: Uint8Array): void {
   if (!Array.isArray(live)) throw new DecryptionServiceError("BootProofUnverified");
   const seen = new Set<string>();
-  let accepted = 0;
   for (const approval of live) {
-    if (!approval || typeof approval !== "object") throw new DecryptionServiceError("BootProofUnverified");
-    const record = approval as Record<string, unknown>;
-    const member = record.member as Record<string, unknown> | undefined;
-    if (
-      !member ||
-      typeof member.alias !== "string" ||
-      typeof member.pubKey !== "string" ||
-      typeof record.signature !== "string"
-    ) {
-      throw new DecryptionServiceError("BootProofUnverified");
-    }
+    const record = object(approval);
+    const member = object(record.member);
     const pinnedMember = pinned.members.find(
       (candidate) => candidate.alias === member.alias && candidate.publicKey === member.pubKey,
     );
     if (!pinnedMember || seen.has(pinnedMember.publicKey)) {
       throw new DecryptionServiceError("BootProofUnverified");
     }
-    const key = decodeLowerHex(pinnedMember.publicKey);
     verifyManifestApproval(
-      key.subarray(SEC1_UNCOMPRESSED_LEN),
+      decodeLowerHex(pinnedMember.publicKey).subarray(SEC1_UNCOMPRESSED_LEN),
       digest,
-      decodeLowerHex(record.signature),
+      decodeLowerHex(record.signature as string),
     );
     seen.add(pinnedMember.publicKey);
-    accepted += 1;
   }
-  if (accepted < pinned.threshold) throw new DecryptionServiceError("BootProofUnverified");
-}
-
-function nonce(value: unknown): bigint {
-  const parsed = integer(value);
-  if (parsed === undefined || parsed < 0 || parsed > MAX_U32) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
-  return BigInt(parsed);
+  if (seen.size < pinned.threshold) throw new DecryptionServiceError("BootProofUnverified");
 }
 
 function integer(value: unknown): number | undefined {

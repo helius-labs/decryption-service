@@ -1,0 +1,22 @@
+{
+  "network": "devnet",
+  "namespace": "prod/tvc/c138b8e2-fc69-4f58-901e-bbed3ac17463",
+  "manifestSet": {
+    "threshold": 2,
+    "members": [
+      {
+        "alias": "decryption-service-devnet-operator-1",
+        "publicKey": "042ee3af215403546943e4d74b2f990341de37870df7a04da1416d1124cd5065f3d5018dc2bb644ce892f6fe3211297e84fefb70d03a8fa6b4fb3ecacbaf9289cb045aa9d3d1480bb3bd97f5f02245859c6c077840969a903b133de57d40f7c24810d59385d77daada8a3b71b5f27b9b9c66ed409b7c5ada9b499c80ebf3f27588e7"
+      },
+      {
+        "alias": "decryption-service-devnet-operator-2",
+        "publicKey": "04b4846e184ea71778ea2616bea3f83ac4e2bf6ab037eff06a1e9bfb9712bf7dc9752b8a633070450da8c05adabfceb967916dcb6eef52aee841d69f9acdc4bf5c0463ef8e6e3a792fbbfdc70bbe3d8aa6b235b9b8734cd00863b1862f28262e05e9c8ff971dc7a49f8b5293e231bb759af841d4307bcf914a243f5abda89c4f62ae"
+      },
+      {
+        "alias": "decryption-service-devnet-operator-3",
+        "publicKey": "041a21d866c5989188f5b6827053774d47ca07e989ff263ab78704624a3d97db34686c797a143a92062b7ca4f6fe6dec3dcc75fb4ca976928d32e4b07d33601747048b03b216c4d4a91fd56ca9828a51d70ed031ac0fdc18a7089a1a27bd336d694a88ed4b2b09db7a791a573b0545859aa22c2715c4d82a5d304cec3f432e0ee9f7"
+      }
+    ]
+  },
+  "quorumPublicKey": "044d6395e6b65e38348a3630118d5ee084caf76c7f0ba63425a95ee14a0d97da63f8d72eb6fb79338743599eb6959e4acc03c87509e7ee78e51755ae278371eb4a04abedf490335c47f47c4ddb5583ae3c8d6ccae6bec408bb7ccb7bdc37cd839b840d336e044e0bf50d9565d1de65e03eb2becf5ddafec615a2d6adc72a6d9dbc86"
+}

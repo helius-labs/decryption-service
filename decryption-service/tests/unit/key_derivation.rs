@@ -1,9 +1,10 @@
 //! Enclave deterministic key derivation and domain separation tests (INV-03).
 
 use qos_p256::P256Pair;
+use spr_decryption_wire::encoding::encode_lower_hex;
 use zeroize::Zeroizing;
 
-use crate::keys::{derive, master_seed};
+use crate::ops::keys::{derive, master_seed};
 
 #[test]
 fn keys_separate_addresses_and_seeds() {
@@ -22,10 +23,10 @@ fn derivation_vectors() {
     let keys = derive(&[0x5a; 32], &[0x11; 32]);
     assert_eq!(
         [
-            hex::encode(keys.viewing.secret_bytes().as_slice()),
-            hex::encode(keys.viewing.pubkey().as_bytes()),
-            hex::encode(keys.nullifier.secret().as_slice()),
-            hex::encode(keys.nullifier.pubkey().unwrap()),
+            encode_lower_hex(keys.viewing.secret_bytes().as_slice()),
+            encode_lower_hex(keys.viewing.pubkey().as_bytes()),
+            encode_lower_hex(keys.nullifier.secret().as_slice()),
+            encode_lower_hex(&keys.nullifier.pubkey().unwrap()),
         ],
         [
             "705f5cdb4710d0ec61f3c31de8ab02aca7e7ed958fec7eb07fe99b4e67c7c24e",
@@ -36,24 +37,7 @@ fn derivation_vectors() {
     );
     let quorum = P256Pair::from_master_seed(&Zeroizing::new([0x5a; 32])).unwrap();
     assert_eq!(
-        hex::encode(master_seed(&quorum).as_slice()),
+        encode_lower_hex(master_seed(&quorum).as_slice()),
         "324d90caf8a817fc7860be3d9e975f9fe977764a751f612d3195b5370a87bbc4"
     );
-}
-
-#[test]
-fn service_precomputes_quorum_master_seed() {
-    let ephemeral = P256Pair::from_master_seed(&Zeroizing::new([0x11; 32])).unwrap();
-    let quorum = P256Pair::from_master_seed(&Zeroizing::new([0x5a; 32])).unwrap();
-    let expected = master_seed(&quorum);
-    let release = crate::Release {
-        network: spr_decryption_wire::types::Network::Devnet,
-        security_domain_id: [0; 32],
-        release_id: "test".to_owned(),
-        quorum_key_id: "quorum-1".to_owned(),
-        quorum_key_epoch: 1,
-    };
-    let info = release.service_info([0; 32], [0; 32], &quorum);
-    let service = crate::Service::new(info, ephemeral, quorum);
-    assert_eq!(service.master_seed.as_slice(), expected.as_slice());
 }

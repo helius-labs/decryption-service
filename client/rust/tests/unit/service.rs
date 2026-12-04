@@ -1,25 +1,48 @@
-//! Decryption client tests covering INV-07 (pre-signing batch splitting and request ceiling),
-//! INV-09 (owner-signed half-open grant window <= 30m), INV-10 (local validation before key fetch
-//! or signature prompt), INV-13 (ordered batch decryption and cached nullifier secret), INV-18
-//! (reply App Proof, envelope, and plaintext verification), and INV-29 (expiry recheck after sign).
+//! Decryption client tests covering INV-05 (a reply sealed to another key is refused), INV-07
+//! (pre-signing batch splitting, request ceiling, and a plaintext count that matches each
+//! batch), INV-09 (owner-signed half-open grant window <= 30m), INV-10 (local validation before
+//! key fetch or signature prompt), INV-13 (ordered batch decryption and cached nullifier
+//! secret), INV-18 (reply App Proof, Boot Proof, envelope, and plaintext verification), and INV-21
+//! (the operator probe verifies a live endpoint and returns its manifest hash).
+//!
+//! Every stub reply carries a Boot Proof the session verifies in full, under the mock root.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+
+use base64::Engine;
 
 use ed25519_dalek::Signer;
 use p256::ecdsa::SigningKey;
-use qos_p256::encrypt::P256EncryptPair;
+use qos_core::protocol::services::boot::manifest::ManifestV2;
+use qos_p256::encrypt::{P256EncryptPair, P256EncryptPublic};
 use serde_json::{json, Value};
-use spr_decryption_wire::constants::{API_VERSION, TVC_APP_PROOF_SCHEME};
-use spr_decryption_wire::crypto::sign_p256_message;
-use spr_decryption_wire::decryption_service::{
-    parse_service_request, view_grant_digest, view_grant_message, MAX_VIEW_GRANT_MS,
-    SERVICE_PROOF_TYPE,
+use spr_decryption_wire::constants::{
+    API_VERSION, MAX_ENCRYPTED_RESPONSE_BYTES, QOS_P256_PUBLIC_LEN, TVC_APP_PROOF_SCHEME,
 };
-use spr_decryption_wire::encoding::{canonicalize_json_value, encode_lower_hex, parse_strict_json};
+use spr_decryption_wire::crypto::{result_digest, sign_p256_message};
+use spr_decryption_wire::encoding::{
+    canonicalize_json_value, encode_lower_hex, jcs_serialize, parse_strict_json,
+};
 use spr_decryption_wire::error::ErrorCode;
-use spr_decryption_wire::types::{EncryptedRequest, ManifestSetPolicy, Network, ReleasePolicy};
+use spr_decryption_wire::protocol::{
+    parse_canonical_service_request, service_request_digest, view_grant_digest, view_grant_message,
+    AppProof, DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedRequest, EncryptedResponse,
+    Network, OperationKind, ServiceOperation, ServiceResult, ViewGrant, MAX_VIEW_GRANT_MS,
+    NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
+};
+use spr_keypair::x25519::X25519Pubkey;
 
-use super::*;
+use super::exchange::{decrypt_items_with, exchange, fetch_address, ExchangeClient};
+use super::keys::{grant_owner, ServiceKeys, SignViewGrant, Utxo};
+use crate::attestation::tests::{
+    approved, manifest_under, mock_root_session, operator, replica_key, trust_pinning, Claims,
+    ATTESTED_MS,
+};
+use crate::attestation::{aws_root_der, BootProof};
+use crate::connection::{Session, Transport};
+use crate::{ClientError, OwnerSigner};
+use spr_decryption_wire::trust::NetworkTrust;
 
 struct Key(ed25519_dalek::SigningKey);
 
@@ -39,42 +62,17 @@ impl OwnerSigner for Key {
     }
 }
 
-fn policy() -> ReleasePolicy {
-    ReleasePolicy {
-        version: API_VERSION,
-        network: Network::Devnet,
-        security_domain_id: [0; 32],
-        namespace: "namespace".into(),
-        manifest_set: ManifestSetPolicy {
-            threshold: 1,
-            members: Vec::new(),
-        },
-        minimum_manifest_nonce: 0,
-        allowed_qos_identity_pcrs: vec![spr_decryption_wire::IdentityPcrs {
-            pcr0: [0; 48],
-            pcr1: [0; 48],
-            pcr2: [0; 48],
-            pcr3: [0; 48],
-        }],
-        quorum_key_id: "quorum".into(),
-        quorum_key_epoch: 1,
-        quorum_public_key: Vec::new(),
-        allowed_operations: Vec::new(),
-        max_encrypted_request_bytes: 1,
-        max_encrypted_response_bytes: 1,
-        turnkey_trust_root_id: "root".into(),
-        valid_from_ms: 0,
-        expires_at_ms: 1,
-        revocation_epoch: 0,
-    }
+/// The stub sessions' clock.
+const NOW_MS: u64 = ATTESTED_MS;
+
+fn target() -> NetworkTrust {
+    trust_pinning(&manifest_under(1, &[&operator(1)]))
 }
 
-fn grant_for(grantee: &Key, not_before_ms: u64, expiry_ms: u64) -> SignViewGrant<'static> {
+fn grant_for(grantee: &Key, not_before_ms: u64, expiry_ms: u64) -> SignViewGrant {
     SignViewGrant {
         grantee: grantee.pubkey(),
         network: Network::Devnet,
-        quorum_key_id: "quorum",
-        quorum_key_epoch: 1,
         not_before_ms,
         expiry_ms,
     }
@@ -91,7 +89,7 @@ fn code(error: ClientError) -> ErrorCode {
 fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
     let owner = Key::from_seed(1);
     let grantee = Key::from_seed(2);
-    let grant = grant_for(&grantee, 1_000, 1_000 + MAX_VIEW_GRANT_MS)
+    let grant = grant_for(&grantee, NOW_MS, NOW_MS + MAX_VIEW_GRANT_MS)
         .sign(&owner)
         .expect("grant");
     let digest = view_grant_digest(&grant).expect("digest");
@@ -104,30 +102,19 @@ fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
         )
         .expect("owner signature");
 
-    let operation =
-        decrypt_operation(&grantee, Vec::new(), Some(&grant), &policy(), 1_000).expect("decrypt");
-    let ServiceOperation::Decrypt {
-        signer,
-        grant: carried,
-        ..
-    } = operation
-    else {
-        panic!("decrypt operation");
-    };
-    assert_eq!(signer, bs58::encode(grantee.pubkey()).into_string());
     assert_eq!(
-        carried.expect("grant").owner,
-        bs58::encode(owner.pubkey()).into_string()
+        grant_owner(&grantee, &grant, &target(), NOW_MS).expect("grant owner"),
+        owner.pubkey()
     );
 
     let other = Key::from_seed(3);
     assert_eq!(
-        code(grant_owner(&other, &grant, &policy(), 1_000).expect_err("grantee")),
+        code(grant_owner(&other, &grant, &target(), NOW_MS).expect_err("grantee")),
         ErrorCode::InvalidSignature
     );
     assert_eq!(
         code(
-            grant_owner(&grantee, &grant, &policy(), 1_000 + MAX_VIEW_GRANT_MS)
+            grant_owner(&grantee, &grant, &target(), NOW_MS + MAX_VIEW_GRANT_MS)
                 .expect_err("expired")
         ),
         ErrorCode::ExpiredRequest
@@ -136,30 +123,14 @@ fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
     let mut other_network = grant.clone();
     other_network.network = Network::Mainnet;
     assert_eq!(
-        code(grant_owner(&grantee, &other_network, &policy(), 1_000).expect_err("network")),
-        ErrorCode::InvalidSignature
+        code(grant_owner(&grantee, &other_network, &target(), NOW_MS).expect_err("network")),
+        ErrorCode::NetworkMismatch
     );
 
     // Not yet valid (now < not_before_ms).
     assert_eq!(
-        code(grant_owner(&grantee, &grant, &policy(), 999).expect_err("not yet valid")),
+        code(grant_owner(&grantee, &grant, &target(), NOW_MS - 1).expect_err("not yet valid")),
         ErrorCode::ExpiredRequest
-    );
-
-    // Mismatched quorum_key_id and quorum_key_epoch.
-    let mut wrong_quorum_id = grant.clone();
-    wrong_quorum_id.quorum_key_id = "other-quorum".into();
-    assert_eq!(
-        code(grant_owner(&grantee, &wrong_quorum_id, &policy(), 1_000).expect_err("quorum id")),
-        ErrorCode::InvalidSignature
-    );
-    let mut wrong_quorum_epoch = grant.clone();
-    wrong_quorum_epoch.quorum_key_epoch = 2;
-    assert_eq!(
-        code(
-            grant_owner(&grantee, &wrong_quorum_epoch, &policy(), 1_000).expect_err("quorum epoch")
-        ),
-        ErrorCode::InvalidSignature
     );
 }
 
@@ -221,21 +192,21 @@ fn high_s_signature(low_s: &[u8; 64]) -> Vec<u8> {
 }
 
 #[derive(Clone, Copy)]
-enum ReplyMutation {
+pub(super) enum ReplyMutation {
     None,
     ProofType,
-    ProofVersion,
-    ProofRequestId,
+    ProofRemovedVersion,
+    ProofRemovedRequestId,
     ProofRequestDigest,
     ProofResultDigest,
     ProofOperation,
     ProofExtraField,
+    ProofNoTimestamp,
+    ProofNumericTimestamp,
     ProofNonCanonicalPayload,
     ProofWrongScheme,
     ProofBadSignature,
     ProofHighSSignature,
-    ResponseWrongVersion,
-    ResponseWrongRequestId,
     ResponseOversizedEncryptedResult,
     ResponseTamperedCiphertext,
     EnvelopeWrongReceiver,
@@ -243,67 +214,86 @@ enum ReplyMutation {
     PlaintextWrongResultVariant,
 }
 
-struct StubChecker {
-    policy: ReleasePolicy,
+pub(super) struct StubServer {
+    pub(super) trust: NetworkTrust,
+    manifest: ManifestV2,
     quorum: P256EncryptPair,
     replica_signing_secret: [u8; 32],
-    replica_public: Vec<u8>,
-    now_ms: Cell<u64>,
+    replica_public: [u8; QOS_P256_PUBLIC_LEN],
     mutation: ReplyMutation,
-    posts: Cell<usize>,
-    reply_checks: Cell<usize>,
+    /// The URL and API key of each POST, `None` for one sent without a key.
+    pub(super) posts: RefCell<Vec<(String, Option<String>)>>,
     batch_sizes: RefCell<Vec<usize>>,
+    /// How many plaintexts each successive `Decrypt` reply adds to or drops from its batch.
+    plaintext_deltas: RefCell<VecDeque<isize>>,
+    /// The Boot Proof served with each reply.
+    boot: BootProof,
 }
 
-impl StubChecker {
-    fn new(mutation: ReplyMutation, max_request: u32, max_response: u32) -> Self {
+impl StubServer {
+    /// A replica whose manifest one operator approved, and the trust that pins it.
+    pub(super) fn new(mutation: ReplyMutation) -> Self {
         let quorum = P256EncryptPair::generate();
         let quorum_sign = SigningKey::from_slice(&[7u8; 32])
             .unwrap()
             .verifying_key()
-            .to_sec1_point(false);
-        let mut quorum_public = Vec::with_capacity(QOS_P256_PUBLIC_LEN);
-        quorum_public.extend_from_slice(&quorum.public_key().to_bytes());
-        quorum_public.extend_from_slice(quorum_sign.as_bytes());
+            .to_encoded_point(false);
+        let quorum_public = [&quorum.public_key().to_bytes(), quorum_sign.as_bytes()].concat();
 
-        let replica_enc = P256EncryptPair::generate();
         let replica_signing_secret = [8u8; 32];
-        let replica_sign = SigningKey::from_slice(&replica_signing_secret)
-            .unwrap()
-            .verifying_key()
-            .to_sec1_point(false);
-        let mut replica_public = Vec::with_capacity(QOS_P256_PUBLIC_LEN);
-        replica_public.extend_from_slice(&replica_enc.public_key().to_bytes());
-        replica_public.extend_from_slice(replica_sign.as_bytes());
+        let replica_public = replica_key(&replica_signing_secret);
 
-        let mut policy = policy();
-        policy.quorum_public_key = quorum_public;
-        policy.allowed_operations = vec![
-            OperationKind::ServicePublicKeys,
-            OperationKind::ServiceDecrypt,
-        ];
-        policy.max_encrypted_request_bytes = max_request;
-        policy.max_encrypted_response_bytes = max_response;
-        policy.valid_from_ms = 0;
-        policy.expires_at_ms = 10_000;
+        let approver = operator(1);
+        let mut manifest = manifest_under(1, &[&approver]);
+        manifest.namespace.quorum_key = quorum_public;
+        let boot = BootProof {
+            attestation: Claims::of(&manifest, &replica_public).attest(),
+            ephemeral_public_key: replica_public,
+            manifest_envelope: approved(&manifest, &[&approver]),
+        };
 
         Self {
-            policy,
+            trust: trust_pinning(&manifest),
+            manifest,
             quorum,
             replica_signing_secret,
             replica_public,
-            now_ms: Cell::new(1_000),
             mutation,
-            posts: Cell::new(0),
-            reply_checks: Cell::new(0),
+            posts: RefCell::new(Vec::new()),
             batch_sizes: RefCell::new(Vec::new()),
+            plaintext_deltas: RefCell::new(VecDeque::new()),
+            boot,
         }
     }
 
+    fn session(&self) -> Session {
+        mock_root_session(self.trust.clone(), || NOW_MS)
+    }
+
+    fn client<'a>(&'a self, session: &'a Session) -> ExchangeClient<'a> {
+        ExchangeClient {
+            session,
+            transport: self,
+            api_key: Some("test-key"),
+        }
+    }
+
+    fn posts(&self) -> usize {
+        self.posts.borrow().len()
+    }
+
     fn sign_proof(&self, payload_json: &str) -> AppProof {
-        let sig = sign_p256_message(&self.replica_signing_secret, payload_json.as_bytes()).unwrap();
+        // The replica signs the bytes it sends, so only the canonical-form check can reject them.
+        let proof_payload = match self.mutation {
+            ReplyMutation::ProofNonCanonicalPayload => format!(" {payload_json}"),
+            _ => payload_json.to_owned(),
+        };
+        let sig =
+            sign_p256_message(&self.replica_signing_secret, proof_payload.as_bytes()).unwrap();
         let signature = match self.mutation {
-            ReplyMutation::ProofBadSignature => vec![0u8; 64],
+            ReplyMutation::ProofBadSignature | ReplyMutation::ResponseOversizedEncryptedResult => {
+                vec![0u8; 64]
+            }
             ReplyMutation::ProofHighSSignature => high_s_signature(&sig),
             _ => sig.to_vec(),
         };
@@ -311,41 +301,20 @@ impl StubChecker {
             ReplyMutation::ProofWrongScheme => "SIGNATURE_SCHEME_TK_API_P256".into(),
             _ => TVC_APP_PROOF_SCHEME.into(),
         };
-        let proof_payload = match self.mutation {
-            ReplyMutation::ProofNonCanonicalPayload => format!(" {payload_json}"),
-            _ => payload_json.to_owned(),
-        };
         AppProof {
             scheme,
-            public_key: self.replica_public.clone(),
+            public_key: self.replica_public.to_vec(),
             proof_payload,
             signature,
         }
     }
-}
 
-impl CheckReply for StubChecker {
-    fn policy(&self) -> Result<ReleasePolicy, ClientError> {
-        Ok(self.policy.clone())
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.now_ms.get()
-    }
-
-    fn gate(&self) -> Result<(), ClientError> {
-        let now = self.now_ms.get();
-        if now < self.policy.valid_from_ms || now > self.policy.expires_at_ms {
-            return Err(TvcError::new(ErrorCode::ExpiredRequest).into());
-        }
-        Ok(())
-    }
-
-    fn post_operation(&self, body: &str, _limit: usize) -> Result<Vec<u8>, ClientError> {
-        self.posts.set(self.posts.get() + 1);
+    fn reply(&self, body: &str) -> Vec<u8> {
         let wire: EncryptedRequest = parse_strict_json(body).unwrap();
         let plain = self.quorum.decrypt(&wire.ciphertext).unwrap();
-        let req = parse_service_request(std::str::from_utf8(&plain).unwrap()).unwrap();
+        let req = parse_canonical_service_request(std::str::from_utf8(&plain).unwrap())
+            .unwrap()
+            .0;
         let req_digest = service_request_digest(&req).unwrap();
 
         let result_struct = match (&req.operation, self.mutation) {
@@ -361,8 +330,13 @@ impl CheckReply for StubChecker {
             },
             (ServiceOperation::Decrypt { items, .. }, _) => {
                 self.batch_sizes.borrow_mut().push(items.len());
+                let mut plaintexts: Vec<Vec<u8>> =
+                    items.iter().map(|i| i.ciphertext.clone()).collect();
+                let delta = self.plaintext_deltas.borrow_mut().pop_front().unwrap_or(0);
+                plaintexts.truncate(plaintexts.len().saturating_add_signed(delta.min(0)));
+                plaintexts.extend((0..delta).map(|_| vec![0xee]));
                 ServiceResult::Decrypt(DecryptedOutputs {
-                    plaintexts: items.iter().map(|i| i.ciphertext.clone()).collect(),
+                    plaintexts,
                     nullifier_secret: [9u8; NULLIFIER_SECRET_LEN],
                 })
             }
@@ -382,81 +356,74 @@ impl CheckReply for StubChecker {
 
         let mut payload: Value = json!({
             "type": SERVICE_PROOF_TYPE,
-            "version": API_VERSION,
-            "request_id": encode_lower_hex(&req.request_id),
             "request_digest": encode_lower_hex(&req_digest),
             "result_digest": encode_lower_hex(&signed_result_digest),
             "operation": match req.operation.kind() {
                 OperationKind::ServicePublicKeys => "ServicePublicKeys",
                 OperationKind::ServiceDecrypt => "ServiceDecrypt",
             },
+            "timestampMs": ATTESTED_MS.to_string(),
         });
         match self.mutation {
             ReplyMutation::ProofType => payload["type"] = json!("wrong"),
-            ReplyMutation::ProofVersion => payload["version"] = json!(API_VERSION + 1),
-            ReplyMutation::ProofRequestId => payload["request_id"] = json!("00".repeat(32)),
+            ReplyMutation::ProofRemovedVersion => payload["version"] = json!(API_VERSION),
+            ReplyMutation::ProofRemovedRequestId => payload["request_id"] = json!("00".repeat(32)),
             ReplyMutation::ProofRequestDigest => payload["request_digest"] = json!("00".repeat(32)),
             ReplyMutation::ProofResultDigest => payload["result_digest"] = json!("00".repeat(32)),
             ReplyMutation::ProofOperation => payload["operation"] = json!("ServiceDecrypt"),
             ReplyMutation::ProofExtraField => {
                 payload["sealed_seed_digest"] = json!("00".repeat(32));
             }
+            ReplyMutation::ProofNoTimestamp => {
+                payload.as_object_mut().unwrap().remove("timestampMs");
+            }
+            ReplyMutation::ProofNumericTimestamp => payload["timestampMs"] = json!(ATTESTED_MS),
             _ => {}
         }
         let proof_payload = canonicalize_json_value(&payload).unwrap();
         let proof = self.sign_proof(&proof_payload);
 
-        let mut response_version = API_VERSION;
-        let mut response_request_id = req.request_id;
         match self.mutation {
-            ReplyMutation::ResponseWrongVersion => response_version = API_VERSION + 1,
-            ReplyMutation::ResponseWrongRequestId => response_request_id = [0u8; 32],
             ReplyMutation::ResponseOversizedEncryptedResult => {
-                encrypted_result = vec![0u8; self.policy.max_encrypted_response_bytes as usize + 1];
+                encrypted_result = vec![0u8; MAX_ENCRYPTED_RESPONSE_BYTES as usize + 1];
             }
             ReplyMutation::ResponseTamperedCiphertext => encrypted_result.push(0),
             _ => {}
         }
 
         let response = EncryptedResponse {
-            version: response_version,
-            request_id: response_request_id,
             encrypted_result,
             tvc_app_proof: proof,
         };
-        Ok(jcs_serialize(&response).unwrap().into_bytes())
-    }
-
-    fn open_http(
-        &self,
-        body: &[u8],
-    ) -> Result<(EncryptedResponse, Option<BootProof>), ClientError> {
-        let text = std::str::from_utf8(body).unwrap();
-        Ok((parse_strict_json(text)?, None))
-    }
-
-    fn check_reply(
-        &self,
-        proof: &AppProof,
-        request_digest: &[u8; SHA256_LEN],
-        encrypted_result: &[u8],
-        request: &ServiceRequest,
-        _: Option<&BootProof>,
-    ) -> Result<(), ClientError> {
-        self.reply_checks.set(self.reply_checks.get() + 1);
-        verify_app_signature(proof)?;
-        bind_operation_proof(proof, request_digest, encrypted_result, request)
+        let response_json = jcs_serialize(&response).unwrap();
+        let boot = &self.boot;
+        let base64 = base64::engine::general_purpose::STANDARD;
+        format!(
+            r#"{{"response":{response_json},"bootProof":{{"awsAttestationDocB64":"{}","ephemeralPublicKeyHex":"{}","qosManifestEnvelopeB64":"{}"}}}}"#,
+            base64.encode(&boot.attestation),
+            encode_lower_hex(&boot.ephemeral_public_key),
+            base64.encode(&boot.manifest_envelope),
+        )
+        .into_bytes()
     }
 }
 
-impl OpenNotes for StubChecker {
-    fn decrypt_items(
+impl Transport for StubServer {
+    fn post_with_api_key(
         &self,
-        signer: &dyn OwnerSigner,
-        items: Vec<DecryptItem>,
-        grant: Option<&ViewGrant>,
-    ) -> Result<DecryptedOutputs, ClientError> {
-        decrypt_items_with(self, signer, items, grant)
+        url: &str,
+        api_key: &str,
+        body: &str,
+        _: usize,
+    ) -> Result<Vec<u8>, ClientError> {
+        let post = (url.to_owned(), Some(api_key.to_owned()));
+        self.posts.borrow_mut().push(post);
+        Ok(self.reply(body))
+    }
+
+    fn post(&self, url: &str, body: &str, _: usize) -> Result<Vec<u8>, ClientError> {
+        self.posts.borrow_mut().push((url.to_owned(), None));
+        Ok(self.reply(body))
     }
 }
 
@@ -465,38 +432,46 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
     let owner = Key::from_seed(11).pubkey();
 
     // Positive control: untouched reply opens and yields the expected address.
-    let ok_checker = StubChecker::new(ReplyMutation::None, 1_000_000, 1_000_000);
-    let address = fetch_address(&ok_checker, &owner).expect("valid reply opens");
+    let ok_server = StubServer::new(ReplyMutation::None);
+    let ok_session = ok_server.session();
+    let address = fetch_address(ok_server.client(&ok_session), &owner).expect("valid reply opens");
     assert_eq!(
         address.viewing_pubkey,
         X25519Pubkey::from_u([3u8; 32]).unwrap()
     );
     assert_eq!(address.nullifier_pubkey, [4u8; 32]);
-    assert_eq!(ok_checker.reply_checks.get(), 1);
 
     let protocol_cases = [
-        (ReplyMutation::ProofType, ErrorCode::ReleaseBindingMismatch),
+        (ReplyMutation::ProofType, ErrorCode::ReplyBindingMismatch),
         (
-            ReplyMutation::ProofVersion,
-            ErrorCode::ReleaseBindingMismatch,
+            ReplyMutation::ProofRemovedVersion,
+            ErrorCode::UnknownJsonField,
         ),
         (
-            ReplyMutation::ProofRequestId,
-            ErrorCode::ReleaseBindingMismatch,
+            ReplyMutation::ProofRemovedRequestId,
+            ErrorCode::UnknownJsonField,
         ),
         (
             ReplyMutation::ProofRequestDigest,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
         (
             ReplyMutation::ProofResultDigest,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
         (
             ReplyMutation::ProofOperation,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
         (ReplyMutation::ProofExtraField, ErrorCode::UnknownJsonField),
+        (
+            ReplyMutation::ProofNoTimestamp,
+            ErrorCode::TurnkeyEvidenceInvalid,
+        ),
+        (
+            ReplyMutation::ProofNumericTimestamp,
+            ErrorCode::TurnkeyEvidenceInvalid,
+        ),
         (
             ReplyMutation::ProofNonCanonicalPayload,
             ErrorCode::TurnkeyEvidenceInvalid,
@@ -514,12 +489,8 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
             ErrorCode::HighSSignature,
         ),
         (
-            ReplyMutation::ResponseWrongVersion,
-            ErrorCode::ReleaseBindingMismatch,
-        ),
-        (
             ReplyMutation::ResponseTamperedCiphertext,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
         (
             ReplyMutation::PlaintextNonCanonicalJson,
@@ -527,101 +498,86 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
         ),
         (
             ReplyMutation::PlaintextWrongResultVariant,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
     ];
     for (mutation, expected) in protocol_cases {
-        let checker = StubChecker::new(mutation, 1_000_000, 1_000_000);
-        let err = fetch_address(&checker, &owner).expect_err("tampered reply must fail");
+        let server = StubServer::new(mutation);
+        let session = server.session();
+        let err =
+            fetch_address(server.client(&session), &owner).expect_err("tampered reply must fail");
         assert_eq!(code(err), expected);
     }
 
-    // Wrong response request_id and oversized encrypted_result are rejected before check_reply.
-    let wrong_id = StubChecker::new(ReplyMutation::ResponseWrongRequestId, 1_000_000, 1_000_000);
-    assert_eq!(
-        code(fetch_address(&wrong_id, &owner).expect_err("wrong request_id")),
-        ErrorCode::ReleaseBindingMismatch
-    );
-    assert_eq!(wrong_id.reply_checks.get(), 0);
-
-    let oversized = StubChecker::new(
-        ReplyMutation::ResponseOversizedEncryptedResult,
-        1_000_000,
-        256,
-    );
+    // An oversized encrypted_result carries a bad App Proof signature too, proving it is
+    // rejected before signature and Boot Proof verification.
+    let oversized = StubServer::new(ReplyMutation::ResponseOversizedEncryptedResult);
+    let oversized_session = oversized.session();
     assert!(matches!(
-        fetch_address(&oversized, &owner),
+        fetch_address(oversized.client(&oversized_session), &owner),
         Err(ClientError::ResponseTooLarge)
     ));
-    assert_eq!(oversized.reply_checks.get(), 0);
 
     // Ciphertext encrypted to another receiver key fails envelope decryption.
-    let wrong_receiver =
-        StubChecker::new(ReplyMutation::EnvelopeWrongReceiver, 1_000_000, 1_000_000);
+    let wrong_receiver = StubServer::new(ReplyMutation::EnvelopeWrongReceiver);
+    let wrong_receiver_session = wrong_receiver.session();
     assert!(matches!(
-        fetch_address(&wrong_receiver, &owner),
+        fetch_address(wrong_receiver.client(&wrong_receiver_session), &owner),
         Err(ClientError::InvalidEnvelope)
     ));
 }
 
-struct CountingSigner<'a> {
+struct CountingSigner {
     inner: Key,
     signs: Cell<usize>,
-    on_sign: Option<Box<dyn Fn() + 'a>>,
 }
 
-impl OwnerSigner for CountingSigner<'_> {
+impl OwnerSigner for CountingSigner {
     fn pubkey(&self) -> [u8; 32] {
         self.inner.pubkey()
     }
 
     fn sign_offchain(&self, message: &[u8]) -> Result<[u8; 64], ClientError> {
         self.signs.set(self.signs.get() + 1);
-        if let Some(hook) = &self.on_sign {
-            hook();
-        }
         self.inner.sign_offchain(message)
     }
 }
 
-fn note_with_payload(tag: u8, len: usize) -> Note {
-    Note {
+fn utxo_with_payload(tag: u8, len: usize) -> Utxo {
+    Utxo {
         ciphertext: vec![tag; len],
         ephemeral_viewing_public_key: [2u8; X25519_PUBLIC_KEY_LEN],
         salt: vec![3u8; 16],
         slot_index: u64::from(tag),
-        label: spr_decryption_wire::DecryptLabel::Transfer,
+        label: DecryptLabel::Transfer,
     }
 }
 
+/// A UTXO of this size is a quarter of an 11.2 MiB request: four exceed the 10 MiB ceiling and
+/// two fit under it.
+const QUARTER_OVER: usize = 700 * 1024;
+
 #[test]
 fn service_keys_splits_batches_before_signing_and_preserves_order() {
-    // 2 notes of 500 bytes (~6 KB hex-encrypted) fit under 7_500 bytes; 4 notes (~11 KB) split 2+2.
-    let checker = StubChecker::new(ReplyMutation::None, 7_500, 1_000_000);
-    let signer = CountingSigner {
-        inner: Key::from_seed(12),
-        signs: Cell::new(0),
-        on_sign: None,
-    };
-    let mut keys = open_keys(&checker, &signer).unwrap();
-    let notes = vec![
-        note_with_payload(1, 500),
-        note_with_payload(2, 500),
-        note_with_payload(3, 500),
-        note_with_payload(4, 500),
-    ];
+    let server = StubServer::new(ReplyMutation::None);
+    let session = server.session();
+    let signer = counting(12);
+    let client = server.client(&session);
+    let address = fetch_address(client, &signer.pubkey()).unwrap();
+    let mut keys = ServiceKeys::new(client, &signer, address, None);
+    let utxos: Vec<Utxo> = (1..=4)
+        .map(|tag| utxo_with_payload(tag, QUARTER_OVER))
+        .collect();
 
-    let opened = keys.decrypt(&notes).unwrap();
-    assert_eq!(
-        opened,
-        vec![vec![1; 500], vec![2; 500], vec![3; 500], vec![4; 500]]
-    );
-    assert_eq!(*checker.batch_sizes.borrow(), vec![2, 2]);
+    let opened = keys.decrypt(&utxos).unwrap();
+    let expected: Vec<Vec<u8>> = (1..=4).map(|tag| vec![tag; QUARTER_OVER]).collect();
+    assert!(opened == expected);
+    assert_eq!(*server.batch_sizes.borrow(), vec![2, 2]);
     // Pre-signing ceiling rejected the 4-item batch before prompting the signer.
     assert_eq!(signer.signs.get(), 2);
 
     // Nullifier secret was cached from the first batch: no extra signature or post.
-    let posts_before = checker.posts.get();
+    let posts_before = server.posts();
     assert_eq!(
         keys.nullifier_secret().unwrap(),
         [9u8; NULLIFIER_SECRET_LEN]
@@ -629,37 +585,233 @@ fn service_keys_splits_batches_before_signing_and_preserves_order() {
     let seed_a = keys.transaction_viewing_seed().unwrap();
     let seed_b = keys.transaction_viewing_seed().unwrap();
     assert_eq!(seed_a, seed_b);
-    assert_eq!(checker.posts.get(), posts_before);
+    assert_eq!(server.posts(), posts_before);
     assert_eq!(signer.signs.get(), 2);
 
-    // A single note exceeding the request ceiling fails before signing or sending.
-    let oversized_note = note_with_payload(9, 4_000);
+    // A single UTXO exceeding the request ceiling fails before signing or sending.
     let err = keys
-        .decrypt(&[oversized_note])
-        .expect_err("oversized single note must fail");
+        .decrypt(&[utxo_with_payload(9, 4 * QUARTER_OVER)])
+        .expect_err("oversized single UTXO must fail");
     assert_eq!(code(err), ErrorCode::RequestTooLarge);
     assert_eq!(signer.signs.get(), 2);
-    assert_eq!(checker.posts.get(), posts_before);
+    assert_eq!(server.posts(), posts_before);
+}
+
+fn counting(seed: u8) -> CountingSigner {
+    CountingSigner {
+        inner: Key::from_seed(seed),
+        signs: Cell::new(0),
+    }
 }
 
 #[test]
-fn exchange_refuses_to_send_when_release_expires_during_signing() {
-    let checker = StubChecker::new(ReplyMutation::None, 1_000_000, 1_000_000);
-    let expired = Cell::new(false);
-    // Advance the checker's clock past expires_at_ms inside sign_offchain.
-    let checker_ref = &checker;
-    let signer = CountingSigner {
-        inner: Key::from_seed(13),
-        signs: Cell::new(0),
-        on_sign: Some(Box::new(|| {
-            expired.set(true);
-            checker_ref.now_ms.set(checker_ref.policy.expires_at_ms + 1);
-        })),
+fn a_reply_with_the_wrong_number_of_plaintexts_is_refused() {
+    let utxos: Vec<Utxo> = (1..=4).map(|tag| utxo_with_payload(tag, 500)).collect();
+
+    for delta in [-1, 1] {
+        let server = StubServer::new(ReplyMutation::None);
+        let session = server.session();
+        let signer = counting(12);
+        let client = server.client(&session);
+        let address = fetch_address(client, &signer.pubkey()).unwrap();
+        let mut keys = ServiceKeys::new(client, &signer, address, None);
+
+        server.plaintext_deltas.borrow_mut().push_back(delta);
+        let err = keys.decrypt(&utxos).expect_err("miscounted reply");
+        assert_eq!(code(err), ErrorCode::ReplyBindingMismatch, "{delta}");
+        assert_eq!(*server.batch_sizes.borrow(), vec![4]);
+        // The refused reply's nullifier secret was not kept: the next use fetches one.
+        let posts = server.posts();
+        keys.nullifier_secret().unwrap();
+        assert_eq!(server.posts(), posts + 1);
+        // The same batch with every plaintext present opens.
+        assert_eq!(keys.decrypt(&utxos).unwrap().len(), utxos.len());
+    }
+
+    // Four of these split 2+2. The first half comes back one short and the second would come
+    // back one over, so the total would match: each half is counted alone.
+    let utxos: Vec<Utxo> = (1..=4)
+        .map(|tag| utxo_with_payload(tag, QUARTER_OVER))
+        .collect();
+    let server = StubServer::new(ReplyMutation::None);
+    let session = server.session();
+    let signer = counting(12);
+    let client = server.client(&session);
+    let address = fetch_address(client, &signer.pubkey()).unwrap();
+    let mut keys = ServiceKeys::new(client, &signer, address, None);
+    server.plaintext_deltas.borrow_mut().extend([-1, 1]);
+    let err = keys.decrypt(&utxos).expect_err("offsetting halves");
+    assert_eq!(code(err), ErrorCode::ReplyBindingMismatch);
+    assert_eq!(*server.batch_sizes.borrow(), vec![2]);
+}
+
+#[test]
+fn an_invalid_grant_sends_nothing_and_prompts_no_signature() {
+    let server = StubServer::new(ReplyMutation::None);
+    let session = server.session();
+    let client = server.client(&session);
+    let owner = Key::from_seed(1);
+    let grantee = counting(2);
+    let valid = grant_for(
+        &grantee.inner,
+        NOW_MS - 500,
+        NOW_MS - 500 + MAX_VIEW_GRANT_MS,
+    )
+    .sign(&owner)
+    .unwrap();
+    decrypt_items_with(client, &grantee, &[], Some(&valid)).expect("a valid grant is sent");
+    assert_eq!((server.posts(), grantee.signs.get()), (1, 1));
+
+    type Edit = fn(&mut ViewGrant);
+    let cases: [(&str, ErrorCode, Edit); 9] = [
+        (
+            "the grantee as owner",
+            ErrorCode::InvalidSignature,
+            |grant| grant.owner = grant.grantee.clone(),
+        ),
+        (
+            "an owner that is not base58",
+            ErrorCode::InvalidSignature,
+            |grant| grant.owner = "0OIl".into(),
+        ),
+        (
+            "an owner of 31 bytes",
+            ErrorCode::InvalidSignature,
+            |grant| grant.owner = bs58::encode([1u8; 31]).into_string(),
+        ),
+        ("another grantee", ErrorCode::InvalidSignature, |grant| {
+            grant.grantee = bs58::encode([3u8; 32]).into_string()
+        }),
+        ("another network", ErrorCode::NetworkMismatch, |grant| {
+            grant.network = Network::Mainnet
+        }),
+        (
+            "a window that has closed",
+            ErrorCode::ExpiredRequest,
+            |grant| grant.expiry_ms = NOW_MS,
+        ),
+        (
+            "a window that has not opened",
+            ErrorCode::ExpiredRequest,
+            |grant| grant.not_before_ms = NOW_MS + 1,
+        ),
+        (
+            "a window over thirty minutes",
+            ErrorCode::ExpiredRequest,
+            |grant| grant.expiry_ms = grant.not_before_ms + MAX_VIEW_GRANT_MS + 1,
+        ),
+        ("an inverted window", ErrorCode::ExpiredRequest, |grant| {
+            grant.expiry_ms = grant.not_before_ms - 1
+        }),
+    ];
+    for (name, expected, edit) in cases {
+        let mut grant = valid.clone();
+        edit(&mut grant);
+        let err = decrypt_items_with(client, &grantee, &[utxo_item()], Some(&grant))
+            .expect_err("invalid grant");
+        assert_eq!(code(err), expected, "{name}");
+        assert_eq!((server.posts(), grantee.signs.get()), (1, 1), "{name}");
+    }
+}
+
+fn utxo_item() -> DecryptItem {
+    DecryptItem {
+        ciphertext: vec![1; 50],
+        ephemeral_viewing_public_key: vec![2; X25519_PUBLIC_KEY_LEN],
+        salt: vec![3; 16],
+        slot_index: 0,
+        label: DecryptLabel::Transfer,
+    }
+}
+
+#[test]
+fn a_reply_is_opened_only_when_its_boot_proof_verifies_under_the_session_trust() {
+    let owner = Key::from_seed(11).pubkey();
+    let refused = |server: &StubServer, session: &Session, name: &str| {
+        let error = fetch_address(server.client(session), &owner).expect_err(name);
+        assert_eq!(code(error), ErrorCode::BootProofUnverified, "{name}");
     };
-    let err = decrypt_items_with(&checker, &signer, Vec::new(), None)
-        .expect_err("request signed after release expiry must not be sent");
-    assert_eq!(code(err), ErrorCode::ExpiredRequest);
-    assert!(expired.get());
-    assert_eq!(signer.signs.get(), 1);
-    assert_eq!(checker.posts.get(), 0);
+
+    let server = StubServer::new(ReplyMutation::None);
+    let session = server.session();
+    // A verified reply comes with the hash of the manifest the replica runs.
+    let address = bs58::encode(owner).into_string();
+    let operation =
+        spr_decryption_wire::protocol::ServiceOperationRef::PublicKeys { address: &address };
+    let (_, manifest_hash) = exchange(server.client(&session), operation, None).unwrap();
+    assert_eq!(
+        manifest_hash,
+        qos_core::protocol::services::boot::manifest::canonical_json_hash(&server.manifest)
+    );
+
+    let stranger = operator(2);
+    let mut other_set = server.trust.clone();
+    other_set.manifest_set.members[0].public_key = stranger.1.pub_key.clone();
+    let other_session = mock_root_session(other_set, || NOW_MS);
+    refused(
+        &server,
+        &other_session,
+        "a trust that pins another operator",
+    );
+
+    let early = mock_root_session(server.trust.clone(), || NOW_MS - 60_001);
+    refused(&server, &early, "an attestation from the future");
+
+    let mut other_replica = StubServer::new(ReplyMutation::None);
+    other_replica.boot.ephemeral_public_key[1] ^= 1;
+    let session = other_replica.session();
+    refused(&other_replica, &session, "a Boot Proof for another key");
+
+    // Under the AWS root the mock chain is not trusted, and nothing verified earlier on
+    // another session carries over.
+    let mut production = server.session();
+    production.root_der = aws_root_der().unwrap();
+    refused(&server, &production, "the production root");
+    // The session that verified this replica's proof under the mock root still has it.
+    assert_eq!(server.posts(), 4);
+}
+
+#[cfg(feature = "operator")]
+#[test]
+fn the_operator_probe_verifies_the_endpoint_and_returns_the_manifest_it_runs() {
+    use qos_core::protocol::services::boot::manifest::canonical_json_hash;
+
+    use crate::attestation::now_ms;
+    use crate::operator::{probe, verify_live_replica};
+
+    // The probe reads the system clock, which is after the mock attestation timestamp.
+    let server = StubServer::new(ReplyMutation::None);
+    let session = mock_root_session(server.trust.clone(), now_ms);
+    assert_eq!(
+        probe(&session, &server).unwrap(),
+        canonical_json_hash(&server.manifest)
+    );
+    // The enclave takes no API key.
+    assert_eq!(
+        *server.posts.borrow(),
+        [(
+            "https://example.test/v1/decryption/operations".to_owned(),
+            None
+        )]
+    );
+
+    let mut other_set = server.trust.clone();
+    other_set.manifest_set.members[0].public_key = operator(2).1.pub_key;
+    let error = probe(&mock_root_session(other_set, now_ms), &server).unwrap_err();
+    assert_eq!(code(error), ErrorCode::BootProofUnverified);
+
+    let wrong_result = StubServer::new(ReplyMutation::PlaintextWrongResultVariant);
+    let session = mock_root_session(wrong_result.trust.clone(), now_ms);
+    let error = probe(&session, &wrong_result).unwrap_err();
+    assert_eq!(code(error), ErrorCode::ReplyBindingMismatch);
+
+    // The public entry point trusts the AWS root, which the mock chain does not reach.
+    let error = verify_live_replica("https://example.test", &server.trust, &server).unwrap_err();
+    assert_eq!(code(error), ErrorCode::BootProofUnverified);
+
+    assert!(matches!(
+        verify_live_replica("http://example.test", &server.trust, &server),
+        Err(ClientError::InvalidServiceConfig)
+    ));
+    assert_eq!(server.posts(), 3);
 }

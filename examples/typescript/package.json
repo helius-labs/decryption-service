@@ -4,7 +4,7 @@
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
-  "description": "Open one note with the TypeScript decryption client",
+  "description": "Open one UTXO with the TypeScript decryption client",
   "scripts": {
     "example": "tsx",
     "typecheck": "tsc --noEmit"

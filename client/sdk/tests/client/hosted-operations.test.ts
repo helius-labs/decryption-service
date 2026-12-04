@@ -1,4 +1,5 @@
-// Covers INV-13, INV-18, INV-28 (live hosted operations end-to-end note decryption; gated by SPR_E2E_* env vars).
+// Covers INV-05, INV-13, INV-18 (live hosted operations end-to-end UTXO decryption against the compiled-in
+// devnet trust, or the `NetworkTrust` file named by SPR_E2E_TRUST; gated by SPR_E2E_ENDPOINT and an API key).
 
 import { readFileSync } from "node:fs";
 import { generateKeyPairSigner } from "@solana/kit";
@@ -9,17 +10,16 @@ import { expect, it } from "vitest";
 import { createDecryptionService } from "../../src/client/decryption.js";
 import type { DecryptionServiceTransport } from "../../src/connection/http.js";
 import { qosDecrypt } from "../../src/crypto/qos.js";
-import { decodeLowerHex } from "../../src/wire/hex.js";
-import type { ReleaseTrust } from "../../src/wire/releases.js";
+import { decodeLowerHex } from "../../src/wire/encoding.js";
+import type { NetworkTrust } from "../../src/wire/trust.js";
 
 const endpoint = process.env["SPR_E2E_ENDPOINT"];
 const apiKey = process.env["HELIUS_API_KEY"] ?? process.env["API_KEY"];
-const pinPath = process.env["SPR_E2E_RELEASE_PIN"];
+const trustPath = process.env["SPR_E2E_TRUST"];
 
-it.skipIf(!endpoint || !apiKey || !pinPath)(
-  "opens one note for its owner",
+it.skipIf(!endpoint || !apiKey)(
+  "opens one UTXO for its owner",
   async () => {
-    const release = JSON.parse(readFileSync(pinPath!, "utf8")) as ReleaseTrust;
     const seen: { body: string; text: string }[] = [];
     const transport: DecryptionServiceTransport = {
       async fetch(url, init) {
@@ -34,7 +34,7 @@ it.skipIf(!endpoint || !apiKey || !pinPath)(
       network: "devnet",
       endpoint: new URL(endpoint!),
       apiKey: apiKey!,
-      release,
+      ...(trustPath ? { trust: JSON.parse(readFileSync(trustPath, "utf8")) as NetworkTrust } : {}),
       transport,
     });
     const owner = await generateKeyPairSigner();
@@ -63,7 +63,7 @@ it.skipIf(!endpoint || !apiKey || !pinPath)(
       const againText = await again.text();
       const first = sealedResult(decrypt.text);
       const second = sealedResult(againText);
-      expect(second.requestId).toEqual(first.requestId);
+      expect(second.requestDigest).toEqual(first.requestDigest);
       const stranger = crypto.getRandomValues(new Uint8Array(32));
       expect(() => qosDecrypt(stranger, first.sealed)).toThrow();
       expect(() => qosDecrypt(stranger, second.sealed)).toThrow();
@@ -80,12 +80,15 @@ it.skipIf(!endpoint || !apiKey || !pinPath)(
       sender.destroy();
     }
   },
+  60_000,
 );
 
-function sealedResult(text: string): { requestId: string; sealed: Uint8Array } {
-  const body = JSON.parse(text) as { response: { request_id: string; encrypted_result: string } };
+function sealedResult(text: string): { requestDigest: string; sealed: Uint8Array } {
+  const body = JSON.parse(text) as {
+    response: { encrypted_result: string; tvc_app_proof: { proof_payload: string } };
+  };
   return {
-    requestId: body.response.request_id,
+    requestDigest: (JSON.parse(body.response.tvc_app_proof.proof_payload) as { request_digest: string }).request_digest,
     sealed: decodeLowerHex(body.response.encrypted_result),
   };
 }

@@ -1,0 +1,111 @@
+//! NSM-anchored monotonic clock for `ViewGrant` window enforcement.
+//!
+//! Nitro enclaves run `kvm-clock` without an NTP daemon, so `SystemTime` can
+//! drift across long-lived replicas. Production instances anchor wall time to
+//! Nitro Secure Module hypervisor timestamps and advance via `Instant`,
+//! refreshing in the background and failing closed if refreshes stall.
+
+use std::io;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use qos_nsm::NsmProvider;
+
+use crate::error::OperationError;
+
+/// How often the background task re-anchors the enclave clock against `/dev/nsm`.
+pub(crate) const NSM_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Maximum time since the last valid NSM anchor before time-sensitive operations
+/// fail closed with `503 Service Unavailable`.
+pub(crate) const NSM_MAX_STALENESS: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    nsm_ms: u64,
+    captured_at: Instant,
+}
+
+pub(crate) struct NsmClock {
+    anchor: RwLock<Anchor>,
+    max_staleness: Duration,
+    nsm: Arc<dyn NsmProvider>,
+}
+
+impl NsmClock {
+    pub(crate) fn new(
+        nsm: Arc<dyn NsmProvider>,
+        initial_nsm_ms: u64,
+        captured_at: Instant,
+        max_staleness: Duration,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            anchor: RwLock::new(Anchor {
+                nsm_ms: initial_nsm_ms,
+                captured_at,
+            }),
+            max_staleness,
+            nsm,
+        })
+    }
+
+    /// Current wall time in Unix milliseconds, or `OperationError::Unavailable`
+    /// if the NSM anchor is stale or cannot be advanced safely.
+    pub(crate) fn now_ms(&self) -> Result<u64, OperationError> {
+        let anchor = *self
+            .anchor
+            .read()
+            .map_err(|_| OperationError::Unavailable)?;
+        let elapsed = anchor.captured_at.elapsed();
+        if elapsed > self.max_staleness {
+            return Err(OperationError::Unavailable);
+        }
+        let elapsed_ms =
+            u64::try_from(elapsed.as_millis()).map_err(|_| OperationError::Unavailable)?;
+        anchor
+            .nsm_ms
+            .checked_add(elapsed_ms)
+            .ok_or(OperationError::Unavailable)
+    }
+
+    /// Queries NSM up to 3 times and updates the anchor with
+    /// the shortest-RTT valid sample. Leaves the previous anchor intact on error.
+    pub(crate) fn refresh_once(&self) -> Result<u64, ()> {
+        self.refresh_once_at(Instant::now)
+    }
+
+    /// [`Self::refresh_once`] with the monotonic time source as a parameter, so tests can
+    /// script round-trip times.
+    pub(crate) fn refresh_once_at(&self, now: impl Fn() -> Instant) -> Result<u64, ()> {
+        let sample = sample_nsm_anchor(self.nsm.as_ref(), now).ok_or(())?;
+        let mut anchor = self.anchor.write().map_err(|_| ())?;
+        *anchor = sample;
+        Ok(sample.nsm_ms)
+    }
+}
+
+fn sample_nsm_anchor(nsm: &dyn NsmProvider, now: impl Fn() -> Instant) -> Option<Anchor> {
+    let mut best: Option<(Duration, Anchor)> = None;
+    for _ in 0..3 {
+        let before = now();
+        let Ok(nsm_ms) = nsm.timestamp_ms() else {
+            continue;
+        };
+        let rtt = now().duration_since(before);
+        if nsm_ms == 0 || rtt > Duration::from_secs(1) {
+            continue;
+        }
+        // Anchor to the midpoint of the ioctl round-trip to minimize skew.
+        let captured_at = before + rtt / 2;
+        if best.is_none_or(|(best_rtt, _)| rtt < best_rtt) {
+            best = Some((
+                rtt,
+                Anchor {
+                    nsm_ms,
+                    captured_at,
+                },
+            ));
+        }
+    }
+    best.map(|(_, anchor)| anchor)
+}

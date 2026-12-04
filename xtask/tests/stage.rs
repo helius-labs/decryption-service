@@ -1,15 +1,22 @@
 //! Operator staging provenance, immutable image resolution, readiness, and review-gate tests (INV-21).
 
+use std::cell::RefCell;
 use std::io::Cursor;
+use std::process::Command;
 
 use serde_json::json;
-use spr_decryption_wire::types::Network;
+use spr_decryption_wire::protocol::Network;
 
-use crate::policy::DeploymentSummary;
-use crate::stage::{
-    check_candidate_nonce, confirm_operator_approval, format_review_diff, image_digest,
-    is_retryable_tvc_error, normalize_deployment_image, parse_deployment_ready,
-    parse_manifest_approval_outcome, parse_repo_digest, provenance_command, rollback_hint,
+use crate::config::{ReleaseConfig, ReleaseContext};
+use crate::deploy::cutover::failed_cutover_hint;
+use crate::deploy::image::{
+    image_digest, normalize_deployment_image, parse_repo_digest, provenance_command,
+};
+use crate::deploy::manifest::DeploymentSummary;
+use crate::deploy::review::{confirm_operator_approval, format_review_diff};
+use crate::deploy::tvc::{
+    check_candidate_nonce, is_retryable_tvc_error, parse_deployment_ids, parse_deployment_ready,
+    parse_manifest_approval_outcome,
 };
 
 #[test]
@@ -55,6 +62,78 @@ fn image_tag_and_digest_are_bound_to_reviewed_commit() {
         "--predicate-type",
         "https://slsa.dev/provenance/v1",
     ]));
+}
+
+#[test]
+fn slsa_provenance_is_verified_before_the_image_runs_on_mainnet_and_skipped_on_devnet() {
+    let config: ReleaseConfig =
+        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
+    let repo = config.image_repository.as_str();
+    let commit = "a".repeat(40);
+    let digest = "b".repeat(64);
+    let pivot = "c".repeat(64);
+    let tagged = format!("{repo}:{}", &commit[..12]);
+    let image = format!("{tagged}@sha256:{digest}");
+
+    // Returns the commands seen, as `program arg0 arg1`, plus the outcome.
+    let verify = |network, explicit: Option<&str>, provenance_ok: bool| {
+        let seen = RefCell::new(Vec::new());
+        let record = |command: &Command| {
+            let mut words = vec![command.get_program().to_string_lossy().into_owned()];
+            words.extend(command.get_args().map(|a| a.to_string_lossy().into_owned()));
+            seen.borrow_mut().push(words);
+        };
+        let run = |command: &mut Command| {
+            record(command);
+            anyhow::ensure!(provenance_ok, "no matching attestation");
+            Ok(())
+        };
+        let capture = |command: &mut Command| {
+            record(command);
+            let args: Vec<_> = command.get_args().collect();
+            Ok(match args[0].to_str().unwrap() {
+                "pull" => Vec::new(),
+                "image" => serde_json::to_vec(&[format!("{repo}@sha256:{digest}")]).unwrap(),
+                _ => format!("{pivot}  /tvc_app\n").into_bytes(),
+            })
+        };
+        let result = ReleaseContext {
+            network,
+            config: &config,
+            app: &config.networks.devnet,
+        }
+        .resolve_and_verify_image_with(&commit, explicit, false, &run, &capture);
+        (seen.into_inner(), result)
+    };
+    let provenance = provenance_command(repo, &digest, &commit);
+    let provenance: Vec<String> = std::iter::once(provenance.get_program())
+        .chain(provenance.get_args())
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+
+    // Mainnet: provenance for the resolved digest and commit, then the image is run.
+    for explicit in [Some(image.as_str()), None] {
+        let (seen, result) = verify(Network::Mainnet, explicit, true);
+        assert_eq!(result.unwrap(), (image.clone(), pivot.clone()));
+        let [.., gh, docker_run] = seen.as_slice() else {
+            panic!("expected provenance and measurement commands, saw {seen:?}");
+        };
+        assert_eq!(gh, &provenance);
+        assert_eq!(docker_run[..2], ["docker", "run"]);
+        assert_eq!(docker_run[docker_run.len() - 2], image);
+        assert_eq!(seen.len(), if explicit.is_some() { 2 } else { 4 });
+    }
+
+    // Mainnet: a failed provenance check aborts before the unverified image is run.
+    let (seen, result) = verify(Network::Mainnet, Some(&image), false);
+    assert!(result.is_err());
+    assert_eq!(seen, [provenance]);
+
+    // Devnet: no provenance check; only the image measurement runs.
+    let (seen, result) = verify(Network::Devnet, Some(&image), false);
+    assert_eq!(result.unwrap(), (image.clone(), pivot));
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0][..2], ["docker", "run"]);
 }
 
 #[test]
@@ -116,6 +195,29 @@ fn parse_repo_digest_requires_one_exact_repository_digest() {
 
     let uppercase = serde_json::to_vec(&vec![format!("{repo}@sha256:{}", "A".repeat(64))]).unwrap();
     assert!(parse_repo_digest(&uppercase, repo).is_err());
+}
+
+#[test]
+fn parse_deployment_ids_reads_the_app_status_list_and_fails_closed_without_one() {
+    let status = json!({
+        "reason": "app_status",
+        "targetedDeploymentId": "dep-2",
+        "deployments": [
+            {"deploymentId": "dep-1", "replicas": {"ready": 3, "desired": 3}},
+            {"deploymentId": "dep-2", "replicas": {"ready": 3, "desired": 3}},
+        ],
+    });
+    assert_eq!(parse_deployment_ids(&status).unwrap(), ["dep-1", "dep-2"]);
+    assert!(parse_deployment_ids(&json!({"deployments": []}))
+        .unwrap()
+        .is_empty());
+    for malformed in [
+        json!({"reason": "app_status"}),
+        json!({"deployments": [{"replicas": {}}]}),
+        json!({"deployments": [{"deploymentId": ""}]}),
+    ] {
+        assert!(parse_deployment_ids(&malformed).is_err(), "{malformed}");
+    }
 }
 
 #[test]
@@ -206,15 +308,23 @@ fn parse_deployment_ready_fails_closed_on_non_ready_statuses() {
         &json!({"code": "unauthorized", "httpStatus": 401})
     ));
     assert!(!is_retryable_tvc_error(&json!({"code": "usage_error"})));
+    // A replica that has not booted yet has no attestation document to provision against.
+    assert!(is_retryable_tvc_error(&json!({
+        "code": "command_error",
+        "message": "attestation document missing in provisioning details response"
+    })));
+    assert!(!is_retryable_tvc_error(
+        &json!({"code": "command_error", "message": "invalid operator"})
+    ));
+    assert!(!is_retryable_tvc_error(&json!({"code": "command_error"})));
 }
 
 #[test]
-fn candidate_nonce_confirmation_diff_and_rollback_hint_enforce_operator_gates() {
-    check_candidate_nonce(5, Some(5), Some(5)).unwrap();
-    check_candidate_nonce(6, Some(5), Some(4)).unwrap();
-    check_candidate_nonce(0, None, None).unwrap();
-    assert!(check_candidate_nonce(4, Some(5), Some(0)).is_err());
-    assert!(check_candidate_nonce(4, Some(4), Some(5)).is_err());
+fn candidate_nonce_floor_typed_confirmation_review_diff_and_failed_cutover_hint_helpers() {
+    check_candidate_nonce(5, Some(5)).unwrap();
+    check_candidate_nonce(6, Some(5)).unwrap();
+    check_candidate_nonce(0, None).unwrap();
+    assert!(check_candidate_nonce(4, Some(5)).is_err());
 
     confirm_operator_approval("dep-123", false, Cursor::new("approve dep-123\n")).unwrap();
     confirm_operator_approval("dep-123", true, Cursor::new("")).unwrap();
@@ -246,7 +356,7 @@ fn candidate_nonce_confirmation_diff_and_rollback_hint_enforce_operator_gates() 
     assert!(initial_diff.contains("initial deployment"));
     assert!(initial_diff.contains("dep-new"));
 
-    let hint = rollback_hint(Network::Mainnet, Some("dep-old"));
-    assert!(hint.contains("cargo xtask rollback --network mainnet --deploy-id dep-old"));
-    assert!(rollback_hint(Network::Mainnet, None).contains("initial bootstrap"));
+    let hint = failed_cutover_hint(Some("dep-old"));
+    assert!(hint.contains("tvc app set-live-deploy --deploy-id dep-old"));
+    assert!(failed_cutover_hint(None).contains("initial bootstrap"));
 }

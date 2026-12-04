@@ -2,18 +2,28 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use serde::{Deserialize, Serialize};
+macro_rules! error_codes {
+    ($($variant:ident),+ $(,)?) => {
+        /// Protocol and verification error codes from the specification. The
+        /// TypeScript client raises the same names.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ErrorCode {
+            $($variant,)+
+        }
 
-/// Protocol and verification error codes from the specification. The
-/// TypeScript client raises the same names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
-#[cfg_attr(test, derive(strum::VariantArray))]
-#[serde(deny_unknown_fields)]
-pub enum ErrorCode {
-    UnsupportedVersion,
+        impl ErrorCode {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($variant),)+
+                }
+            }
+        }
+    };
+}
+
+error_codes! {
     RequestTooLarge,
-    ReleaseBindingMismatch,
-    QuorumKeyEpochMismatch,
+    ReplyBindingMismatch,
     ExpiredRequest,
     TurnkeyEvidenceInvalid,
     InvalidCanonicalJson,
@@ -26,18 +36,10 @@ pub enum ErrorCode {
     HighSSignature,
     DerSignatureRejected,
     CompressedKeyRejected,
-    DoubleHashRejected,
     BootProofUnverified,
-    DiscoveryUntrusted,
     NetworkMismatch,
-    ReleasePolicyInvalid,
-    ReleaseNotPinned,
-}
-
-impl ErrorCode {
-    pub fn as_str(self) -> &'static str {
-        self.into()
-    }
+    TrustInvalid,
+    TrustNotPinned,
 }
 
 impl Display for ErrorCode {
@@ -47,27 +49,14 @@ impl Display for ErrorCode {
 }
 
 /// Typed error. Display is the code name only: no IDs, payloads, or secrets.
-///
-/// `detail` is set only for [`ErrorCode::BootProofUnverified`]. It is one of
-/// `manifest`, `decode`, `shape`, `timestamp`, `bindings`, and `aws-chain`,
-/// the same stage names the TypeScript client reports. It is not a second
-/// error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TvcError {
     pub code: ErrorCode,
-    pub detail: Option<&'static str>,
 }
 
 impl TvcError {
     pub const fn new(code: ErrorCode) -> Self {
-        Self { code, detail: None }
-    }
-
-    pub const fn boot(detail: &'static str) -> Self {
-        Self {
-            code: ErrorCode::BootProofUnverified,
-            detail: Some(detail),
-        }
+        Self { code }
     }
 }
 
@@ -78,9 +67,3 @@ impl Display for TvcError {
 }
 
 impl std::error::Error for TvcError {}
-
-impl From<ErrorCode> for TvcError {
-    fn from(code: ErrorCode) -> Self {
-        Self::new(code)
-    }
-}

@@ -1,237 +1,130 @@
-# Enclave Releases & Dynamic Policy Ceremony
+# `cargo xtask` operator CLI
 
-Operator runbook for the `cargo xtask` deployment CLI. See
-[docs/deployment.md](../docs/deployment.md) for the full trust model and
-lifecycle separation across enclave image builds, enclave code upgrades, and
-dynamic policy ceremonies.
+Command reference for enclave releases and the pinned network trust. The
+trust model, app bootstrap, the invariants each command enforces, and disaster
+recovery are in [docs/deployment.md](../docs/deployment.md).
 
 ## Prerequisites
 
-1. Run `just setup build-ts` from the repo root (needed for live Boot Proof
-   verification through `xtask/release-api.ts`).
-2. Authenticate `tvc` locally (`tvc login`) with your Turnkey organization
-   profile, or set `TVC_ORG_ID`, `TVC_API_KEY_PUBLIC`, and
-   `TVC_API_KEY_PRIVATE`. Operator keys and Quorum shares are Turnkey-hosted
-   (`hostedOperators` and `quorumThreshold` in
-   [release.json](../decryption-service/deploy/release.json)).
-3. Have Docker (for measuring `/tvc_app` and `--reproduce`) and `gh` (for SLSA
-   v1 provenance verification on mainnet) installed.
+- `tvc`, logged in (`tvc login`), or `TVC_ORG_ID`, `TVC_API_KEY_PUBLIC`, and
+  `TVC_API_KEY_PRIVATE` set (all three or none).
+- Docker, to measure `/tvc_app` and for `--reproduce`.
+- `gh`, to verify SLSA provenance on mainnet.
 
-GitHub Actions builds and attests the single reproducible enclave image
-([publish-enclave-image.yml](../.github/workflows/publish-enclave-image.yml))
-with zero Turnkey secrets. All deployment approvals, Quorum share forwarding,
-cutovers, and Release Authority policy signatures happen locally from operator
-and authority machines.
+Apps, endpoints, hosted operators, `quorumThreshold`, and the optional
+`replicas` count come from
+[release.json](../decryption-service/deploy/release.json). `--operator-id`
+takes an operator UUID or its `name` from that file. No command writes release
+files to git.
 
----
+`wire/trust/<network>.json` is the trust both clients compile in: the QOS
+namespace, the manifest set, and the Quorum key. `stage` and `review` report
+whether a deployment matches it; `promote` refuses one that does
+not, because pinned clients would reject its replies. While the file is `null`
+(no deployment pinned yet) the commands print a note and skip the trust gate
+and the live check.
 
-## Mainnet Enclave Upgrade
+## Enclave upgrade
 
-Routine enclave code upgrades on the existing mainnet Turnkey app require
-**zero** Release Authority signatures, **zero** edge-proxy changes, and
-**zero** SDK releases.
-
-### 1. Stage a candidate deployment
+### `stage`
 
 ```sh
-cargo xtask stage --network mainnet --commit "$commit" [--reproduce]
+cargo xtask stage --network mainnet --commit "$commit" [--reproduce] [--image "$ref"] [--deploy-id "$id"]
 ```
 
-- Resolves the immutable `@sha256:` image reference for `--commit` (pass
-  `--image <repo>:<sha12>@sha256:<digest>` to skip registry tag lookup).
-- Verifies GitHub SLSA v1 provenance from `refs/heads/main` bound to `--commit`.
-- Measures `/tvc_app` SHA-256 in an isolated container (and with `--reproduce`,
-  rebuilds cleanly from git `<commit>` and asserts byte-identical SHA-256).
-- Calls `tvc deploy create` on the existing mainnet Turnkey app without touching
-  live traffic, verifies the Turnkey `ManifestV2`, and prints `deploy_id=<id>`.
-- Writes no release files to git.
+- Resolves the image for the 40-hex `--commit` to `<repo>:<sha12>@sha256:<digest>`
+  by pulling the commit tag. `--image` supplies the reference instead.
+- On mainnet, verifies GitHub SLSA v1 provenance for that digest, bound to
+  `refs/heads/main` and `--commit`.
+- Measures the `/tvc_app` SHA-256 in a container without network. `--reproduce`
+  also rebuilds from a clean export of `--commit` and requires the same hash.
+- Runs `tvc deploy create` on the existing app (live traffic is untouched),
+  verifies the returned `ManifestV2`, and prints `deploy_id=<id>`.
+  `--deploy-id` verifies an existing candidate instead of creating one.
 
-### 2. Operator review, approval, and share provisioning
-
-Each Quorum operator independently runs:
+### `review`
 
 ```sh
-cargo xtask review --network mainnet --deploy-id "$id" --commit "$commit" [--reproduce]
+cargo xtask review --network mainnet --deploy-id "$id" --commit "$commit" [--reproduce] [--image "$ref"]
 ```
 
-`review` fetches `ManifestV2` directly from Turnkey, checks SLSA provenance (and
-optional local build reproducibility), verifies every production invariant
-(app/org/QOS version, non-debug, empty pivot env, exact `--network mainnet`
-launch args, `/tvc_app` SHA-256, pinned Quorum key, threshold `>= 2`, nonce
-monotonicity against live deployment and active policy), and prints a diff
-against the live deployment.
+Each operator runs this independently. It repeats the image, provenance, and
+`ManifestV2` checks of `stage` against the deployment fetched from Turnkey,
+requires a manifest nonce no lower than the live deployment's, prints a diff
+against the live deployment, and reports whether the candidate matches the
+pinned trust.
 
-To approve the manifest interactively after reviewing the diff (mainnet always
-requires explicit interactive `approve <deploy_id>` confirmation):
+Add one or both of these with `--operator-id` to act after the diff:
 
 ```sh
-cargo xtask review --network mainnet --deploy-id "$id" --commit "$commit" \
-  --approve --operator-id "$operator_uuid"
+cargo xtask review ... --approve --operator-id "$operator"    # tvc deploy approve
+cargo xtask review ... --provision --operator-id "$operator"  # tvc deploy provision
 ```
 
-Once manifest approval reaches the configured threshold (`quorumThreshold`),
-each operator provisions their Turnkey-hosted Quorum share into the enclave:
+Both ask you to type `approve <deploy_id>` first. `--yes` skips the prompt and
+is rejected on mainnet. Provision once approvals reach `quorumThreshold`.
+
+### `promote`
 
 ```sh
-cargo xtask review --network mainnet --deploy-id "$id" --commit "$commit" \
-  --provision --operator-id "$operator_uuid"
+cargo xtask promote --network mainnet --deploy-id "$id"
 ```
 
-`--operator-id` accepts either the Turnkey operator UUID or the configured
-operator `name` from [release.json](../decryption-service/deploy/release.json).
+Run once `tvc deploy get-status --deploy-id "$id"` reports `READY`.
 
-### 3. Promote and verify live
+- Prints the current live deployment ID.
+- Requires `READY`, re-verifies the `ManifestV2`, and requires its namespace,
+  manifest set, and Quorum public key to equal the pinned trust. Manifest-set
+  members are compared as a set, so their order does not matter.
+- Runs `tvc app set-live-deploy`, unless `$id` is already live.
+- Sends an encrypted `PublicKeys` request to the app endpoint, verifies the
+  reply as a pinned client does (Boot Proof, App Proof, decrypted result), and
+  requires the replica's manifest hash to be `$id`'s, retrying for 3 minutes while replicas roll over.
+  On failure it deletes nothing and prints the `tvc app set-live-deploy`
+  command for the previous deployment.
+- Once the live check passes, deletes every other deployment of the app with
+  `tvc deploy delete`, so the next deployment has room under Turnkey's limit of
+  three per app. It skips this when `$id` was already live, or when the network
+  has no pinned trust and nothing verified the new deployment.
 
-Once `tvc deploy get-status --deploy-id "$id"` reports `READY`:
+There is no `rollback` command. A bad release is replaced by deploying a good
+one; `tvc deploy restore` brings back a deployment marked for deletion.
 
-```sh
-cargo xtask promote --network mainnet --deploy-id "$id" [--policy "$active_policy_json"]
-```
-
-- Prints the current `live_deployment_id` as the rollback target.
-- Confirms `READY` status, verifies the deployment's `ManifestV2` invariants,
-  and confirms the active signed policy accepts the deployment's `namespace`,
-  `manifestSet`, `minimumManifestNonce`, and QOS `PCR0–3` tuple (pass
-  `--allow-bootstrap` on Day-0 before the first policy ceremony).
-- Calls `tvc app set-live-deploy --deploy-id "$id"`.
-- Immediately verifies live `/v1/info`, `/v1/ping`, and Nitro Boot Proof
-  matching `$id`'s manifest digest. Fails loudly with the exact `rollback`
-  command if any live check fails.
-
-### 4. Rollback
-
-```sh
-cargo xtask rollback --network mainnet --deploy-id "$previous_id" [--policy "$active_policy_json"]
-```
-
-Confirms `$previous_id` is still accepted by the active signed policy, switches
-`tvc app set-live-deploy` back to `$previous_id`, and re-runs the live
-post-cutover verification gate.
-
----
-
-## Devnet Flow
-
-Devnet uses one lightweight command (`stage -> approve -> provision -> wait READY -> promote -> live verification`) with no PRs and no committed release files:
+### `devnet`
 
 ```sh
 cargo xtask devnet --commit "$commit" [--operator-id "$op1" --operator-id "$op2"] \
-  [--endpoint "https://devnet.helius-rpc.com" --api-key-env SPR_E2E_API_KEY]
+  [--reproduce] [--image "$ref"] [--deploy-id "$id"] [--endpoint "https://devnet.helius-rpc.com"]
 ```
 
-When `--operator-id` is omitted, `devnet` automatically uses the first
-`quorumThreshold` Turnkey-hosted operators from
-[release.json](../decryption-service/deploy/release.json), approves the
-manifest, and provisions their hosted Quorum shares before waiting for `READY`.
+Stages, approves, provisions, waits up to 5 minutes for `READY`, promotes, and
+verifies live, in one command. Without `--operator-id` it uses the first
+`quorumThreshold` operators from `release.json`. If it times out, re-run with
+`--deploy-id` to resume.
 
-When `--endpoint` (or `SPR_E2E_ENDPOINT`) and its API key env var are set
-alongside a devnet policy pin, `devnet` also runs the synthetic `PublicKeys` +
-`Decrypt` round-trip (`hosted_operations`) against the hosted devnet endpoint.
+With `--endpoint` (or `SPR_E2E_ENDPOINT`) it then runs the `hosted_operations`
+`PublicKeys` + `Decrypt` round-trip against that endpoint, with the API key in
+`HELIUS_API_KEY`.
 
----
+A QOS runtime upgrade is the same procedure: update `qosVersion` in
+`release.json`, then `stage`, `review` (approve and provision), and `promote`.
+Clients take the expected PCRs from the approved manifest, so it needs no
+client change.
 
-## Dynamic Signed Release Policy Ceremony
-
-Run only for Day-0 bootstrap, scheduled renewal before `expiresAtMs`, emergency
-`minimumManifestNonce` revocation, zero-downtime QOS PCR transitions, or
-operator `manifestSet` rotation.
-
-### 1. Propose
+## Trust pin
 
 ```sh
-cargo xtask policy propose --network mainnet \
-  [--minimum-manifest-nonce N] \
-  [--revocation-epoch E] \
-  [--valid-days 30] \
-  [--extra-qos-pcrs next-qos-pcrs.json] \
-  [--previous-policy current-mainnet.json] \
-  --out policy-proposal.json
+cargo xtask trust mainnet --deploy-id "$id"
 ```
 
-Verifies live `/v1/info`, `/v1/ping`, and Nitro Boot Proof on the live enclave,
-checks `MainnetTrust` bounds and strict monotonicity against the previous
-policy, and emits `policy-proposal.json` with the canonical signing digest.
+Requires `$id` to be `READY`, verifies its `ManifestV2` as `promote` does, and
+requires its manifest set to be the one `release.json` names: the threshold is
+`quorumThreshold` and the member aliases are the `hostedOperators` names. It
+then writes `wire/trust/<network>.json` from the manifest's namespace,
+manifest set, and Quorum public key.
 
-(For devnet Day-0 or PCR refresh, add `--devnet-sign` to sign with a one-time
-devnet authority and write `client/sdk/releases/devnet.json`.)
-
-### 2. Offline Authority Signing (threshold `>= 2`)
-
-Each Release Authority independently verifies `policy-proposal.json` and signs
-offline with their hardware/KMS signer or via `policy sign` (reading the 32-byte
-hex P-256 private scalar from an env var or file, never CLI argv):
-
-```sh
-cargo xtask policy sign policy-proposal.json \
-  --key-id release-1 \
-  --secret-key-env RELEASE_AUTHORITY_1_KEY \
-  --out release-1.sig.json
-```
-
-External HSM/KMS signers may produce minimal `{ "keyId": "...", "signature": "<64-byte-lower-hex-low-s>" }` JSON fragments directly.
-
-### 3. Assemble & Publish to Static HTTPS CDN
-
-```sh
-cargo xtask policy assemble policy-proposal.json release-1.sig.json release-2.sig.json \
-  [--previous-policy current-mainnet.json] \
-  --verify-live \
-  --out mainnet-policy.json \
-  [--write-bundled-fallback]
-```
-
-- Verifies proposal digest, fragment bindings, distinct threshold signatures,
-  `MainnetTrust` bounds, strict monotonicity, and (with `--verify-live`) live
-  enclave compatibility.
-- Upload `mainnet-policy.json` to the static public HTTPS policy CDN
-  (`https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/mainnet.json`, backed
-  by `s3://zolana-proving-keys/decryption-policy/` in `helius-labs/zolana-infra`):
-
-  ```sh
-  aws s3 cp mainnet-policy.json s3://zolana-proving-keys/decryption-policy/mainnet.json \
-    --content-type application/json \
-    --cache-control "public, max-age=300"
-  ```
-
-  For urgent revocations, pass `--cache-control "no-cache"` (CloudFront's
-  `zolana-decryption-policy` cache policy uses `min_ttl = 0` and respects origin
-  `Cache-Control`).
-- Pass `--write-bundled-fallback` when also archiving the signed policy into
-  `client/sdk/releases/mainnet.json` for future SDK releases.
-
-### 4. Verify & Monitor Expiry
-
-```sh
-cargo xtask policy verify mainnet-policy.json --network mainnet \
-  [--previous-policy previous-mainnet.json] \
-  [--verify-live]
-```
-
-Reports remaining lifetime and warning/critical status (`< 14d` warning,
-`< 7d` critical).
-
----
-
-## Zero-Downtime QOS Runtime Upgrade
-
-1. Run `policy propose --network mainnet --extra-qos-pcrs new-qos-pcrs.json`,
-   sign, assemble, and upload the 2-PCR transition policy to the policy CDN.
-2. Wait at least one cache TTL (clients also reactively refresh on PCR mismatch).
-3. Update `qosVersion` and `qosIdentityPcrs` in
-   [release.json](../decryption-service/deploy/release.json), then run `stage`,
-   `review`, and `promote` for the new QOS deployment.
-4. Once stable, run `policy propose --network mainnet` (without
-   `--extra-qos-pcrs`), sign, assemble, and upload the steady-state 1-PCR policy.
-
----
-
-## Timeouts & Limits
-
-- Live discovery (`/v1/info`) and ping responses are capped at 64 KiB each.
-- Discovery has a 10-second timeout; a single 30-second deadline covers ping,
-  Boot Proof lookup, and Nitro attestation verification.
-- Subprocess release checks (`gh attestation verify`, `tvc app list`,
-  `tvc deploy get-status`, live verification) are capped at 4 MiB output and
-  killed and reaped after 60 seconds.
-- Interactive `tvc deploy approve` and `--reproduce` local Docker builds inherit
-  stdio without the 60-second check cap.
+Run it after the first deployment of a network is live, and whenever the
+operator set, its threshold, or the Quorum key changes. Commit the file and
+release both SDKs: clients accept the deployment only once they ship it, and
+clients on the old pin stop accepting the network when the new deployment goes
+live.

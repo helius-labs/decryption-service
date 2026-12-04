@@ -12,30 +12,75 @@ import {
 import type { Bytes31, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { TransactionKeyRequest } from "@heliuslabs/spr/transaction";
 import { hkdf } from "@noble/hashes/hkdf";
-import { sha256 } from "@noble/hashes/sha256";
+import { sha256 } from "@noble/hashes/sha2";
 
-import { awaitWithSignal } from "../connection/request.js";
+import { awaitWithSignal } from "../connection/http.js";
 import { SHA256_LEN } from "../wire/constants.js";
+import { encodeLowerHex, requireHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
-import type { DecryptItem } from "../wire/types.js";
-import { decryptItem } from "./items.js";
+import type { DecryptItem } from "../wire/protocol.js";
 
 const TRANSACTION_KEY_LABEL = new TextEncoder().encode("TSPP/decryption-service/tx_key/v1");
 
+/** One SDK decrypt request on the wire's terms. */
+function decryptItem(request: DecryptRequest): DecryptItem {
+  return {
+    ciphertext: encodeLowerHex(request.ciphertext),
+    ephemeral_viewing_public_key: encodeLowerHex(request.txViewingPublicKey.toBytes()),
+    salt: encodeLowerHex(request.salt),
+    slot_index: String(request.slotIndex),
+    label: request.label === "transfer" ? "Transfer" : "RingDeposit",
+  };
+}
+
+/** Split when the serialized request would exceed the executor's byte budget. */
+export async function batched<TItem, TAnswer>(
+  items: readonly TItem[],
+  call: (batch: readonly TItem[]) => Promise<readonly TAnswer[]>,
+): Promise<readonly TAnswer[]> {
+  const answers: TAnswer[] = [];
+  const send = async (batch: readonly TItem[]): Promise<void> => {
+    let answer: readonly TAnswer[];
+    try {
+      answer = await call(batch);
+    } catch (error) {
+      // RequestTooLarge is raised locally before signing or sending. A
+      // single item that cannot fit must fail rather than retry forever.
+      if (!(error instanceof DecryptionServiceError) || error.code !== "RequestTooLarge" || batch.length < 2) {
+        throw error;
+      }
+      const middle = Math.floor(batch.length / 2);
+      await send(batch.slice(0, middle));
+      await send(batch.slice(middle));
+      return;
+    }
+    answers.push(...answer);
+  };
+  if (items.length > 0) await send(items);
+  return answers;
+}
+
+export function checkHexList(values: unknown, count: number): asserts values is string[] {
+  if (!Array.isArray(values) || values.length !== count) {
+    throw new DecryptionServiceError("ReplyBindingMismatch");
+  }
+  for (const value of values) requireHex(value);
+}
+
 /** One plaintext per item, plus the address's nullifier secret. The keys wipe `nullifierSecret`. */
-export type OpenedNotes = {
+export type OpenedUtxos = {
   readonly plaintexts: readonly Uint8Array[];
   readonly nullifierSecret: Bytes31;
 };
 
 /** Opens items with the service viewing key. An empty list still returns the nullifier secret. */
-type Decrypt = (items: readonly DecryptItem[], context?: RequestContext) => Promise<OpenedNotes>;
+type Decrypt = (items: readonly DecryptItem[], context?: RequestContext) => Promise<OpenedUtxos>;
 
-/** Shielded keys whose notes the decryption service opens. A spend uses the nullifier secret with the SPR prover. */
+/** Shielded keys whose UTXOs the decryption service opens. A spend uses the nullifier secret with the SPR prover. */
 export interface DecryptionServiceKeys extends ShieldedKeys {
   /**
    * A copy of the nullifier secret. The caller wipes it.
-   * The first note decrypt supplies it. A spend that has not opened notes fetches it once.
+   * The first UTXO decrypt supplies it. A spend that has not opened UTXOs fetches it once.
    */
   nullifierSecret(): Promise<Bytes31>;
   destroy(): void;
@@ -94,7 +139,7 @@ export class ServiceKeys implements DecryptionServiceKeys {
   ): Promise<readonly ViewingKey[]> {
     const local = await this.#ready(context);
     const transactionKey = this.#transactionKey;
-    if (transactionKey === undefined) throw new DecryptionServiceError("ReleaseBindingMismatch");
+    if (transactionKey === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
     return local.transactionKeys(
       requests.map((request) => ({ ...request, viewingPublicKey: transactionKey })),
     );
@@ -107,7 +152,7 @@ export class ServiceKeys implements DecryptionServiceKeys {
     this.#transactionKey = undefined;
   }
 
-  #claim(job: Promise<OpenedNotes>): void {
+  #claim(job: Promise<OpenedUtxos>): void {
     const ready = job.then((opened) => {
       this.#install(opened.nullifierSecret);
     });
@@ -121,7 +166,7 @@ export class ServiceKeys implements DecryptionServiceKeys {
     this.#checkLive();
     if (this.#local !== undefined) return this.#local;
     if (this.#opening === undefined) {
-      // A note decrypt started in this turn claims the secret. Wait for it
+      // A UTXO decrypt started in this turn claims the secret. Wait for it
       // before sending an empty batch.
       await Promise.resolve();
       this.#checkLive();
@@ -130,10 +175,10 @@ export class ServiceKeys implements DecryptionServiceKeys {
       }
     }
     const opening = this.#opening;
-    if (opening === undefined) throw new DecryptionServiceError("ReleaseBindingMismatch");
+    if (opening === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
     await awaitWithSignal(opening, context?.signal);
     this.#checkLive();
-    if (this.#local === undefined) throw new DecryptionServiceError("ReleaseBindingMismatch");
+    if (this.#local === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
     return this.#local;
   }
 

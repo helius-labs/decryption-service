@@ -1,122 +1,97 @@
-// Covers INV-29 (shared session verification, release expiry renewal, reset & abort isolation).
+// Covers INV-22 and INV-29 (the session carries the pinned trust, verifies a Boot Proof once per
+// proof and ephemeral key, and stops for an aborted caller).
 
-import { expect, it, vi } from "vitest";
-import { MAX_ENCRYPTED_REQUEST_BYTES } from "../../src/wire/constants.js";
-import type { ConnectedTvcRuntime } from "../../src/connection/connect.js";
-import { sessionFromConnector } from "../../src/connection/session.js";
-function runtime(label: string, nowMs: () => bigint = () => 1n): ConnectedTvcRuntime {
-  return {
-    backend: { endpoint: new URL("https://tvc.example") },
-    target: {
-      network: "devnet", quorumKeyId: label, quorumKeyEpoch: "1", quorumPublicKey: "",
-      maxEncryptedRequestBytes: BigInt(MAX_ENCRYPTED_REQUEST_BYTES),
-      maxEncryptedResponseBytes: BigInt(MAX_ENCRYPTED_REQUEST_BYTES),
-    },
-    transport: { fetch: vi.fn() }, releasePolicyValidFromMs: 0n,
-    releasePolicyExpiresAtMs: 999999n, nowMs,
-    trustVerifier: { verifyOperationAppProof: vi.fn() },
-  };
-}
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
-}
-const signal = () => new AbortController().signal;
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-it("verifies once on first use and holds the connection", async () => {
-  const connect = vi.fn(async (_signal: AbortSignal) => runtime("held"));
-  const session = sessionFromConnector(connect);
-  const first = await session.context(signal());
-  expect(first).toMatchObject({ target: { quorumKeyId: "held" } });
-  await expect(session.context(signal())).resolves.toBe(first);
-  expect(connect).toHaveBeenCalledOnce();
-});
+import { createAttestedSession } from "../../src/connection/session.js";
+import { TVC_APP_PROOF_SCHEME } from "../../src/wire/constants.js";
+import { deployment } from "../support/manifest.js";
+import { qosPublic, secret } from "../support/p256.js";
 
-it("verifies again once the release policy's window no longer holds, and after forget", async () => {
-  let now = 1n;
-  const connect = vi.fn(async (_signal: AbortSignal) => runtime(`at-${now}`, () => now));
-  const session = sessionFromConnector(connect);
-  const first = await session.context(signal());
-  now = 1_000_000n;
-  connect.mockRejectedValueOnce(new Error("ExpiredRequest"));
-  await expect(session.context(signal())).rejects.toThrow("ExpiredRequest");
-  expect(connect).toHaveBeenCalledTimes(2);
-  now = 2n;
-  const second = await session.context(signal());
-  expect(second).not.toBe(first);
-  expect(connect).toHaveBeenCalledTimes(3);
+const verifyBootProofMock = vi.hoisted(() => vi.fn());
 
-  session.forget(first);
-  await expect(session.context(signal())).resolves.toBe(second);
-  session.forget(second);
-  const third = await session.context(signal());
-  expect(third).not.toBe(second);
-  expect(connect).toHaveBeenCalledTimes(4);
-});
+vi.mock("../../src/attestation/boot-proof.js", () => ({ verifyBootProof: verifyBootProofMock }));
 
-it("verifies anew after reset, and a verification in flight at the reset never becomes current", async () => {
-  const ready = deferred<ConnectedTvcRuntime>();
-  const connect = vi.fn((_signal: AbortSignal) => ready.promise);
-  const session = sessionFromConnector(connect);
-  const inFlight = session.context(signal());
-  await Promise.resolve();
-  session.reset();
-  connect.mockResolvedValueOnce(runtime("after"));
-  const after = await session.context(signal());
-  expect(after.target.quorumKeyId).toBe("after");
-  ready.resolve(runtime("before"));
-  await expect(inFlight).resolves.toMatchObject({ target: { quorumKeyId: "before" } });
-  await expect(session.context(signal())).resolves.toBe(after);
+const { trust } = deployment("cache");
+const publicKey = qosPublic(secret("cache-ephemeral-enc"), secret("cache-ephemeral-sign"));
+const payload = (timestampMs: string, n = 0) => JSON.stringify({ n, timestampMs });
+const appProof = { scheme: TVC_APP_PROOF_SCHEME, public_key: publicKey, proof_payload: payload("1750000000000"), signature: "00" } as const;
+const bootProof = {
+  ephemeralPublicKeyHex: publicKey,
+  awsAttestationDocB64: "attestation",
+  qosManifestEnvelopeB64: "envelope",
+};
+const session = () =>
+  createAttestedSession({ endpoint: new URL("https://gate.example"), apiKey: "test-key", trust, transport: { fetch: vi.fn() } });
 
-  session.reset();
-  connect.mockResolvedValueOnce(runtime("again"));
-  await expect(session.context(signal())).resolves.toMatchObject({ target: { quorumKeyId: "again" } });
-  expect(connect).toHaveBeenCalledTimes(3);
-});
+describe("attested session", () => {
+  beforeEach(() => {
+    verifyBootProofMock.mockReset().mockResolvedValue(undefined);
+  });
 
-it("lets one caller cancel while another receives the shared verification", async () => {
-  const connection = runtime("shared");
-  const ready = deferred<ConnectedTvcRuntime>();
-  const connect = vi.fn((_signal: AbortSignal) => ready.promise);
-  const session = sessionFromConnector(connect);
-  const controller = new AbortController();
-  const first = session.context(controller.signal);
-  const second = session.context(signal());
-  const rejected = expect(first).rejects.toThrow("cancelled");
-  await Promise.resolve();
-  controller.abort(new Error("cancelled"));
-  await rejected;
-  expect(connect).toHaveBeenCalledOnce();
-  expect(connect.mock.calls[0]![0].aborted).toBe(false);
-  ready.resolve(connection);
-  await expect(second).resolves.toMatchObject({ target: { quorumKeyId: "shared" } });
-});
+  it("verifies a Boot Proof against the pinned trust once, and again for any other proof, key, or timestampMs", async () => {
+    const s = session();
+    await s.verifyReplyTrust(appProof, bootProof);
+    expect(verifyBootProofMock.mock.calls).toEqual([[appProof, bootProof, trust]]);
 
-it("aborts an abandoned verification and refuses its late result after a replacement verifies", async () => {
-  const ready = deferred<ConnectedTvcRuntime>();
-  const connect = vi.fn((_signal: AbortSignal) => ready.promise);
-  const session = sessionFromConnector(connect);
-  // Start a connector that ignores cancellation, then abandon it.
-  const controller = new AbortController();
-  const pending = session.context(controller.signal);
-  const rejected = expect(pending).rejects.toThrow("cancelled");
-  await Promise.resolve();
-  controller.abort(new Error("cancelled"));
-  await rejected;
-  expect(connect.mock.calls[0]![0].aborted).toBe(true);
-  connect.mockResolvedValueOnce(runtime("current"));
-  const current = await session.context(signal());
-  expect(current.target.quorumKeyId).toBe("current");
-  ready.resolve(runtime("old"));
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  await expect(session.context(signal())).resolves.toBe(current);
-  expect(connect).toHaveBeenCalledTimes(2);
-});
+    // A later reply from the same replica signs another payload under the same key.
+    await s.verifyReplyTrust({ ...appProof, proof_payload: payload("1750000000000", 1), signature: "01" }, bootProof);
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(1);
 
-it("does not connect for an aborted caller", async () => {
-  const connect = vi.fn(async () => runtime("unused"));
-  const session = sessionFromConnector(connect);
-  await expect(session.context(AbortSignal.abort(new Error("cancelled")))).rejects.toThrow("cancelled");
-  expect(connect).not.toHaveBeenCalled();
+    const otherKey = qosPublic(secret("other-enc"), secret("other-sign"));
+    for (const [proof, boot] of [
+      [appProof, { ...bootProof, awsAttestationDocB64: "tampered" }],
+      [appProof, { ...bootProof, qosManifestEnvelopeB64: "tampered" }],
+      [appProof, { ...bootProof, ephemeralPublicKeyHex: otherKey }],
+      [{ ...appProof, public_key: otherKey }, bootProof],
+      [{ ...appProof, proof_payload: payload("1750000000001") }, bootProof],
+    ] as const) {
+      const before = verifyBootProofMock.mock.calls.length;
+      await s.verifyReplyTrust(proof, boot);
+      expect(verifyBootProofMock).toHaveBeenCalledTimes(before + 1);
+    }
+  });
+
+  it("does not cache a refused Boot Proof, or one for another session", async () => {
+    const s = session();
+    verifyBootProofMock.mockRejectedValueOnce(new Error("refused"));
+    await expect(s.verifyReplyTrust(appProof, bootProof)).rejects.toThrow("refused");
+    await s.verifyReplyTrust(appProof, bootProof);
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(2);
+
+    await session().verifyReplyTrust(appProof, bootProof);
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps at most 64 verified Boot Proofs, dropping the oldest", async () => {
+    const s = session();
+    const proof = (n: number) => ({ ...bootProof, awsAttestationDocB64: `attestation-${n}` });
+    for (let n = 0; n <= 64; n += 1) await s.verifyReplyTrust(appProof, proof(n));
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(65);
+    await s.verifyReplyTrust(appProof, proof(64));
+    await s.verifyReplyTrust(appProof, proof(1));
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(65);
+    await s.verifyReplyTrust(appProof, proof(0));
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(66);
+  });
+
+  it("never caches a Boot Proof with a non-string field, or an App Proof payload without a timestampMs", async () => {
+    const s = session();
+    const malformed = { ...bootProof, awsAttestationDocB64: 7 as unknown as string };
+    await s.verifyReplyTrust(appProof, malformed);
+    await s.verifyReplyTrust(appProof, malformed);
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(2);
+    for (const proof_payload of ["{}", "null", "not json"]) {
+      await s.verifyReplyTrust({ ...appProof, proof_payload }, bootProof);
+      await s.verifyReplyTrust({ ...appProof, proof_payload }, bootProof);
+    }
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(8);
+  });
+
+  it("rejects an aborted caller before verifying the Boot Proof", async () => {
+    await expect(
+      session().verifyReplyTrust(appProof, bootProof, AbortSignal.abort(new Error("cancelled"))),
+    ).rejects.toThrow("cancelled");
+    expect(verifyBootProofMock).not.toHaveBeenCalled();
+  });
 });

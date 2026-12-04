@@ -1,27 +1,20 @@
-use axum::body::Body;
-use axum::http::header::CONTENT_TYPE;
-use axum::http::{Request, StatusCode};
 use ed25519_dalek::{Signer as _, SigningKey};
+use http::header::CONTENT_TYPE;
+use http::{Request, StatusCode};
 use qos_p256::P256Pair;
-use solana_pubkey::Pubkey;
 use spr_decryption_wire::constants::API_VERSION;
-use spr_decryption_wire::crypto::public_key_uncompressed;
-use spr_decryption_wire::decryption_service::{
-    decrypt_message, service_request_digest, DecryptedOutputs, ServiceOperation, ServiceRequest,
-    ServiceResult, SERVICE_PROOF_TYPE,
-};
 use spr_decryption_wire::encoding::{jcs_serialize, parse_strict_json};
-use spr_decryption_wire::types::{
-    DecryptItem, DecryptLabel, EncryptedRequest, Network, ServiceInfo,
+use spr_decryption_wire::protocol::{
+    decrypt_message, service_request_digest, DecryptItem, DecryptLabel, DecryptedOutputs,
+    EncryptedRequest, Network, ServiceOperation, ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
 };
 use spr_keypair::viewing_key::random_salt;
 use spr_keypair::{NullifierKey, ViewingKey, X25519Pubkey};
-use tower::ServiceExt as _;
 use zeroize::Zeroizing;
 
-use crate::operations::execute;
-use crate::request::Failure;
-use crate::service::{router, Service};
+use crate::enclave::Service;
+use crate::error::OperationError;
+use crate::ops::execute;
 use crate::tests::testing;
 
 const NETWORK: Network = Network::Devnet;
@@ -31,8 +24,11 @@ fn recipient_signer() -> SigningKey {
     SigningKey::from_bytes(&[5; 32])
 }
 
-fn response_public_key(secret: &[u8; 32]) -> p256::PublicKey {
-    p256::SecretKey::from_slice(secret).unwrap().public_key()
+fn response_public_key_bytes(secret: &[u8; 32]) -> Vec<u8> {
+    testing::response_key(secret)
+        .public_key()
+        .to_bytes()
+        .to_vec()
 }
 
 fn other(network: Network) -> Network {
@@ -47,8 +43,7 @@ fn service_with_quorum_seed_and_network(quorum_seed: u8, network: Network) -> Se
     let ephemeral = P256Pair::generate().unwrap();
     let mut release = testing::release();
     release.network = network;
-    let info = release.service_info([0x22; 32], [0x33; 32], &quorum);
-    Service::new(info, ephemeral, quorum)
+    testing::unattested_service(release, ephemeral, quorum)
 }
 
 fn service_with_quorum_seed(quorum_seed: u8) -> Service {
@@ -59,21 +54,16 @@ fn service() -> Service {
     service_with_quorum_seed(1)
 }
 
-fn request(service: &Service, operation: ServiceOperation) -> ServiceRequest {
-    let info = &service.info;
+fn request(_service: &Service, operation: ServiceOperation) -> ServiceRequest {
     ServiceRequest {
         version: API_VERSION,
-        request_id: [0x77; 32],
-        quorum_key_id: info.quorum_key_id.clone(),
-        quorum_key_epoch: info.quorum_key_epoch,
-        client_response_public_key: public_key_uncompressed(&response_public_key(&RESPONSE_SECRET))
-            .to_vec(),
+        client_response_public_key: response_public_key_bytes(&RESPONSE_SECRET),
         operation,
     }
 }
 
 fn envelope(service: &Service, request: &ServiceRequest) -> EncryptedRequest {
-    testing::encrypt_request(&service.info, &jcs_serialize(request).unwrap())
+    testing::encrypt_request(service, &jcs_serialize(request).unwrap())
 }
 
 /// Opens an answer as a client does.
@@ -84,7 +74,6 @@ fn open(service: &Service, request: &ServiceRequest, response: &str) -> ServiceR
         &RESPONSE_SECRET,
     );
     assert_eq!(payload.r#type, SERVICE_PROOF_TYPE);
-    assert_eq!(payload.request_id, request.request_id);
     assert_eq!(
         payload.request_digest,
         service_request_digest(request).unwrap()
@@ -93,7 +82,7 @@ fn open(service: &Service, request: &ServiceRequest, response: &str) -> ServiceR
     parse_strict_json(std::str::from_utf8(&plaintext).unwrap()).unwrap()
 }
 
-fn call(service: &Service, request: &ServiceRequest) -> Result<ServiceResult, Failure> {
+fn call(service: &Service, request: &ServiceRequest) -> Result<ServiceResult, OperationError> {
     let response = encrypted_response(service, request)?;
     Ok(open(service, request, &response))
 }
@@ -105,7 +94,10 @@ fn decrypted(service: &Service, request: &ServiceRequest) -> DecryptedOutputs {
     }
 }
 
-fn encrypted_response(service: &Service, request: &ServiceRequest) -> Result<String, Failure> {
+fn encrypted_response(
+    service: &Service,
+    request: &ServiceRequest,
+) -> Result<String, OperationError> {
     let body = jcs_serialize(&envelope(service, request)).unwrap();
     execute(service, body.as_bytes())
 }
@@ -113,7 +105,7 @@ fn encrypted_response(service: &Service, request: &ServiceRequest) -> Result<Str
 fn refused(service: &Service, request: &ServiceRequest) {
     assert_eq!(
         encrypted_response(service, request).unwrap_err(),
-        Failure::Invalid
+        OperationError::Invalid
     );
 }
 
@@ -127,7 +119,7 @@ fn public_keys(service: &Service, owner: &SigningKey) -> ServiceRequest {
 }
 
 fn base58(owner: &SigningKey) -> String {
-    Pubkey::new_from_array(owner.verifying_key().to_bytes()).to_string()
+    bs58::encode(owner.verifying_key().to_bytes()).into_string()
 }
 
 /// The service viewing and nullifier public keys of `owner`.
@@ -186,7 +178,6 @@ fn transfer_output(viewing_public_key: [u8; 33], plaintext: &[u8], slot: u32) ->
         salt: salt.to_vec(),
         slot_index: slot.into(),
         label: DecryptLabel::Transfer,
-        kdf: spr_decryption_wire::KdfMode::HkdfSha256Ctr,
     }
 }
 

@@ -16,15 +16,35 @@ fn a_request_is_bound_to_the_quorum_key() {
     let base = public_keys(&service, &recipient_signer());
     assert!(call(&service, &base).is_ok());
 
-    let edits: [fn(&mut ServiceRequest); 3] = [
-        |r| r.version = API_VERSION + 1,
-        |r| r.quorum_key_id.push('x'),
-        |r| r.quorum_key_epoch = 2,
-    ];
-    for edit in edits {
-        let mut request = base.clone();
-        edit(&mut request);
-        refused(&service, &request);
+    // The signed request names its version, and the digest a signer approves covers it.
+    let mut other_version = base.clone();
+    other_version.version = API_VERSION + 1;
+    assert_ne!(
+        service_request_digest(&other_version).unwrap(),
+        service_request_digest(&base).unwrap()
+    );
+    refused(&service, &other_version);
+
+    // A request sealed to another Quorum key does not open.
+    let other = service_with_quorum_seed(2);
+    let sealed_elsewhere = envelope(&other, &base);
+    assert_eq!(
+        execute(
+            &service,
+            jcs_serialize(&sealed_elsewhere).unwrap().as_bytes()
+        )
+        .unwrap_err(),
+        OperationError::Invalid
+    );
+
+    // The envelope carries the ciphertext and nothing else, including the fields it once had.
+    for removed in ["version", "quorum_key_id", "quorum_key_epoch"] {
+        let mut old = serde_json::to_value(envelope(&service, &base)).unwrap();
+        old[removed] = serde_json::json!("1");
+        assert_eq!(
+            execute(&service, jcs_serialize(&old).unwrap().as_bytes()).unwrap_err(),
+            OperationError::Invalid
+        );
     }
 
     let mut unknown = serde_json::to_value(envelope(&service, &base)).unwrap();
@@ -32,42 +52,27 @@ fn a_request_is_bound_to_the_quorum_key() {
     for body in [jcs_serialize(&unknown).unwrap(), "{}".to_owned()] {
         assert_eq!(
             execute(&service, body.as_bytes()).unwrap_err(),
-            Failure::Invalid
+            OperationError::Invalid
         );
     }
 }
 
 #[tokio::test]
-async fn the_router_advertises_the_operations_and_serves_them() {
-    let service = std::sync::Arc::new(service());
-    let app = router(service.clone());
-    let response = app
-        .clone()
-        .oneshot(Request::get("/v1/info").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let info: ServiceInfo = parse_strict_json(&testing::body(response).await).unwrap();
-    assert_eq!(
-        info.supported_operations,
-        [
-            spr_decryption_wire::types::OperationKind::ServicePublicKeys,
-            spr_decryption_wire::types::OperationKind::ServiceDecrypt
-        ]
-    );
-    assert_eq!(info.proof_type, SERVICE_PROOF_TYPE);
-
+async fn the_router_serves_operations() {
+    let service = std::sync::Arc::new(testing::with_boot_proof(service()));
     let request = public_keys(&service, &recipient_signer());
     let body = jcs_serialize(&envelope(&service, &request)).unwrap();
-    let response = app
-        .oneshot(
-            Request::post("/v1/operations")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = testing::send(
+        &service,
+        Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(body))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let result = open(&service, &request, &testing::body(response).await);
+    let parsed: serde_json::Value = parse_strict_json(&testing::body(response).await).unwrap();
+    let response_json = serde_json::to_string(&parsed["response"]).unwrap();
+    let result = open(&service, &request, &response_json);
     assert!(matches!(result, ServiceResult::PublicKeys { .. }));
 }
