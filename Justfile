@@ -26,7 +26,7 @@ test-isolation:
     #!/usr/bin/env bash
     set -euo pipefail
     src=(wire/src decryption-service/src client/rust/src xtask/src client/sdk/src)
-    bad="$(git grep --untracked -n -E '#\[(tokio::)?test|\b(describe|it|test)\(' -- "${src[@]}" || true)"
+    bad="$(git grep --untracked -n -E '#\[(tokio::)?test|(^|[^.A-Za-z0-9_])(describe|it|test)\(' -- "${src[@]}" || true)"
     bad+="$(git ls-files -co --exclude-standard -- "${src[@]}" | grep -E '\.(test|spec)\.ts$' || true)"
     bad+="$(git grep --untracked -n -A1 -E 'cfg\((any\()?test' -- "${src[@]}" \
       | grep -v -E 'cfg\(test\)\]$|#\[path = "(\.\./)+tests/|^--$' || true)"
