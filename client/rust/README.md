@@ -8,7 +8,7 @@ let mut keys = client.keys(&owner)?;
 let plaintexts = keys.decrypt(&utxos)?;
 ```
 
-`connect` trusts the `NetworkTrust` compiled in from `client/sdk/trust/<network>.json` (namespace, manifest set, Quorum key); `connect_with_trust` takes one explicitly. A network whose file is `null` fails with `ReleaseNotPinned`.
+`connect` trusts the `NetworkTrust` compiled in from `client/sdk/trust/<network>.json` (namespace, manifest set, Quorum key); `connect_with_trust` takes one explicitly. A network whose file is `null` fails with `TrustNotPinned`.
 
 ## Module layout
 

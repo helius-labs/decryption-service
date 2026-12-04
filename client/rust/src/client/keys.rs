@@ -110,7 +110,7 @@ impl ServiceKeys<'_> {
         match decrypt_items_with(self.client, self.signer, items, self.grant) {
             Ok(mut outputs) if outputs.plaintexts.len() != items.len() => {
                 outputs.nullifier_secret.zeroize();
-                Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into())
+                Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into())
             }
             Err(ClientError::Protocol(error))
                 if items.len() >= 2 && error.code == ErrorCode::RequestTooLarge =>
@@ -174,13 +174,19 @@ pub(super) fn grant_owner(
 ) -> Result<[u8; ADDRESS_LEN], ClientError> {
     let grantee_key = address_bytes(&grant.grantee)?;
     let owner = address_bytes(&grant.owner)?;
-    if grantee_key != grantee.pubkey()
-        || owner == grantee_key
-        || grant.network != trust.network
-        || grant.quorum_key_id != trust.quorum_key_id
-        || grant.quorum_key_epoch != trust.quorum_key_epoch
-    {
-        return Err(TvcError::new(ErrorCode::InvalidSignature).into());
+    let refusal = if grantee_key != grantee.pubkey() || owner == grantee_key {
+        Some(ErrorCode::InvalidSignature)
+    } else if grant.network != trust.network {
+        Some(ErrorCode::NetworkMismatch)
+    } else if grant.quorum_key_id != trust.quorum_key_id {
+        Some(ErrorCode::ReplyBindingMismatch)
+    } else if grant.quorum_key_epoch != trust.quorum_key_epoch {
+        Some(ErrorCode::QuorumKeyEpochMismatch)
+    } else {
+        None
+    };
+    if let Some(code) = refusal {
+        return Err(TvcError::new(code).into());
     }
     accept_view_grant_window(grant.not_before_ms, grant.expiry_ms, now_ms)?;
     Ok(owner)

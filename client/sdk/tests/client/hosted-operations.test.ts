@@ -80,6 +80,7 @@ it.skipIf(!endpoint || !apiKey)(
       sender.destroy();
     }
   },
+  60_000,
 );
 
 function sealedResult(text: string): { requestId: string; sealed: Uint8Array } {

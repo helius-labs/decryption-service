@@ -70,7 +70,7 @@ export function validateGrantIdentity(grant: ViewGrant, signerAddress: string): 
 }
 
 /** Validates a caller-supplied grant before fetching keys or signing a `Decrypt`. */
-export function validateGrantForTarget(
+export function validateGrant(
   grant: ViewGrant,
   signerAddress: string,
   trust: NetworkTrust,
@@ -80,7 +80,7 @@ export function validateGrantForTarget(
     throw new DecryptionServiceError("NetworkMismatch");
   }
   if (grant.quorum_key_id !== trust.quorumKeyId) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
+    throw new DecryptionServiceError("ReplyBindingMismatch");
   }
   if (grant.quorum_key_epoch !== trust.quorumKeyEpoch) {
     throw new DecryptionServiceError("QuorumKeyEpochMismatch");
@@ -103,7 +103,7 @@ export async function executeServiceCall<T extends ServiceCall>(
   const responseSecret = p256.utils.randomPrivateKey();
   try {
     if (call.type === "Decrypt" && call.grant) {
-      validateGrantForTarget(call.grant, call.owner.address, trust);
+      validateGrant(call.grant, call.owner.address, trust);
     }
     const { owner, operation } = call.type === "Decrypt"
       ? {
@@ -149,7 +149,7 @@ export async function executeServiceCall<T extends ServiceCall>(
       RESULT_KEYS[call.type],
       signal,
     );
-    if (result.type !== call.type) throw new DecryptionServiceError("ReleaseBindingMismatch");
+    if (result.type !== call.type) throw new DecryptionServiceError("ReplyBindingMismatch");
     return result as ServiceCallResult<T>;
   } finally {
     responseSecret.fill(0);

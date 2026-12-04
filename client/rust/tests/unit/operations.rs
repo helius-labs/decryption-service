@@ -115,7 +115,7 @@ fn connect_takes_the_compiled_in_trust_and_refuses_a_network_without_one() {
             "test-key",
             transport
         )),
-        ErrorCode::ReleaseNotPinned
+        ErrorCode::TrustNotPinned
     );
 
     let (transport, invalid_urls) = gate();
@@ -220,15 +220,17 @@ fn keys_for_refuses_an_invalid_grant_before_any_request() {
             ErrorCode::InvalidSignature,
             |grant| grant.owner = bs58::encode([1u8; 33]).into_string(),
         ),
-        ("another network", ErrorCode::InvalidSignature, |grant| {
+        ("another network", ErrorCode::NetworkMismatch, |grant| {
             grant.network = Network::Mainnet
         }),
-        ("another Quorum key", ErrorCode::InvalidSignature, |grant| {
-            grant.quorum_key_id.push('x')
-        }),
+        (
+            "another Quorum key",
+            ErrorCode::ReplyBindingMismatch,
+            |grant| grant.quorum_key_id.push('x'),
+        ),
         (
             "another Quorum key epoch",
-            ErrorCode::InvalidSignature,
+            ErrorCode::QuorumKeyEpochMismatch,
             |grant| grant.quorum_key_epoch += 1,
         ),
         (
@@ -292,6 +294,39 @@ fn a_reply_without_a_decodable_boot_proof_is_refused() {
             "{name}"
         );
     }
+
+    let mut absent: serde_json::Value = serde_json::from_slice(&answer(whole.clone())).unwrap();
+    absent.as_object_mut().unwrap().remove("bootProof");
+    assert_eq!(
+        code(parse_operation_answer(
+            jcs_serialize(&absent).unwrap().as_bytes()
+        )),
+        ErrorCode::BootProofUnverified
+    );
+}
+
+#[test]
+fn a_boot_proof_with_an_unknown_or_missing_field_is_not_parsed() {
+    let mut extra = serde_json::json!({
+        "awsAttestationDocB64": "bm8=",
+        "ephemeralPublicKeyHex": "00".repeat(130),
+        "qosManifestEnvelopeB64": "bm8=",
+    });
+    parse_operation_answer(&answer(extra.clone())).unwrap();
+    let mut partial = extra.clone();
+    extra["unknown"] = serde_json::Value::Null;
+    assert_eq!(
+        code(parse_operation_answer(&answer(extra))),
+        ErrorCode::UnknownJsonField
+    );
+    partial
+        .as_object_mut()
+        .unwrap()
+        .remove("qosManifestEnvelopeB64");
+    assert_eq!(
+        code(parse_operation_answer(&answer(partial))),
+        ErrorCode::InvalidCanonicalJson
+    );
 }
 
 #[cfg(feature = "operator")]

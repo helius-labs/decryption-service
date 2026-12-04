@@ -30,6 +30,22 @@ fn a_request_is_bound_to_the_quorum_key() {
         refused(&service, &request);
     }
 
+    let outer = envelope(&service, &base);
+    assert!(execute(&service, jcs_serialize(&outer).unwrap().as_bytes()).is_ok());
+    let outer_edits: [fn(&mut EncryptedRequest); 3] = [
+        |e| e.version = API_VERSION + 1,
+        |e| e.quorum_key_id.push('x'),
+        |e| e.quorum_key_epoch = 2,
+    ];
+    for edit in outer_edits {
+        let mut changed = outer.clone();
+        edit(&mut changed);
+        assert_eq!(
+            execute(&service, jcs_serialize(&changed).unwrap().as_bytes()).unwrap_err(),
+            OperationError::Invalid
+        );
+    }
+
     let mut unknown = serde_json::to_value(envelope(&service, &base)).unwrap();
     unknown["unknown"] = serde_json::Value::Null;
     for body in [jcs_serialize(&unknown).unwrap(), "{}".to_owned()] {

@@ -29,7 +29,7 @@ import { trustFor, type NetworkTrust } from "../wire/trust.js";
 import {
   executeServiceCall,
   signOffchainMessage,
-  validateGrantForTarget,
+  validateGrant,
   validateGrantIdentity,
 } from "./exchange.js";
 import {
@@ -155,7 +155,7 @@ export function decryptionServiceFromSession(
         return result.plaintexts.map((plaintext) => decodeLowerHex(plaintext));
       };
       const plaintexts = items.length === 0 ? await take([]) : await batched(items, take);
-      if (secret === undefined) throw new DecryptionServiceError("ReleaseBindingMismatch");
+      if (secret === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
       const nullifierSecret = secret;
       secret = undefined;
       return { plaintexts, nullifierSecret };
@@ -174,7 +174,7 @@ export function decryptionServiceFromSession(
         let owner: Address = signer.address;
         if (grant !== undefined) {
           owner = validateGrantIdentity(grant, signer.address);
-          validateGrantForTarget(grant, signer.address, session.trust);
+          validateGrant(grant, signer.address, session.trust);
         }
         const shielded = await address(owner, signal);
         return new ServiceKeys(shielded, (items, context) =>

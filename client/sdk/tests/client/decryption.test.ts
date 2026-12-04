@@ -78,7 +78,7 @@ it("opens a reply sealed to the request's response key, which no second P-256 ke
       quorumEncryptionSecret: quorum,
       ephemeralPublicKey: ephemeralHalf + ephemeralHalf,
       ephemeralSigningSecret,
-      bootProof: {},
+      bootProof: { awsAttestationDocB64: "AA==", ephemeralPublicKeyHex: "", qosManifestEnvelopeB64: "AA==" },
       ...(sealTo ? { sealTo } : {}),
     });
     sealed.push(reply.sealed);
@@ -286,7 +286,7 @@ it("requires one hex plaintext per item in a decrypt reply", async () => {
     try {
       await expect(reply(["01", "02"])).resolves.toEqual([Uint8Array.of(1), Uint8Array.of(2)]);
       for (const wrongCount of [[], ["01"], ["01", "02", "03"], "0102"]) {
-        await expect(reply(wrongCount)).rejects.toMatchObject({ code: "ReleaseBindingMismatch" });
+        await expect(reply(wrongCount)).rejects.toMatchObject({ code: "ReplyBindingMismatch" });
       }
       await expect(reply(["01", "AB"])).rejects.toMatchObject({ code: "InvalidHex" });
     } finally {
@@ -380,7 +380,7 @@ it("validates grant target fields before fetching keys or prompting for a decryp
     [{ owner: granteeAddress }, "InvalidSignature"],
     [{ grantee: ownerAddress }, "InvalidSignature"],
     [{ network: "mainnet" as const }, "NetworkMismatch"],
-    [{ quorum_key_id: "other" }, "ReleaseBindingMismatch"],
+    [{ quorum_key_id: "other" }, "ReplyBindingMismatch"],
     [{ quorum_key_epoch: "2" }, "QuorumKeyEpochMismatch"],
     [{ expiry_ms: "999" }, "ExpiredRequest"],
   ] as const) {

@@ -14,7 +14,8 @@ vi.mock("../../src/attestation/boot-proof.js", () => ({ verifyBootProof: verifyB
 
 const { trust } = deployment("cache");
 const publicKey = qosPublic(secret("cache-ephemeral-enc"), secret("cache-ephemeral-sign"));
-const appProof = { scheme: TVC_APP_PROOF_SCHEME, public_key: publicKey, proof_payload: "{}", signature: "00" } as const;
+const payload = (timestampMs: string, n = 0) => JSON.stringify({ n, timestampMs });
+const appProof = { scheme: TVC_APP_PROOF_SCHEME, public_key: publicKey, proof_payload: payload("1750000000000"), signature: "00" } as const;
 const bootProof = {
   ephemeralPublicKeyHex: publicKey,
   awsAttestationDocB64: "attestation",
@@ -28,13 +29,13 @@ describe("attested session", () => {
     verifyBootProofMock.mockReset().mockResolvedValue(undefined);
   });
 
-  it("verifies a Boot Proof against the pinned trust once, and again for any other proof or key", async () => {
+  it("verifies a Boot Proof against the pinned trust once, and again for any other proof, key, or timestampMs", async () => {
     const s = session();
     await s.verifyReplyTrust(appProof, bootProof);
     expect(verifyBootProofMock.mock.calls).toEqual([[appProof, bootProof, trust]]);
 
     // A later reply from the same replica signs another payload under the same key.
-    await s.verifyReplyTrust({ ...appProof, proof_payload: "{\"n\":1}", signature: "01" }, bootProof);
+    await s.verifyReplyTrust({ ...appProof, proof_payload: payload("1750000000000", 1), signature: "01" }, bootProof);
     expect(verifyBootProofMock).toHaveBeenCalledTimes(1);
 
     const otherKey = qosPublic(secret("other-enc"), secret("other-sign"));
@@ -43,6 +44,7 @@ describe("attested session", () => {
       [appProof, { ...bootProof, qosManifestEnvelopeB64: "tampered" }],
       [appProof, { ...bootProof, ephemeralPublicKeyHex: otherKey }],
       [{ ...appProof, public_key: otherKey }, bootProof],
+      [{ ...appProof, proof_payload: payload("1750000000001") }, bootProof],
     ] as const) {
       const before = verifyBootProofMock.mock.calls.length;
       await s.verifyReplyTrust(proof, boot);
@@ -73,12 +75,17 @@ describe("attested session", () => {
     expect(verifyBootProofMock).toHaveBeenCalledTimes(66);
   });
 
-  it("never caches a Boot Proof with a non-string field", async () => {
+  it("never caches a Boot Proof with a non-string field, or an App Proof payload without a timestampMs", async () => {
     const s = session();
     const malformed = { ...bootProof, awsAttestationDocB64: 7 as unknown as string };
     await s.verifyReplyTrust(appProof, malformed);
     await s.verifyReplyTrust(appProof, malformed);
     expect(verifyBootProofMock).toHaveBeenCalledTimes(2);
+    for (const proof_payload of ["{}", "null", "not json"]) {
+      await s.verifyReplyTrust({ ...appProof, proof_payload }, bootProof);
+      await s.verifyReplyTrust({ ...appProof, proof_payload }, bootProof);
+    }
+    expect(verifyBootProofMock).toHaveBeenCalledTimes(8);
   });
 
   it("rejects an aborted caller before verifying the Boot Proof", async () => {

@@ -9,7 +9,13 @@ import { DecryptionServiceError } from "../wire/error.js";
 import type { NetworkTrust } from "../wire/trust.js";
 import { parseUncompressedSec1 } from "../crypto/p256.js";
 
-const STANDARD_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+/** Standard alphabet, padded, no whitespace, zero trailing bits: one encoding per byte string. */
+const CANONICAL_BASE64_RE =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/;
+
+export function isCanonicalBase64(value: unknown): value is string {
+  return typeof value === "string" && CANONICAL_BASE64_RE.test(value);
+}
 
 const td = new TextDecoder("utf-8", { fatal: true });
 const te = new TextEncoder();
@@ -67,7 +73,7 @@ export function approvedManifest(
   qosManifestEnvelopeB64: string,
   trust: NetworkTrust,
 ): QosVerificationPolicy {
-  if (typeof qosManifestEnvelopeB64 !== "string" || !STANDARD_BASE64_RE.test(qosManifestEnvelopeB64)) {
+  if (!isCanonicalBase64(qosManifestEnvelopeB64)) {
     throw new DecryptionServiceError("BootProofUnverified");
   }
   const text = td.decode(Uint8Array.from(atob(qosManifestEnvelopeB64), (char) => char.charCodeAt(0)));

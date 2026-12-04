@@ -1,5 +1,5 @@
 //! Protocol conformance: canonical encoding, view-grant digest, P-256, QOS envelope, and pinned
-//! network trust (INV-09, INV-11, INV-12, INV-19).
+//! network trust (INV-09, INV-11, INV-12, INV-19, INV-20).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -182,6 +182,7 @@ fn network_trust_accepts_the_fixture_and_refuses_each_one_change_variant() {
             "bad_quorum_key",
             "empty_namespace",
             "empty_quorum_key_id",
+            "zero_quorum_key_epoch",
             "empty_alias",
             "mainnet_threshold_1",
             "unknown_field",

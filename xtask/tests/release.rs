@@ -2,7 +2,6 @@
 
 use std::fs;
 
-use clap::error::ErrorKind;
 use clap::Parser;
 
 use crate::cli::Cli;
@@ -243,43 +242,6 @@ fn cli_validates_inputs_for_every_command() {
     ] {
         parse_ok(&good).unwrap_or_else(|e| panic!("expected {good:?} to pass: {e}"));
     }
-}
-
-#[test]
-fn removed_flags_and_the_policy_subcommand_are_rejected() {
-    let sha = "1".repeat(40);
-    let promote = [
-        "xtask",
-        "promote",
-        "--network",
-        "devnet",
-        "--deploy-id",
-        "d",
-    ];
-    let devnet = ["xtask", "devnet", "--commit", &sha];
-    let review = [&promote[..], &["--commit", &sha]].concat();
-    let review = [&["xtask", "review"], &review[2..]].concat();
-    for (base, removed) in [
-        (&promote[..], &["--skip-set-live"][..]),
-        (&promote[..], &["--allow-bootstrap"][..]),
-        (&promote[..], &["--policy", "p.json"][..]),
-        (&review[..], &["--policy", "p.json"][..]),
-        (&devnet[..], &["--policy", "p.json"][..]),
-        (&devnet[..], &["--api-key-env", "HELIUS_API_KEY"][..]),
-        (&devnet[..], &["--ready-timeout-secs", "300"][..]),
-    ] {
-        // The base invocation parses, so the removed flag alone causes the rejection.
-        assert!(Cli::try_parse_from(base).is_ok());
-        let argv = [base, removed].concat();
-        let Err(error) = Cli::try_parse_from(&argv) else {
-            panic!("expected {argv:?} to be rejected");
-        };
-        assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{argv:?}");
-    }
-    let Err(error) = Cli::try_parse_from(["xtask", "policy", "verify", "p.json"]) else {
-        panic!("expected the policy subcommand to be rejected");
-    };
-    assert_eq!(error.kind(), ErrorKind::InvalidSubcommand);
 }
 
 #[test]

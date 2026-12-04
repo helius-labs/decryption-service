@@ -43,7 +43,7 @@ assert.match(encryptedRequest.ciphertext, /^[0-9a-f]+$/);
 assert.ok(encryptedRequest.ciphertext.length > 130);
 
 // Mainnet has no pinned trust yet.
-assert.throws(() => createDecryptionService({ ...config, network: "mainnet" }), hasCode("ReleaseNotPinned"));
+assert.throws(() => createDecryptionService({ ...config, network: "mainnet" }), hasCode("TrustNotPinned"));
 
 assert.equal(encodeLowerHex(new TextEncoder().encode("ok")), "6f6b");
 assert.deepEqual(decodeLowerHex("6f6b"), new Uint8Array([0x6f, 0x6b]));

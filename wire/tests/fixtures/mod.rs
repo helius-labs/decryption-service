@@ -129,6 +129,7 @@ fn trust_fixture(quorum_public_key: Vec<u8>) -> Value {
         variant("bad_quorum_key", &|t| off_curve(&mut t.quorum_public_key)),
         variant("empty_namespace", &|t| t.namespace.clear()),
         variant("empty_quorum_key_id", &|t| t.quorum_key_id.clear()),
+        variant("zero_quorum_key_epoch", &|t| t.quorum_key_epoch = 0),
         variant("empty_alias", &|t| t.manifest_set.members[0].alias.clear()),
         variant("mainnet_threshold_1", &|t| {
             t.network = Network::Mainnet;

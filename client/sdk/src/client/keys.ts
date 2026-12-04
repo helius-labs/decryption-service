@@ -63,7 +63,7 @@ export async function batched<TItem, TAnswer>(
 
 export function checkHexList(values: unknown, count: number): asserts values is string[] {
   if (!Array.isArray(values) || values.length !== count) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
+    throw new DecryptionServiceError("ReplyBindingMismatch");
   }
   for (const value of values) requireHex(value);
 }
@@ -140,7 +140,7 @@ export class ServiceKeys implements DecryptionServiceKeys {
   ): Promise<readonly ViewingKey[]> {
     const local = await this.#ready(context);
     const transactionKey = this.#transactionKey;
-    if (transactionKey === undefined) throw new DecryptionServiceError("ReleaseBindingMismatch");
+    if (transactionKey === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
     return local.transactionKeys(
       requests.map((request) => ({ ...request, viewingPublicKey: transactionKey })),
     );
@@ -176,10 +176,10 @@ export class ServiceKeys implements DecryptionServiceKeys {
       }
     }
     const opening = this.#opening;
-    if (opening === undefined) throw new DecryptionServiceError("ReleaseBindingMismatch");
+    if (opening === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
     await awaitWithSignal(opening, context?.signal);
     this.#checkLive();
-    if (this.#local === undefined) throw new DecryptionServiceError("ReleaseBindingMismatch");
+    if (this.#local === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
     return this.#local;
   }
 

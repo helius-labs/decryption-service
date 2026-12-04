@@ -46,7 +46,7 @@ pub(super) fn fetch_address(
         nullifier_public_key,
     } = exchange(client, operation, None)?.0
     else {
-        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
+        return Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into());
     };
     Ok(ShieldedAddress {
         signing_pubkey: PublicKey::from_ed25519(owner),
@@ -80,7 +80,7 @@ pub(super) fn decrypt_items_with(
     match exchange(client, operation, Some(signer))?.0 {
         ServiceResult::Decrypt(outputs) => Ok(outputs),
         ServiceResult::PublicKeys { .. } => {
-            Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into())
+            Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into())
         }
     }
 }
@@ -143,17 +143,16 @@ fn bind_operation_proof(
         || payload.result_digest != result_digest(encrypted_result)
         || payload.operation != operation
     {
-        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
+        return Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into());
     }
     Ok(())
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WireBootProof {
     aws_attestation_doc_b64: String,
     ephemeral_public_key_hex: String,
-    #[serde(default)]
     qos_manifest_envelope_b64: String,
 }
 
@@ -250,7 +249,7 @@ pub(crate) fn exchange(
     };
     let (response, boot) = parse_operation_answer(&body)?;
     if response.version != API_VERSION || response.request_id != request_id {
-        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
+        return Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into());
     }
     if response.encrypted_result.len() as u64 > MAX_ENCRYPTED_RESPONSE_BYTES {
         return Err(ClientError::ResponseTooLarge);

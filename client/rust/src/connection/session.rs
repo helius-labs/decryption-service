@@ -20,7 +20,7 @@ const MAINNET_TRUST_JSON: &str = include_str!("../../../sdk/trust/mainnet.json")
 const MAX_VERIFIED_BOOTS: usize = 64;
 
 /// The trust compiled in for `network`: its namespace, manifest set, and Quorum key.
-/// [`ErrorCode::ReleaseNotPinned`] while the network has none.
+/// [`ErrorCode::TrustNotPinned`] while the network has none.
 pub fn pinned_trust(network: Network) -> Result<NetworkTrust, ClientError> {
     let json = match network {
         Network::Devnet => DEVNET_TRUST_JSON,
@@ -31,7 +31,7 @@ pub fn pinned_trust(network: Network) -> Result<NetworkTrust, ClientError> {
 
 fn parse_pinned_trust(json: &str, network: Network) -> Result<NetworkTrust, ClientError> {
     let trust = parse_strict_json::<Option<NetworkTrust>>(json)?
-        .ok_or(TvcError::new(ErrorCode::ReleaseNotPinned))?;
+        .ok_or(TvcError::new(ErrorCode::TrustNotPinned))?;
     if trust.network != network {
         return Err(TvcError::new(ErrorCode::NetworkMismatch).into());
     }

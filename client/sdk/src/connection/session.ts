@@ -23,10 +23,20 @@ export type DecryptionServiceSession = {
   verifyReplyTrust(appProof: AppProofWire, bootProof: BootProofWire, signal?: AbortSignal): Promise<void>;
 };
 
-/** A non-string field is left uncached, so it can never alias a verified proof. */
+/**
+ * Includes the App Proof's `timestampMs`, the date at which Turnkey's verifier validates the AWS
+ * certificate chain. A non-string field is left uncached, so it can never alias a verified proof.
+ */
 function cacheKey(appProof: AppProofWire, proof: BootProofWire): string | null {
+  let timestampMs: unknown;
+  try {
+    timestampMs = (JSON.parse(appProof.proof_payload) as { timestampMs?: unknown }).timestampMs;
+  } catch {
+    return null;
+  }
   const fields = [
     appProof.public_key,
+    timestampMs,
     proof.awsAttestationDocB64,
     proof.ephemeralPublicKeyHex,
     proof.qosManifestEnvelopeB64,
@@ -35,7 +45,7 @@ function cacheKey(appProof: AppProofWire, proof: BootProofWire): string | null {
   return encodeLowerHex(sha256(te.encode(JSON.stringify(fields))));
 }
 
-/** A session that verifies each replica's Boot Proof once per (Boot Proof, ephemeral key). */
+/** A session that verifies each replica's Boot Proof once per (Boot Proof, ephemeral key, `timestampMs`). */
 export function createAttestedSession(config: {
   readonly endpoint: URL;
   readonly apiKey: string;

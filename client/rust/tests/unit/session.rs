@@ -34,12 +34,12 @@ fn the_compiled_in_trust_is_valid_or_absent() {
     // A network whose file is `null` has no trust yet. Mainnet's is, until it is pinned.
     assert_eq!(
         code(parse_pinned_trust("null", Network::Devnet).unwrap_err()),
-        ErrorCode::ReleaseNotPinned
+        ErrorCode::TrustNotPinned
     );
     assert_eq!(MAINNET_TRUST_JSON.trim(), "null");
     assert_eq!(
         code(pinned_trust(Network::Mainnet).unwrap_err()),
-        ErrorCode::ReleaseNotPinned
+        ErrorCode::TrustNotPinned
     );
 
     assert_eq!(

@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-The signed release policy is gone. Each network has a pinned `NetworkTrust` (namespace, manifest set, Quorum key) compiled in from `trust/<network>.json`; devnet is pinned and mainnet is not yet, so it fails with `ReleaseNotPinned`. `createDecryptionService` takes `network`, `endpoint`, `apiKey`, and optionally `trust`, `transport`, and `requestTimeoutMs`. The `release`, `policyUrl`, `policyCacheTtlMs`, `policyRefreshCooldownMs`, and `nowMs` options are removed, with `defaultPolicyUrl`, the `DEFAULT_*_POLICY_URL` constants, `DECRYPTION_SERVICE_RELEASES`, and the policy and request wire types.
+The signed release policy is gone. Each network has a pinned `NetworkTrust` (namespace, manifest set, Quorum key) compiled in from `trust/<network>.json`; devnet is pinned and mainnet is not yet, so it fails with `TrustNotPinned`. `pinnedTrust(network)` returns it. `createDecryptionService` takes `network`, `endpoint`, `apiKey`, and optionally `trust`, `transport`, and `requestTimeoutMs`. The `release`, `policyUrl`, `policyCacheTtlMs`, `policyRefreshCooldownMs`, and `nowMs` options are removed, with `defaultPolicyUrl`, the `DEFAULT_*_POLICY_URL` constants, `DECRYPTION_SERVICE_RELEASES`, and the policy and request wire types.
 
-The Nitro attestation is verified by `verifyWithQosPolicy` from `@turnkey/crypto` against the hash and PCR0-3 of the manifest the pinned set approved; the hand-written CBOR, COSE, and X.509 code and the `cborg` and `@peculiar/x509` dependencies are removed. The App Proof payload must carry `timestampMs`. The body caps are fixed at 10 MiB. Error code `ReleasePolicyInvalid` is now `TrustInvalid`, `DiscoveryUntrusted` no longer occurs, and errors carry no `detail`.
+The Nitro attestation is verified by `verifyWithQosPolicy` from `@turnkey/crypto` against the hash and PCR0-3 of the manifest the pinned set approved; the hand-written CBOR, COSE, and X.509 code and the `cborg` and `@peculiar/x509` dependencies are removed. The App Proof payload must carry `timestampMs`. The body caps are fixed at 10 MiB. Error code `ReleasePolicyInvalid` is now `TrustInvalid`, `ReleaseBindingMismatch` is now `ReplyBindingMismatch`, `DiscoveryUntrusted` no longer occurs, and errors carry no `detail`.
+
+A reply or `bootProof` with an unknown field is `UnknownJsonField`. A reply without a complete `bootProof` in canonical base64 is `BootProofUnverified`. An App Proof payload that is not a canonical operation proof payload is `TurnkeyEvidenceInvalid`. A pinned trust needs a `quorumKeyEpoch` above zero.
 
 ## 0.2.0-alpha.0
 

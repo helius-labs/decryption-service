@@ -80,6 +80,10 @@ fn devnet_manifest(release: &ReleaseContext<'_>) -> Value {
     manifest
 }
 
+fn ready() -> (bool, String) {
+    (true, "READY".into())
+}
+
 fn deployment(release: &ReleaseContext<'_>, manifest: &Value) -> TurnkeyDeployment {
     serde_json::from_value(json!({
         "id": "deployment",
@@ -215,13 +219,18 @@ fn trust_gate_accepts_a_matching_deployment_and_names_each_field_that_differs() 
     let trust = devnet_trust();
     let approved = approved_for(&trust);
     devnet.check_trust(&trust, &approved).unwrap();
+    let mut reordered = approved.clone();
+    reordered.manifest_set.members.swap(0, 1);
+    devnet.check_trust(&trust, &reordered).unwrap();
 
     // What the manifest provides.
     type Change = fn(&mut Approved);
     let in_manifest: [(&str, Change); 6] = [
         ("namespace", |a| a.namespace.push('x')),
         ("manifestSet", |a| a.manifest_set.threshold = 3),
-        ("manifestSet", |a| a.manifest_set.members.swap(0, 1)),
+        ("manifestSet", |a| {
+            a.manifest_set.members.pop();
+        }),
         ("manifestSet", |a| a.manifest_set.members[2].alias.push('x')),
         ("manifestSet", |a| {
             a.manifest_set.members[2].public_key = a.quorum_public_key.clone();
@@ -293,6 +302,7 @@ fn trust_command_reproduces_devnet_json_from_the_manifest_and_release_json() {
         .write_trust(
             &deployment(&devnet, &manifest),
             "deployment",
+            &ready(),
             "org",
             &key,
             &path,
@@ -300,17 +310,14 @@ fn trust_command_reproduces_devnet_json_from_the_manifest_and_release_json() {
         .unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), DEVNET_TRUST_JSON);
 
-    // The file follows the manifest: another namespace and manifest set give another pin.
+    // The namespace follows the manifest; `release.json` does not name one.
     let mut rotated = manifest.clone();
     rotated["namespace"]["name"] = json!("prod/tvc/other");
-    rotated["manifestSet"]["members"]
-        .as_array_mut()
-        .unwrap()
-        .pop();
     devnet
         .write_trust(
             &deployment(&devnet, &rotated),
             "deployment",
+            &ready(),
             "org",
             &key,
             &path,
@@ -319,20 +326,20 @@ fn trust_command_reproduces_devnet_json_from_the_manifest_and_release_json() {
     let written = read_trust(&path, Network::Devnet).unwrap().unwrap();
     let mut expected = devnet_trust();
     expected.namespace = "prod/tvc/other".into();
-    expected.manifest_set.members.pop();
     assert_eq!(written, expected);
 }
 
 #[test]
 fn trust_command_writes_nothing_for_a_manifest_that_fails_the_invariants() {
-    let config = release_config();
+    let mut config = release_config();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("trust.json");
     let key = devnet_trust().quorum_public_key;
-    let refused = |release: &ReleaseContext<'_>, manifest: &Value| {
+    let refused_in = |release: &ReleaseContext<'_>, manifest: &Value, status: (bool, String)| {
         let result = release.write_trust(
             &deployment(release, manifest),
             "deployment",
+            &status,
             "org",
             &key,
             &path,
@@ -340,8 +347,34 @@ fn trust_command_writes_nothing_for_a_manifest_that_fails_the_invariants() {
         assert!(!path.exists());
         result.unwrap_err().to_string()
     };
+    let refused =
+        |release: &ReleaseContext<'_>, manifest: &Value| refused_in(release, manifest, ready());
 
     let devnet = release(&config, Network::Devnet);
+    let pending = (false, "PROVISIONING".to_owned());
+    assert!(refused_in(&devnet, &devnet_manifest(&devnet), pending)
+        .contains("not READY (status: PROVISIONING)"));
+
+    // The manifest set must be the operators and threshold `release.json` names.
+    let mut single = devnet_manifest(&devnet);
+    single["manifestSet"]["threshold"] = json!("1");
+    assert!(refused(&devnet, &single).contains("quorumThreshold 2"));
+    let mut fewer = devnet_manifest(&devnet);
+    fewer["manifestSet"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(refused(&devnet, &fewer).contains("hostedOperators"));
+    let mut more = devnet_manifest(&devnet);
+    more["manifestSet"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "alias": "operator-4", "pubKey": encode_lower_hex(&key) }));
+    assert!(refused(&devnet, &more).contains("hostedOperators"));
+    let mut renamed = devnet_manifest(&devnet);
+    renamed["manifestSet"]["members"][0]["alias"] = json!("someone-else");
+    assert!(refused(&devnet, &renamed).contains("hostedOperators"));
+
     let mut debug = devnet_manifest(&devnet);
     debug["pivot"]["debugMode"] = json!(true);
     assert!(refused(&devnet, &debug).contains("debug mode"));
@@ -356,15 +389,16 @@ fn trust_command_writes_nothing_for_a_manifest_that_fails_the_invariants() {
 
     // A single approver is a valid devnet pin and never a mainnet one.
     let mainnet = release(&config, Network::Mainnet);
-    let mut single = devnet_manifest(&mainnet);
-    single["manifestSet"]["threshold"] = json!("1");
-    assert!(refused(&mainnet, &single).contains("mainnet requires threshold"));
-    let mut single_devnet = devnet_manifest(&devnet);
-    single_devnet["manifestSet"]["threshold"] = json!("1");
+    let mut single_mainnet = devnet_manifest(&mainnet);
+    single_mainnet["manifestSet"]["threshold"] = json!("1");
+    assert!(refused(&mainnet, &single_mainnet).contains("mainnet requires threshold"));
+    config.networks.devnet.quorum_threshold = 1;
+    let devnet = release(&config, Network::Devnet);
     devnet
         .write_trust(
-            &deployment(&devnet, &single_devnet),
+            &deployment(&devnet, &single),
             "deployment",
+            &ready(),
             "org",
             &key,
             &path,

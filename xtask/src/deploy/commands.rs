@@ -497,6 +497,7 @@ impl ReleaseContext<'_> {
         self.write_trust(
             &credentials.get_tvc_deployment(&args.deploy_id)?,
             &args.deploy_id,
+            &deployment_status(&args.deploy_id)?,
             &credentials.organization_id,
             &self.quorum_public_key()?,
             &self.trust_path(),
@@ -505,18 +506,26 @@ impl ReleaseContext<'_> {
         Ok(())
     }
 
-    /// Writes the trust clients must pin to accept `deployment`, after its manifest invariants hold.
+    /// Writes the trust clients must pin to accept `deployment`, once it is READY, its manifest
+    /// invariants hold, and its manifest set is the one `release.json` names.
     pub(crate) fn write_trust(
         &self,
         deployment: &TurnkeyDeployment,
         deploy_id: &str,
+        (ready, raw_status): &(bool, String),
         organization_id: &str,
         quorum_public_key: &[u8],
         path: &Path,
     ) -> Result<()> {
+        ensure!(
+            *ready,
+            "deployment {deploy_id} is not READY (status: {raw_status})"
+        );
         let approved =
             deployment.approve_live(self, deploy_id, organization_id, quorum_public_key)?;
-        write_json(path, &self.trust_of(&approved)?)
+        let trust = self.trust_of(&approved)?;
+        self.check_configured_operators(&trust.manifest_set)?;
+        write_json(path, &trust)
     }
 
     pub(crate) fn devnet_promote(&self, args: &DevnetArgs) -> Result<()> {

@@ -2,7 +2,8 @@
 //! (pre-signing batch splitting, request ceiling, and a plaintext count that matches each
 //! batch), INV-09 (owner-signed half-open grant window <= 30m), INV-10 (local validation before
 //! key fetch or signature prompt), INV-13 (ordered batch decryption and cached nullifier
-//! secret), and INV-18 (reply App Proof, Boot Proof, envelope, and plaintext verification).
+//! secret), INV-18 (reply App Proof, Boot Proof, envelope, and plaintext verification), and INV-21
+//! (the operator probe verifies a live endpoint and returns its manifest hash).
 //!
 //! Every stub reply carries a Boot Proof the session verifies in full, under the mock root.
 
@@ -125,7 +126,7 @@ fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
     other_network.network = Network::Mainnet;
     assert_eq!(
         code(grant_owner(&grantee, &other_network, &target(), NOW_MS).expect_err("network")),
-        ErrorCode::InvalidSignature
+        ErrorCode::NetworkMismatch
     );
 
     // Not yet valid (now < not_before_ms).
@@ -139,7 +140,7 @@ fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
     wrong_quorum_id.quorum_key_id = "other-quorum".into();
     assert_eq!(
         code(grant_owner(&grantee, &wrong_quorum_id, &target(), NOW_MS).expect_err("quorum id")),
-        ErrorCode::InvalidSignature
+        ErrorCode::ReplyBindingMismatch
     );
     let mut wrong_quorum_epoch = grant.clone();
     wrong_quorum_epoch.quorum_key_epoch = 2;
@@ -148,7 +149,7 @@ fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
             grant_owner(&grantee, &wrong_quorum_epoch, &target(), NOW_MS)
                 .expect_err("quorum epoch")
         ),
-        ErrorCode::InvalidSignature
+        ErrorCode::QuorumKeyEpochMismatch
     );
 }
 
@@ -474,26 +475,23 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
     assert_eq!(address.nullifier_pubkey, [4u8; 32]);
 
     let protocol_cases = [
-        (ReplyMutation::ProofType, ErrorCode::ReleaseBindingMismatch),
-        (
-            ReplyMutation::ProofVersion,
-            ErrorCode::ReleaseBindingMismatch,
-        ),
+        (ReplyMutation::ProofType, ErrorCode::ReplyBindingMismatch),
+        (ReplyMutation::ProofVersion, ErrorCode::ReplyBindingMismatch),
         (
             ReplyMutation::ProofRequestId,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
         (
             ReplyMutation::ProofRequestDigest,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
         (
             ReplyMutation::ProofResultDigest,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
         (
             ReplyMutation::ProofOperation,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
         (ReplyMutation::ProofExtraField, ErrorCode::UnknownJsonField),
         (
@@ -522,11 +520,11 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
         ),
         (
             ReplyMutation::ResponseWrongVersion,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
         (
             ReplyMutation::ResponseTamperedCiphertext,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
         (
             ReplyMutation::PlaintextNonCanonicalJson,
@@ -534,7 +532,7 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
         ),
         (
             ReplyMutation::PlaintextWrongResultVariant,
-            ErrorCode::ReleaseBindingMismatch,
+            ErrorCode::ReplyBindingMismatch,
         ),
     ];
     for (mutation, expected) in protocol_cases {
@@ -554,7 +552,7 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
             fetch_address(wrong_id.client(&wrong_id_session), &owner)
                 .expect_err("wrong request_id")
         ),
-        ErrorCode::ReleaseBindingMismatch
+        ErrorCode::ReplyBindingMismatch
     );
 
     let oversized = StubServer::new(ReplyMutation::ResponseOversizedEncryptedResult);
@@ -664,7 +662,7 @@ fn a_reply_with_the_wrong_number_of_plaintexts_is_refused() {
 
         server.plaintext_deltas.borrow_mut().push_back(delta);
         let err = keys.decrypt(&utxos).expect_err("miscounted reply");
-        assert_eq!(code(err), ErrorCode::ReleaseBindingMismatch, "{delta}");
+        assert_eq!(code(err), ErrorCode::ReplyBindingMismatch, "{delta}");
         assert_eq!(*server.batch_sizes.borrow(), vec![4]);
         // The refused reply's nullifier secret was not kept: the next use fetches one.
         let posts = server.posts();
@@ -687,7 +685,7 @@ fn a_reply_with_the_wrong_number_of_plaintexts_is_refused() {
     let mut keys = ServiceKeys::new(client, &signer, address, None);
     server.plaintext_deltas.borrow_mut().extend([-1, 1]);
     let err = keys.decrypt(&utxos).expect_err("offsetting halves");
-    assert_eq!(code(err), ErrorCode::ReleaseBindingMismatch);
+    assert_eq!(code(err), ErrorCode::ReplyBindingMismatch);
     assert_eq!(*server.batch_sizes.borrow(), vec![2]);
 }
 
@@ -728,7 +726,7 @@ fn an_invalid_grant_sends_nothing_and_prompts_no_signature() {
         ("another grantee", ErrorCode::InvalidSignature, |grant| {
             grant.grantee = bs58::encode([3u8; 32]).into_string()
         }),
-        ("another network", ErrorCode::InvalidSignature, |grant| {
+        ("another network", ErrorCode::NetworkMismatch, |grant| {
             grant.network = Network::Mainnet
         }),
         (
@@ -849,7 +847,7 @@ fn the_operator_probe_verifies_the_endpoint_and_returns_the_manifest_it_runs() {
     let wrong_result = StubServer::new(ReplyMutation::PlaintextWrongResultVariant);
     let error = verify_live_replica("https://example.test", &wrong_result.trust, &wrong_result)
         .unwrap_err();
-    assert_eq!(code(error), ErrorCode::ReleaseBindingMismatch);
+    assert_eq!(code(error), ErrorCode::ReplyBindingMismatch);
 
     assert!(matches!(
         verify_live_replica("http://example.test", &server.trust, &server),

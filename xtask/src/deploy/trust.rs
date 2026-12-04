@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 use spr_decryption_wire::encoding::parse_strict_json;
 use spr_decryption_wire::protocol::Network;
-use spr_decryption_wire::trust::NetworkTrust;
+use spr_decryption_wire::trust::{ManifestSet, NetworkTrust};
 
 use super::manifest::Approved;
 use crate::config::ReleaseContext;
@@ -61,7 +61,10 @@ impl ReleaseContext<'_> {
         let deployed = self.trust_of(approved)?;
         for (field, same) in [
             ("namespace", deployed.namespace == pinned.namespace),
-            ("manifestSet", deployed.manifest_set == pinned.manifest_set),
+            (
+                "manifestSet",
+                same_manifest_set(&deployed.manifest_set, &pinned.manifest_set),
+            ),
             (
                 "quorumPublicKey",
                 deployed.quorum_public_key == pinned.quorum_public_key,
@@ -83,4 +86,40 @@ impl ReleaseContext<'_> {
         }
         Ok(())
     }
+
+    /// The manifest set `trust` pins must be the operators and threshold `release.json` names.
+    pub(crate) fn check_configured_operators(&self, set: &ManifestSet) -> Result<()> {
+        let operators = &self.app.hosted_operators;
+        ensure!(
+            set.threshold == self.app.quorum_threshold,
+            "manifest set threshold {} is not the {} quorumThreshold {} of release.json",
+            set.threshold,
+            self.network,
+            self.app.quorum_threshold
+        );
+        ensure!(
+            set.members.len() == operators.len()
+                && operators
+                    .iter()
+                    .all(|op| set.members.iter().any(|member| member.alias == op.name)),
+            "manifest set members ({}) are not the {} hostedOperators of release.json",
+            set.members
+                .iter()
+                .map(|member| member.alias.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.network
+        );
+        Ok(())
+    }
+}
+
+/// Both sets have distinct members, so equal size and containment is set equality.
+fn same_manifest_set(deployed: &ManifestSet, pinned: &ManifestSet) -> bool {
+    deployed.threshold == pinned.threshold
+        && deployed.members.len() == pinned.members.len()
+        && deployed
+            .members
+            .iter()
+            .all(|member| pinned.members.contains(member))
 }

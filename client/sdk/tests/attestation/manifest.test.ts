@@ -90,7 +90,7 @@ describe("approved manifest", () => {
     });
   });
 
-  it("rejects a mutated manifest, a missing signature, a foreign set, duplicate keys, invalid UTF-8, and non-base64", () => {
+  it("rejects a mutated manifest, a missing signature, a foreign set, duplicate keys, and non-base64", () => {
     const mutated = structuredClone(envelope);
     mutated.manifest.enclave.pcr0 = "00".repeat(48);
     expect(() => approvedManifest(b64(mutated), trust)).toThrow();
@@ -112,7 +112,6 @@ describe("approved manifest", () => {
     expect(duplicateKeyJson).not.toBe(JSON.stringify(envelope));
     expect(() => approvedManifest(Buffer.from(duplicateKeyJson).toString("base64"), trust)).toThrow();
 
-    expect(() => approvedManifest(Buffer.from([0xff, 0xfe, 0xfd]).toString("base64"), trust)).toThrow();
     expect(() => approvedManifest(b64(envelope).replace(/=*$/, "") + "!", trust)).toThrow();
   });
 });
@@ -120,6 +119,7 @@ describe("approved manifest", () => {
 describe("manifest re-signed by its operators", () => {
   const { operators: [op1, op2], trust, manifest } = deployment("resigned");
   const outsider = operator("outsider");
+  const op3 = operator("resigned-op3");
   const approvedBy = (...approvals: unknown[]) => () =>
     approvedManifest(envelopeB64(manifest(), approvals), trust);
   const digest = qosJsonHash(manifest());
@@ -128,6 +128,29 @@ describe("manifest re-signed by its operators", () => {
     expect(approvedBy(approval(digest, op1), approval(digest, op2))().allowedManifestSha256).toEqual([digest]);
     const earlier = { ...manifest(), namespace: { ...manifest().namespace, nonce: "0" } };
     expect(() => approvedManifest(signedManifestEnvelopeB64(earlier, [op1, op2]), trust)).not.toThrow();
+  });
+
+  it("accepts a 2-of-3 set listed in another order with exactly two approvals, and refuses one", () => {
+    const pinned = [op1, op2, op3].map(({ alias, pubKey }) => ({ alias, publicKey: pubKey }));
+    const twoOfThree: NetworkTrust = { ...trust, manifestSet: { threshold: 2, members: pinned } };
+    const listed = manifest();
+    listed.manifestSet.members = [op3, op1, op2].map(({ alias, pubKey }) => ({ alias, pubKey }));
+    const approvedBySet = (...approvers: (typeof op1)[]) => () =>
+      approvedManifest(signedManifestEnvelopeB64(listed, approvers), twoOfThree);
+    expect(approvedBySet(op3, op1)).not.toThrow();
+    expect(approvedBySet(op2, op3)).not.toThrow();
+    expect(approvedBySet(op2)).toThrow();
+  });
+
+  it("rejects invalid UTF-8 that a lenient decoder would read as the approved manifest", () => {
+    const body = { ...manifest(), pivot: { debugMode: false, env: {}, args: ["\ufffd"] } };
+    const approved = Buffer.from(signedManifestEnvelopeB64(body, [op1, op2]), "base64");
+    expect(() => approvedManifest(approved.toString("base64"), trust)).not.toThrow();
+
+    const at = approved.indexOf("\ufffd");
+    const invalid = Buffer.concat([approved.subarray(0, at), Buffer.from([0xff]), approved.subarray(at + 3)]);
+    expect(new TextDecoder().decode(invalid)).toBe(approved.toString());
+    expect(() => approvedManifest(invalid.toString("base64"), trust)).toThrow();
   });
 
   it.each<[string, (manifest: Envelope["manifest"]) => void]>([

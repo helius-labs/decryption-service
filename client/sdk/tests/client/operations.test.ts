@@ -74,7 +74,7 @@ it("builds a devnet client from the compiled-in trust and refuses mainnet, anoth
   const config = { endpoint: new URL("https://gate.example"), apiKey: "test-key" };
   expect(() => createDecryptionService({ ...config, network: "devnet" })).not.toThrow();
   for (const [extra, code] of [
-    [{ network: "mainnet" }, "ReleaseNotPinned"],
+    [{ network: "mainnet" }, "TrustNotPinned"],
     [{ network: "mainnet", trust }, "NetworkMismatch"],
     [{ network: "devnet", trust: { ...trust, quorumPublicKey: "04" } }, "TrustInvalid"],
     [{ network: "testnet" }, "UnknownNetwork"],

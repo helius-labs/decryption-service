@@ -1,9 +1,10 @@
 import { verifyWithQosPolicy } from "@turnkey/crypto";
 
 import type { TVC_APP_PROOF_SCHEME } from "../wire/constants.js";
+import { assertExactObjectKeys } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
 import type { NetworkTrust } from "../wire/trust.js";
-import { approvedManifest } from "./manifest.js";
+import { approvedManifest, isCanonicalBase64 } from "./manifest.js";
 
 export type BootProofWire = {
   readonly awsAttestationDocB64: string;
@@ -17,6 +18,23 @@ export type AppProofWire = {
   readonly proof_payload: string;
   readonly signature: string;
 };
+
+/**
+ * A reply's `bootProof`. An unknown field is `UnknownJsonField`; an absent or null proof, a missing
+ * field, or base64 that is not canonical is `BootProofUnverified`.
+ */
+export function parseBootProof(value: unknown): BootProofWire {
+  assertExactObjectKeys(
+    value,
+    ["awsAttestationDocB64", "ephemeralPublicKeyHex", "qosManifestEnvelopeB64"],
+    "BootProofUnverified",
+  );
+  const proof = value as BootProofWire;
+  if (!isCanonicalBase64(proof.awsAttestationDocB64) || !isCanonicalBase64(proof.qosManifestEnvelopeB64)) {
+    throw new DecryptionServiceError("BootProofUnverified");
+  }
+  return proof;
+}
 
 type TurnkeyBootProof = Parameters<typeof verifyWithQosPolicy>[1];
 
@@ -39,7 +57,7 @@ export async function verifyBootProof(
         proofPayload: appProof.proof_payload,
         signature: appProof.signature,
       },
-      // The verifier reads only these two of the fields Turnkey's own Boot Proof carries.
+      // Turnkey's Boot Proof type has more fields than a reply carries; its verifier reads these two.
       {
         awsAttestationDocB64: bootProof.awsAttestationDocB64,
         ephemeralPublicKeyHex: bootProof.ephemeralPublicKeyHex,

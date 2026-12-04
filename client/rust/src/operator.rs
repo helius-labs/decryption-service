@@ -38,6 +38,6 @@ pub fn verify_live_replica(
         None,
     )? {
         (ServiceResult::PublicKeys { .. }, manifest_hash) => Ok(manifest_hash),
-        _ => Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into()),
+        _ => Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into()),
     }
 }

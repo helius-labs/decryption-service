@@ -56,6 +56,7 @@ impl NetworkTrust {
         let mut keys = HashSet::new();
         let valid = is_identifier(&self.namespace)
             && is_identifier(&self.quorum_key_id)
+            && self.quorum_key_epoch > 0
             && is_qos_public_key(&self.quorum_public_key)
             && set.threshold >= minimum
             && set.threshold as usize <= set.members.len()

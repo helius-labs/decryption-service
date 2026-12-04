@@ -40,17 +40,26 @@ function isIdentifier(value: unknown): boolean {
 }
 
 function requireShape(value: unknown, keys: readonly string[]): void {
-  try {
-    assertExactObjectKeys(value, keys, "TrustInvalid");
-  } catch (error) {
-    if (error instanceof DecryptionServiceError && error.code === "UnknownJsonField") throw error;
-    throw new DecryptionServiceError("TrustInvalid");
-  }
+  assertExactObjectKeys(value, keys, "TrustInvalid");
 }
 
-/** Mirrors `NetworkTrust::validate` in `wire/`: an unknown field is `UnknownJsonField`, anything else `TrustInvalid`. */
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object") Object.values(value).forEach(deepFreeze);
+  return Object.freeze(value);
+}
+
+/**
+ * Applies the rules of `NetworkTrust::validate` in `wire/` to an object and returns a deep-frozen
+ * copy of it. An unknown field is `UnknownJsonField`; a wrong shape or a broken rule is `TrustInvalid`.
+ */
 export function validateNetworkTrust(value: unknown): NetworkTrust {
-  requireShape(value, [
+  let trust: NetworkTrust;
+  try {
+    trust = structuredClone(value) as NetworkTrust;
+  } catch {
+    throw new DecryptionServiceError("TrustInvalid");
+  }
+  requireShape(trust, [
     "network",
     "namespace",
     "manifestSet",
@@ -58,14 +67,13 @@ export function validateNetworkTrust(value: unknown): NetworkTrust {
     "quorumKeyEpoch",
     "quorumPublicKey",
   ]);
-  const trust = value as NetworkTrust;
   requireShape(trust.manifestSet, ["threshold", "members"]);
   const { threshold, members } = trust.manifestSet;
   if (!Array.isArray(members)) throw new DecryptionServiceError("TrustInvalid");
   for (const member of members) requireShape(member, ["alias", "publicKey"]);
   const minimum = trust.network === "mainnet" ? MIN_MAINNET_THRESHOLD : 1;
   try {
-    decodeDecimalU64(trust.quorumKeyEpoch);
+    if (decodeDecimalU64(trust.quorumKeyEpoch) === 0n) throw new DecryptionServiceError("TrustInvalid");
     parseQosP256Public(decodeLowerHex(trust.quorumPublicKey));
     for (const member of members) parseQosP256Public(decodeLowerHex(member.publicKey));
   } catch {
@@ -84,14 +92,19 @@ export function validateNetworkTrust(value: unknown): NetworkTrust {
   ) {
     throw new DecryptionServiceError("TrustInvalid");
   }
-  return trust;
+  return deepFreeze(trust);
 }
 
-/** `supplied`, or the trust this package pins for `network`; a network without one is `ReleaseNotPinned`. */
+/** A validated copy of `supplied`, or of the trust this package pins for `network`; a network without one is `TrustNotPinned`. */
 export function trustFor(network: Network, supplied?: NetworkTrust): NetworkTrust {
   const trust = supplied ?? PINNED[network];
-  if (trust === null) throw new DecryptionServiceError("ReleaseNotPinned");
+  if (trust === null) throw new DecryptionServiceError("TrustNotPinned");
   const valid = validateNetworkTrust(trust);
   if (valid.network !== network) throw new DecryptionServiceError("NetworkMismatch");
   return valid;
+}
+
+/** The trust this package pins for `network`, whose `quorumKeyId` and `quorumKeyEpoch` a view grant names. */
+export function pinnedTrust(network: Network): NetworkTrust {
+  return trustFor(network);
 }

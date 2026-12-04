@@ -138,21 +138,22 @@ export function parseCanonicalJson<T>(text: string, exactKeys?: readonly string[
 }
 
 /**
- * Requires the object's own keys to be exactly `expected`. Rejecting only
+ * Requires the object's own keys to be exactly `expected`: an unknown key is
+ * `UnknownJsonField`; a non-object or a missing key is `invalidCode`. Rejecting only
  * unknown keys would let a peer omit a field and surface it downstream as an
  * `undefined` read rather than a protocol error.
  */
 export function assertExactObjectKeys(
   value: unknown,
   expected: readonly string[],
-  invalidObjectCode: string,
+  invalidCode: string,
 ): void {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new DecryptionServiceError(invalidObjectCode);
+    throw new DecryptionServiceError(invalidCode);
   }
   const keys = Object.keys(value);
   for (const key of keys) {
     if (!expected.includes(key)) throw new DecryptionServiceError("UnknownJsonField");
   }
-  if (keys.length !== expected.length) throw new DecryptionServiceError("InvalidCanonicalJson");
+  if (keys.length !== expected.length) throw new DecryptionServiceError(invalidCode);
 }

@@ -12,7 +12,7 @@ export {
   type Network,
   type ViewGrant,
 } from "./wire/protocol.js";
-export type { NetworkTrust } from "./wire/trust.js";
+export { pinnedTrust, type NetworkTrust } from "./wire/trust.js";
 export { decodeLowerHex, encodeLowerHex } from "./wire/encoding.js";
 export type { DecryptionServiceKeys } from "./client/keys.js";
 export type {

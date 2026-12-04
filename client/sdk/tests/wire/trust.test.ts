@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
+import { pinnedTrust } from "../../src/index.js";
 import { trustFor, validateNetworkTrust, type NetworkTrust } from "../../src/wire/trust.js";
 
 const fixture = JSON.parse(
@@ -11,7 +12,18 @@ const fixture = JSON.parse(
 
 describe("network trust", () => {
   it("accepts the valid Rust fixture", () => {
-    expect(validateNetworkTrust(fixture.valid)).toBe(fixture.valid);
+    expect(validateNetworkTrust(fixture.valid)).toEqual(fixture.valid);
+  });
+
+  it("keeps a deep-frozen copy that later changes to the caller's object cannot reach", () => {
+    const supplied = structuredClone(fixture.valid) as unknown as { manifestSet: { threshold: number; members: { alias: string }[] } };
+    const kept = validateNetworkTrust(supplied);
+    supplied.manifestSet.threshold = 1;
+    supplied.manifestSet.members[0]!.alias = "replaced";
+    expect(kept).toEqual(fixture.valid);
+    for (const part of [kept, kept.manifestSet, kept.manifestSet.members, kept.manifestSet.members[0]]) {
+      expect(Object.isFrozen(part)).toBe(true);
+    }
   });
 
   it.each(fixture.invalid)("matches the Rust error code for $name", ({ error, trust }) => {
@@ -33,11 +45,19 @@ describe("network trust", () => {
 
   it("pins a valid devnet trust and fails closed on mainnet, which has none yet", () => {
     expect(trustFor("devnet")).toMatchObject({ network: "devnet", manifestSet: { threshold: 2 } });
-    expect(() => trustFor("mainnet")).toThrow(expect.objectContaining({ code: "ReleaseNotPinned" }));
+    expect(() => trustFor("mainnet")).toThrow(expect.objectContaining({ code: "TrustNotPinned" }));
+  });
+
+  it("exports the pinned trust, whose Quorum key a view grant names", () => {
+    const devnet = JSON.parse(
+      readFileSync(new URL("../../trust/devnet.json", import.meta.url), "utf8"),
+    ) as NetworkTrust;
+    expect(pinnedTrust("devnet")).toEqual(devnet);
+    expect(() => pinnedTrust("mainnet")).toThrow(expect.objectContaining({ code: "TrustNotPinned" }));
   });
 
   it("uses a supplied trust only for its own network and only when valid", () => {
-    expect(trustFor("devnet", fixture.valid)).toBe(fixture.valid);
+    expect(trustFor("devnet", fixture.valid)).toEqual(fixture.valid);
     expect(() => trustFor("mainnet", fixture.valid)).toThrow(expect.objectContaining({ code: "NetworkMismatch" }));
     const invalid = { ...fixture.valid, quorumKeyId: "" };
     expect(() => trustFor("devnet", invalid)).toThrow(expect.objectContaining({ code: "TrustInvalid" }));

@@ -1,5 +1,5 @@
 // Covers INV-11 (lowercase hex on the wire), INV-18 (authenticated replica replies, request/ciphertext digest binding, App Proof & envelope verification)
-// INV-23 (null bootProof rejection on attested endpoints), and INV-28 (HTTP status mapping).
+// INV-23 (a reply without a complete, canonically encoded bootProof is rejected), and INV-28 (HTTP status mapping).
 
 import { p256 } from "@noble/curves/p256";
 import { describe, expect, it, vi } from "vitest";
@@ -119,15 +119,47 @@ describe("operation transport", () => {
     ).rejects.toMatchObject({ code, status, retryAfter: "1" });
   });
 
-  it("rejects null bootProof on attested endpoints", async () => {
-    await expect(
-      sendOperation(
-        { endpoint: new URL("https://example.invalid"), apiKey: "test-key" },
-        "{}",
-        { fetch: async () => Response.json({ response: {}, bootProof: null }) },
-        1024,
-      ),
-    ).rejects.toMatchObject({ code: "BootProofUnverified" });
+  const response = { version: API_VERSION, request_id: requestId, encrypted_result: "", tvc_app_proof: {} };
+  const bootProof = { awsAttestationDocB64: "AA==", ephemeralPublicKeyHex: ephemeral, qosManifestEnvelopeB64: "AA==" };
+  const send = (answer: unknown) =>
+    sendOperation(
+      { endpoint: new URL("https://example.invalid"), apiKey: "test-key" },
+      "{}",
+      { fetch: async () => Response.json(answer) },
+      1024,
+    );
+
+  it("returns the response and Boot Proof of a well-formed reply", async () => {
+    await expect(send({ response, bootProof })).resolves.toEqual({ response, bootProof });
+  });
+
+  it.each([
+    ["a null bootProof", { response, bootProof: null }],
+    ["no bootProof key", { response }],
+  ])("rejects %s as BootProofUnverified", async (_name, answer) => {
+    await expect(send(answer)).rejects.toMatchObject({ code: "BootProofUnverified" });
+  });
+
+  it.each(Object.keys(bootProof))("rejects a bootProof without %s as BootProofUnverified", async (field) => {
+    const { [field as keyof typeof bootProof]: _removed, ...partial } = bootProof;
+    await expect(send({ response, bootProof: partial })).rejects.toMatchObject({ code: "BootProofUnverified" });
+  });
+
+  it.each([
+    ["the reply", { response, bootProof, extra: 1 }],
+    ["bootProof", { response, bootProof: { ...bootProof, deploymentId: "d" } }],
+  ])("rejects an unknown key in %s as UnknownJsonField", async (_name, answer) => {
+    await expect(send(answer)).rejects.toMatchObject({ code: "UnknownJsonField" });
+  });
+
+  it.each(
+    (["awsAttestationDocB64", "qosManifestEnvelopeB64"] as const).flatMap((field) =>
+      [["unpadded", "AA"], ["with whitespace", "AA==\n"], ["with non-zero trailing bits", "AB=="], ["url-safe", "-_8="]]
+        .map(([name, value]) => [field, name, value] as const)),
+  )("rejects %s %s as BootProofUnverified", async (field, _name, value) => {
+    await expect(send({ response, bootProof: { ...bootProof, [field]: value } })).rejects.toMatchObject({
+      code: "BootProofUnverified",
+    });
   });
 });
 
@@ -149,7 +181,7 @@ describe("operation replies", () => {
     const f = fixture();
     f.sign({ ...f.payload, [field]: value });
     await expect(sealedExchange(f.session, f.exchange)).rejects.toMatchObject({
-      code: "ReleaseBindingMismatch",
+      code: "ReplyBindingMismatch",
     });
   });
 
@@ -157,7 +189,7 @@ describe("operation replies", () => {
     const wrong = fixture();
     wrong.response.request_id = "00".repeat(32);
     await expect(sealedExchange(wrong.session, wrong.exchange)).rejects.toMatchObject({
-      code: "ReleaseBindingMismatch",
+      code: "ReplyBindingMismatch",
     });
     expect(wrong.verifyReplyTrust).not.toHaveBeenCalled();
 
@@ -173,7 +205,7 @@ describe("operation replies", () => {
     const old = fixture();
     Object.assign(old.response, { version: API_VERSION + 1 });
     await expect(sealedExchange(old.session, old.exchange)).rejects.toMatchObject({
-      code: "ReleaseBindingMismatch",
+      code: "ReplyBindingMismatch",
     });
 
     const malformed = fixture();
@@ -195,18 +227,27 @@ describe("operation replies", () => {
     });
   });
 
-  it("requires timestampMs in the proof payload as a canonical decimal string, before Boot Proof verification", async () => {
+  it("refuses a payload that is not an OperationProofPayload with a canonical decimal timestampMs, before Boot Proof verification", async () => {
     const { timestampMs: _timestampMs, ...without } = fixture().payload;
-    for (const [payload, code] of [
-      [without, "InvalidCanonicalJson"],
-      [{ ...without, timestampMs: 1750000000000 }, "InvalidDecimal"],
-      [{ ...without, timestampMs: "01750000000000" }, "InvalidDecimal"],
-    ] as const) {
+    for (const payload of [
+      without,
+      { ...without, timestampMs: 1750000000000 },
+      { ...without, timestampMs: "01750000000000" },
+      [],
+    ]) {
       const f = fixture();
       f.sign(payload);
-      await expect(sealedExchange(f.session, f.exchange)).rejects.toMatchObject({ code });
+      await expect(sealedExchange(f.session, f.exchange)).rejects.toMatchObject({ code: "TurnkeyEvidenceInvalid" });
       expect(f.verifyReplyTrust).not.toHaveBeenCalled();
     }
+  });
+
+  it.each(["public_key", "signature"] as const)("refuses uppercase hex in the App Proof %s", async (field) => {
+    const f = fixture();
+    f.proof[field] = f.proof[field].toUpperCase();
+    expect(f.proof[field]).not.toBe(f.proof[field].toLowerCase());
+    await expect(sealedExchange(f.session, f.exchange)).rejects.toMatchObject({ code: "InvalidHex" });
+    expect(f.verifyReplyTrust).not.toHaveBeenCalled();
   });
 
   it("rejects an invalid signature and refuses an unverified replica", async () => {
@@ -235,7 +276,7 @@ describe("operation replies", () => {
     changed.response.encrypted_result += "00";
     await expect(
       sealedExchange(changed.session, changed.exchange),
-    ).rejects.toMatchObject({ code: "ReleaseBindingMismatch" });
+    ).rejects.toMatchObject({ code: "ReplyBindingMismatch" });
 
     const wrongReceiver = fixture();
     wrongReceiver.replyWith(p256.getPublicKey(bytes(7), false), wrongReceiver.result);

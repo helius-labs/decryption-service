@@ -9,7 +9,10 @@
 use qos_core::protocol::services::boot::manifest::{
     canonical_json_hash, ManifestEnvelopeV2, ManifestV2, VersionedManifestEnvelope,
 };
-use qos_core::protocol::services::boot::{Approval, ManifestSet, QuorumMember};
+use qos_core::protocol::services::boot::{
+    Approval, Manifest, ManifestEnvelope, ManifestSet, PatchSet, PivotConfig, QuorumMember,
+};
+use qos_core::protocol::QosHash;
 use qos_nsm::mock::{
     MockNsm, MOCK_ATTESTATION_DOC_TIMESTAMP, MOCK_NSM_ATTESTATION_DOCUMENT, MOCK_ROOT_CERT_DER,
 };
@@ -520,5 +523,82 @@ fn a_manifest_needs_a_threshold_of_approvals_from_the_pinned_set() {
     refused(
         check(&approved(&grown, &[&first, &second])),
         "a manifest that adds a member to its own set",
+    );
+}
+
+/// Each envelope carries the pinned set's valid approvals, so only its encoding can refuse it.
+#[test]
+fn an_approved_envelope_is_refused_unless_it_is_strict_v2_json() {
+    let (first, second) = (operator(1), operator(2));
+    let set = [&first, &second];
+    let manifest = manifest_under(2, &set);
+    let trust = trust_pinning(&manifest);
+    let approvals = |hash: &[u8]| {
+        set.iter()
+            .map(|(pair, member)| Approval {
+                signature: pair.sign(hash).unwrap(),
+                member: member.clone(),
+            })
+            .collect()
+    };
+
+    let unversioned = Manifest {
+        namespace: manifest.namespace.clone(),
+        pivot: PivotConfig {
+            hash: manifest.pivot.hash,
+            restart: manifest.pivot.restart,
+            bridge_config: manifest.pivot.bridge_config.clone(),
+            debug_mode: false,
+            args: manifest.pivot.args.clone(),
+        },
+        manifest_set: manifest.manifest_set.clone(),
+        share_set: manifest.share_set.clone(),
+        enclave: manifest.enclave.clone(),
+        patch_set: PatchSet {
+            threshold: 0,
+            members: Vec::new(),
+        },
+    };
+    let v1 = serde_json::to_vec(&ManifestEnvelope {
+        manifest_set_approvals: approvals(&unversioned.qos_hash()),
+        manifest: unversioned,
+        share_set_approvals: Vec::new(),
+    })
+    .unwrap();
+    let parsed = VersionedManifestEnvelope::try_from_slice_compat(&v1).unwrap();
+    assert!(matches!(parsed, VersionedManifestEnvelope::V1(_)));
+    parsed.check_approvals().unwrap();
+    refused(approved_manifest(&v1, &trust).map(|_| ()), "a v1 envelope");
+
+    // The share-set approvals are not checked, so one may carry any alias.
+    let v2 = serde_json::to_vec(&ManifestEnvelopeV2 {
+        manifest_set_approvals: approvals(&canonical_json_hash(&manifest)),
+        manifest,
+        share_set_approvals: vec![Approval {
+            signature: Vec::new(),
+            member: QuorumMember {
+                alias: "?".into(),
+                pub_key: Vec::new(),
+            },
+        }],
+    })
+    .unwrap();
+    approved_manifest(&v2, &trust).unwrap();
+
+    let duplicate = [br#"{"shareSetApprovals":[],"#, &v2[1..]].concat();
+    refused(
+        approved_manifest(&duplicate, &trust).map(|_| ()),
+        "a duplicate key",
+    );
+
+    let mut invalid_utf8 = v2;
+    let alias = invalid_utf8
+        .windows(3)
+        .position(|window| window == br#""?""#)
+        .unwrap();
+    invalid_utf8[alias + 1] = 0xff;
+    refused(
+        approved_manifest(&invalid_utf8, &trust).map(|_| ()),
+        "invalid UTF-8",
     );
 }

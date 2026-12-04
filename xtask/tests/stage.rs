@@ -281,6 +281,15 @@ fn parse_deployment_ready_fails_closed_on_non_ready_statuses() {
         &json!({"code": "unauthorized", "httpStatus": 401})
     ));
     assert!(!is_retryable_tvc_error(&json!({"code": "usage_error"})));
+    // A replica that has not booted yet has no attestation document to provision against.
+    assert!(is_retryable_tvc_error(&json!({
+        "code": "command_error",
+        "message": "attestation document missing in provisioning details response"
+    })));
+    assert!(!is_retryable_tvc_error(
+        &json!({"code": "command_error", "message": "invalid operator"})
+    ));
+    assert!(!is_retryable_tvc_error(&json!({"code": "command_error"})));
 }
 
 #[test]

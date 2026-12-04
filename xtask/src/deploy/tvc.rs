@@ -153,7 +153,8 @@ pub(crate) fn parse_manifest_approval_outcome(value: &Value) -> Result<(bool, Op
 
 /// Classifies a `tvc --message-format json` error object by its stable `code` field.
 /// Returns `true` only for transient conditions right after approval (not yet created/ready,
-/// network hiccups, or HTTP 5xx from the cluster).
+/// a replica that has not booted and so has no attestation document yet, network hiccups, or
+/// HTTP 5xx from the cluster).
 pub(crate) fn is_retryable_tvc_error(value: &Value) -> bool {
     match value.get("code").and_then(Value::as_str) {
         Some("not_found" | "network_error") => true,
@@ -161,6 +162,10 @@ pub(crate) fn is_retryable_tvc_error(value: &Value) -> bool {
             .get("httpStatus")
             .and_then(Value::as_u64)
             .is_some_and(|status| status >= 500),
+        Some("command_error") => value
+            .get("message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.starts_with("attestation document missing")),
         _ => false,
     }
 }

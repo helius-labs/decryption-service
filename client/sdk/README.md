@@ -19,7 +19,7 @@ const keys = await service.keys(owner);
 
 ## Trust
 
-The client is built from a network, which selects a pinned `NetworkTrust` compiled into the package: the QOS namespace, the manifest set (operator keys and threshold), and the Quorum key. Devnet is pinned in [trust/devnet.json](trust/devnet.json). Mainnet is not pinned yet ([trust/mainnet.json](trust/mainnet.json) is `null`), so `network: "mainnet"` fails with `ReleaseNotPinned`. Pass `trust` to use another `NetworkTrust` for a test or custom deployment; it must be for the same `network`.
+The client is built from a network, which selects a pinned `NetworkTrust` compiled into the package: the QOS namespace, the manifest set (operator keys and threshold), and the Quorum key. Devnet is pinned in [trust/devnet.json](trust/devnet.json). Mainnet is not pinned yet ([trust/mainnet.json](trust/mainnet.json) is `null`), so `network: "mainnet"` fails with `TrustNotPinned`. Pass `trust` to use another `NetworkTrust` for a test or custom deployment; it must be for the same `network`. `pinnedTrust(network)` returns the pinned trust, whose `quorumKeyId` and `quorumKeyEpoch` are what `signViewGrant` takes.
 
 There is no policy URL and nothing is fetched besides the operation itself. Before opening a reply the client checks that a threshold of the pinned operators approved the replica's QOS manifest for the pinned namespace and Quorum key, then has `verifyWithQosPolicy` from `@turnkey/crypto` check the AWS Nitro attestation against that manifest's hash and PCR0-3, then checks that the App Proof binds this request and result. Any Boot Proof failure is `BootProofUnverified`.
 

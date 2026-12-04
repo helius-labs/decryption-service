@@ -74,7 +74,8 @@ Run once `tvc deploy get-status --deploy-id "$id"` reports `READY`.
 - Prints the current live deployment ID, which is the rollback target.
 - Requires `READY`, re-verifies the `ManifestV2`, and requires its namespace,
   manifest set, and Quorum public key, and the `quorumKeyId` and
-  `quorumKeyEpoch` of `release.json`, to equal the pinned trust.
+  `quorumKeyEpoch` of `release.json`, to equal the pinned trust. Manifest-set
+  members are compared as a set, so their order does not matter.
 - Runs `tvc app set-live-deploy`, unless `$id` is already live.
 - Sends an encrypted `PublicKeys` request to the app endpoint, verifies the
   reply as a pinned client does (Boot Proof, App Proof, decrypted result), and
@@ -117,9 +118,12 @@ client change.
 cargo xtask trust mainnet --deploy-id "$id"
 ```
 
-Verifies the `ManifestV2` of `$id` as `promote` does and writes
-`client/sdk/trust/<network>.json` from its namespace, manifest set, and Quorum
-public key, plus `quorumKeyId` and `quorumKeyEpoch` from `release.json`.
+Requires `$id` to be `READY`, verifies its `ManifestV2` as `promote` does, and
+requires its manifest set to be the one `release.json` names: the threshold is
+`quorumThreshold` and the member aliases are the `hostedOperators` names. It
+then writes `client/sdk/trust/<network>.json` from the manifest's namespace,
+manifest set, and Quorum public key, plus `quorumKeyId` and `quorumKeyEpoch`
+from `release.json`.
 
 Run it after the first deployment of a network is live, and whenever the
 operator set, its threshold, or the Quorum key changes. Commit the file and

@@ -61,7 +61,7 @@ The decryption service lets anyone send a Solana Privacy Rings (SPR) UTXO to a S
 
 1. **All or nothing.** If any item or check fails, the enclave returns an error and no plaintext.
 2. **Nullifier-only fetch.** A request with no items returns only the nullifier secret, under the same authorization.
-3. **One signature per page.** The client signs one request per batch of up to 1,000 UTXOs and splits a batch that exceeds the request size limit.
+3. **One signature per batch.** The client signs one request per batch and splits a batch that exceeds the request size limit. A full 1,000-UTXO indexer page fits in one request.
 4. **Bound to the caller.** The signature covers the response key, so a replayed request yields a reply only the original caller can open.
 
 ### View grant
@@ -230,7 +230,7 @@ An unknown path returns `404`. A known path with another method returns `405`.
 {"response": <EncryptedResponse>, "bootProof": <BootProof>}
 ```
 
-sent with `Cache-Control: no-store`. `BootProof` is defined under [Client Verification](#client-verification).
+sent with `Cache-Control: no-store`. `BootProof` is defined under [Client Verification](#client-verification). It is a strict object: an unknown field is refused, and its two base64 fields are canonical standard base64 with padding.
 
 **Checks**
 
@@ -331,7 +331,7 @@ key  = okm[0..32], nonce = okm[32..44], counter_start = nonce || 0x00000002
 
 ## Client Verification
 
-A client completes all three stages before it decrypts `encrypted_result`. The manifest and App Proof checks are this repository's code and are the same in both clients. The attestation check is Turnkey's: `qos_nsm` in Rust and `@turnkey/crypto` in TypeScript. A failure in stage 1 or 2 is reported as `BootProofUnverified` with no further detail.
+A client completes all three stages before it decrypts `encrypted_result`. The manifest and App Proof checks are specified below and apply in both clients; the Rust client parses the manifest and verifies approvals with Turnkey's `qos_core`. The attestation check is Turnkey's: `qos_nsm` in Rust and `@turnkey/crypto` in TypeScript. A failure in stage 1 or 2 is reported as `BootProofUnverified` with no further detail.
 
 ### Types
 
@@ -346,7 +346,7 @@ pub struct NetworkTrust {                    // JSON field names are camelCase
 }
 ```
 
-A trust pin is valid when `namespace` and `quorum_key_id` are non-empty, every public key is a valid 130-byte QOS key, member aliases and keys are distinct, and `1 <= threshold <= members`. On mainnet the threshold is at least 2. The pins live in `client/sdk/trust/<network>.json`. A network without a pin fails closed with `ReleaseNotPinned`.
+A trust pin is valid when `namespace`, `quorum_key_id`, and every member alias are 1 to 128 bytes, `quorum_key_epoch` is positive, every public key is a valid 130-byte QOS key, member aliases and keys are distinct, and `1 <= threshold <= members`. On mainnet the threshold is at least 2. The pins live in `client/sdk/trust/<network>.json`. A network without a pin fails closed with `TrustNotPinned`.
 
 ```json
 {
@@ -398,7 +398,7 @@ The two verifiers differ in how strictly they validate the chain:
 
 After these checks, the client opens `encrypted_result` with the response private key and requires a result of the kind it asked for, with one plaintext per item.
 
-A client may cache a verified Boot Proof by its exact bytes and skip stages 1 and 2 for later replies that carry the same one.
+A client may cache a verified Boot Proof by its exact bytes and the App Proof key, and skip stages 1 and 2 for later replies that carry the same one; the TypeScript client also keys the cache by `timestampMs`. The App Proof signature is checked on every reply.
 
 ## Deployment and QOS
 
@@ -452,7 +452,7 @@ Turnkey ingress speaks HTTP/1 only. The service handles one request per connecti
 | Enclave upgrade | The binary a network's app runs, including a new QOS image with new PCR0 to PCR3. | Approve and provision | No |
 | Trust pin change | The operator set, its threshold, the namespace, or the Quorum key. | Yes | Yes |
 
-`cargo xtask trust <network> --deploy-id <id>` writes the pin from an approved live manifest.
+`cargo xtask trust <network> --deploy-id <id>` writes the pin from the manifest of a `READY` deployment whose operator set matches `release.json`.
 
 ## Privacy Properties
 
@@ -495,7 +495,7 @@ Turnkey ingress speaks HTTP/1 only. The service handles one request per connecti
 10. **Grants depend on the enclave clock.** Requests that carry a grant fail while the clock anchor is stale.
 11. **No client-side build revocation.** A client accepts any build the pinned operators approved for the pinned namespace and Quorum key, including an old one. Revoking a build means shutting its deployment down and not provisioning it again; a hard cut needs a Quorum key rotation.
 12. **Trust pin changes need an SDK release.** Changing the operator set, its threshold, or the Quorum key means shipping new clients.
-13. **TypeScript chain validation.** `@turnkey/crypto` checks certificate signatures up to the pinned root only: no validity periods, CA or path-length constraints, and no attestation freshness. The Rust client validates the leaf and intermediates at the attestation timestamp; but not the root's own validity period. Neither client checks key usage.
+13. **TypeScript chain validation.** `@turnkey/crypto` checks certificate signatures up to the pinned root, and the root's validity at the App Proof's `timestampMs`: no validity periods for the leaf or intermediates, no CA or path-length constraints, and no attestation freshness. The Rust client validates the leaf and intermediates at the attestation timestamp; but not the root's own validity period. Neither client checks key usage.
 14. **Lenient attestation parsing.** Turnkey's libraries parse the attestation CBOR leniently before they check its signature.
 15. **No certificate revocation.** Neither client checks revocation of the Nitro certificate chain.
 16. **Ingress.** Turnkey ingress rate-limits per source IP unless the edge proxy's egress addresses are allowlisted.

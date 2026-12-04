@@ -23,7 +23,7 @@ macro_rules! error_codes {
 
 error_codes! {
     RequestTooLarge,
-    ReleaseBindingMismatch,
+    ReplyBindingMismatch,
     QuorumKeyEpochMismatch,
     ExpiredRequest,
     TurnkeyEvidenceInvalid,
@@ -40,7 +40,7 @@ error_codes! {
     BootProofUnverified,
     NetworkMismatch,
     TrustInvalid,
-    ReleaseNotPinned,
+    TrustNotPinned,
 }
 
 impl Display for ErrorCode {

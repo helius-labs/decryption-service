@@ -1,6 +1,6 @@
 import { verifyP256Message } from "../crypto/p256.js";
 import { parseQosP256Public, qosDecrypt, qosEncrypt } from "../crypto/qos.js";
-import type { AppProofWire, BootProofWire } from "../attestation/boot-proof.js";
+import { parseBootProof, type AppProofWire, type BootProofWire } from "../attestation/boot-proof.js";
 import {
   API_VERSION,
   MAX_ENCRYPTED_REQUEST_BYTES,
@@ -126,22 +126,15 @@ export async function sendOperation(
     throw httpError(response, operationHttpErrorCode(response.status));
   }
   const text = await readBoundedText(response, maxAnswerBytes + MAX_BOOT_PROOF_BYTES, signal);
-  const answer = parseStrictJson<{ response: unknown; bootProof: unknown }>(
-    text,
-    ["response", "bootProof"],
+  const answer = parseStrictJson<{ response?: unknown; bootProof?: unknown }>(text);
+  assertExactObjectKeys(
+    answer,
+    answer?.bootProof === undefined ? ["response"] : ["response", "bootProof"],
+    "InvalidCanonicalJson",
   );
-  if (
-    answer.bootProof === null ||
-    typeof answer.bootProof !== "object" ||
-    Array.isArray(answer.bootProof)
-  ) {
-    throw new DecryptionServiceError("BootProofUnverified");
-  }
+  const bootProof = parseBootProof(answer.bootProof);
   assertExactObjectKeys(answer.response, ENCRYPTED_RESPONSE_KEYS, "InvalidCanonicalJson");
-  return {
-    response: answer.response as EncryptedResponse,
-    bootProof: answer.bootProof as BootProofWire,
-  };
+  return { response: answer.response as EncryptedResponse, bootProof };
 }
 
 function encryptedRequest(trust: NetworkTrust, ciphertext: string): EncryptedRequestWire {
@@ -181,9 +174,9 @@ async function verifyOperationProof(
   if (proof.scheme !== TVC_APP_PROOF_SCHEME) {
     throw new DecryptionServiceError("TurnkeyEvidenceInvalid");
   }
-  let rawPayload: unknown;
+  let payload: OperationProofPayload;
   try {
-    rawPayload = parseCanonicalJson<unknown>(proof.proof_payload);
+    payload = parseCanonicalJson<OperationProofPayload>(proof.proof_payload);
   } catch (error) {
     if (error instanceof DecryptionServiceError && error.code === "InvalidCanonicalJson") {
       throw new DecryptionServiceError("TurnkeyEvidenceInvalid");
@@ -196,9 +189,12 @@ async function verifyOperationProof(
     te.encode(proof.proof_payload),
     requireHex(proof.signature, RAW_P256_SIGNATURE_LEN),
   );
-  assertExactObjectKeys(rawPayload, OPERATION_PROOF_KEYS, "InvalidCanonicalJson");
-  const payload = rawPayload as OperationProofPayload;
-  decodeDecimalU64(payload.timestampMs);
+  assertExactObjectKeys(payload, OPERATION_PROOF_KEYS, "TurnkeyEvidenceInvalid");
+  try {
+    decodeDecimalU64(payload.timestampMs);
+  } catch {
+    throw new DecryptionServiceError("TurnkeyEvidenceInvalid");
+  }
   await awaitWithSignal(session.verifyReplyTrust(proof, bootProof, signal), signal);
   if (
     payload.type !== SERVICE_PROOF_TYPE ||
@@ -208,7 +204,7 @@ async function verifyOperationProof(
     payload.result_digest !== encodeLowerHex(resultDigest(encryptedResult)) ||
     payload.operation !== exchange.operation
   ) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
+    throw new DecryptionServiceError("ReplyBindingMismatch");
   }
 }
 
@@ -243,7 +239,7 @@ export async function sealedExchangeJson<T>(
     signal,
   );
   if (response.version !== API_VERSION || response.request_id !== exchange.request.request_id) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
+    throw new DecryptionServiceError("ReplyBindingMismatch");
   }
   if (
     typeof response.encrypted_result === "string" &&
