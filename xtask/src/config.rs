@@ -195,19 +195,6 @@ pub(crate) fn app_config(network: Network) -> Result<AppConfig> {
     )
 }
 
-pub(crate) fn validate_commit(commit: &str) -> Result<()> {
-    ensure!(
-        lower_hex(commit, 40),
-        "--commit must be a 40-character lowercase git SHA"
-    );
-    Ok(())
-}
-
-pub(crate) fn validate_deploy_id(id: &str) -> Result<()> {
-    ensure!(!id.trim().is_empty(), "--deploy-id must not be empty");
-    Ok(())
-}
-
 pub(crate) fn lower_hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value

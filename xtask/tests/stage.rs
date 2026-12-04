@@ -2,16 +2,17 @@
 
 use std::cell::RefCell;
 use std::io::Cursor;
-use std::process::Command;
 
 use serde_json::json;
 use spr_decryption_wire::protocol::Network;
+use xshell::{Cmd, Shell};
 
 use super::trust::{approved_for, devnet_trust};
+use crate::cli::BuildArgs;
 use crate::config::{ReleaseConfig, ReleaseContext};
 use crate::deploy::cutover::failed_cutover_hint;
 use crate::deploy::image::{
-    image_digest, normalize_deployment_image, parse_repo_digest, provenance_command,
+    image_digest, normalize_deployment_image, parse_repo_digest, provenance_command, Runner,
 };
 use crate::deploy::manifest::Approved;
 use crate::deploy::review::{confirm_operator_approval, format_review_diff};
@@ -27,42 +28,36 @@ fn image_tag_and_digest_are_bound_to_reviewed_commit() {
     let digest = "b".repeat(64);
     let tag = format!("{repo}:{}", &commit[..12]);
     let image = format!("{tag}@sha256:{digest}");
-    assert_eq!(image_digest(&image, repo, Some(&commit)).unwrap(), digest);
-    assert_eq!(image_digest(&image, repo, None).unwrap(), digest);
+    assert_eq!(image_digest(&image, repo, &commit).unwrap(), digest);
+    let other_commit = "b".repeat(40);
     for (invalid, sha) in [
-        (tag, Some(commit.as_str())),
-        (image.clone(), Some("b".repeat(40).as_str())),
+        (tag, &commit),
+        (image.clone(), &other_commit),
         (
             format!(
                 "{repo}:decryption-service-mainnet-{}@sha256:{digest}",
                 &commit[..12]
             ),
-            Some(commit.as_str()),
+            &commit,
         ),
         (
             format!("ghcr.io/other/repo:{}@sha256:{digest}", &commit[..12]),
-            Some(commit.as_str()),
+            &commit,
         ),
     ] {
         assert!(image_digest(&invalid, repo, sha).is_err());
     }
-    let command = provenance_command(repo, &digest, &commit);
-    assert_eq!(command.get_program(), "gh");
-    assert!(command.get_args().eq([
-        "attestation",
-        "verify",
-        &format!("oci://{repo}@sha256:{digest}"),
-        "--repo",
-        "helius-labs/decryption-service",
-        "--signer-workflow",
-        "helius-labs/decryption-service/.github/workflows/publish-enclave-image.yml",
-        "--source-ref",
-        "refs/heads/main",
-        "--source-digest",
-        &commit,
-        "--predicate-type",
-        "https://slsa.dev/provenance/v1",
-    ]));
+    let sh = Shell::new().unwrap();
+    assert_eq!(
+        provenance_command(&sh, repo, &digest, &commit).to_string(),
+        format!(
+            "gh attestation verify oci://{repo}@sha256:{digest} \
+             --repo helius-labs/decryption-service \
+             --signer-workflow helius-labs/decryption-service/.github/workflows/publish-enclave-image.yml \
+             --source-ref refs/heads/main --source-digest {commit} \
+             --predicate-type https://slsa.dev/provenance/v1"
+        )
+    );
 }
 
 #[test]
@@ -76,40 +71,48 @@ fn slsa_provenance_is_verified_before_the_image_runs_on_mainnet_and_skipped_on_d
     let tagged = format!("{repo}:{}", &commit[..12]);
     let image = format!("{tagged}@sha256:{digest}");
 
-    // Returns the commands seen, as `program arg0 arg1`, plus the outcome.
+    // Returns the commands seen, each as its words, plus the outcome.
     let verify = |network, explicit: Option<&str>, provenance_ok: bool| {
-        let seen = RefCell::new(Vec::new());
-        let record = |command: &Command| {
-            let mut words = vec![command.get_program().to_string_lossy().into_owned()];
-            words.extend(command.get_args().map(|a| a.to_string_lossy().into_owned()));
-            seen.borrow_mut().push(words);
+        let seen = RefCell::new(Vec::<Vec<String>>::new());
+        let record = |command: &Cmd<'_>| {
+            let words = command.to_string();
+            seen.borrow_mut()
+                .push(words.split(' ').map(str::to_owned).collect());
         };
-        let run = |command: &mut Command| {
-            record(command);
-            anyhow::ensure!(provenance_ok, "no matching attestation");
-            Ok(())
+        let runner = Runner {
+            run: &|command| {
+                record(&command);
+                anyhow::ensure!(provenance_ok, "no matching attestation");
+                Ok(())
+            },
+            read: &|command| {
+                record(&command);
+                let words = command.to_string();
+                Ok(match words.split(' ').nth(1).unwrap() {
+                    "pull" => String::new(),
+                    "image" => serde_json::to_string(&[format!("{repo}@sha256:{digest}")]).unwrap(),
+                    _ => format!("{pivot}  /tvc_app"),
+                })
+            },
         };
-        let capture = |command: &mut Command| {
-            record(command);
-            let args: Vec<_> = command.get_args().collect();
-            Ok(match args[0].to_str().unwrap() {
-                "pull" => Vec::new(),
-                "image" => serde_json::to_vec(&[format!("{repo}@sha256:{digest}")]).unwrap(),
-                _ => format!("{pivot}  /tvc_app\n").into_bytes(),
-            })
+        let build = BuildArgs {
+            commit: commit.clone(),
+            image: explicit.map(str::to_owned),
+            reproduce: false,
         };
         let result = ReleaseContext {
             network,
             config: &config,
             app: &config.networks.devnet,
         }
-        .resolve_and_verify_image_with(&commit, explicit, false, &run, &capture);
+        .resolve_and_verify_image_with(&build, &runner);
         (seen.into_inner(), result)
     };
-    let provenance = provenance_command(repo, &digest, &commit);
-    let provenance: Vec<String> = std::iter::once(provenance.get_program())
-        .chain(provenance.get_args())
-        .map(|word| word.to_string_lossy().into_owned())
+    let sh = Shell::new().unwrap();
+    let provenance: Vec<String> = provenance_command(&sh, repo, &digest, &commit)
+        .to_string()
+        .split(' ')
+        .map(str::to_owned)
         .collect();
 
     // Mainnet: provenance for the resolved digest and commit, then the image is run.
@@ -173,17 +176,17 @@ fn normalize_deployment_image_handles_tagged_and_canonical_digest_refs() {
 fn parse_repo_digest_requires_one_exact_repository_digest() {
     let repo = "ghcr.io/helius-labs/decryption-service";
     let digest = "f".repeat(64);
-    let ok = serde_json::to_vec(&vec![format!("{repo}@sha256:{digest}")]).unwrap();
+    let ok = serde_json::to_string(&vec![format!("{repo}@sha256:{digest}")]).unwrap();
     assert_eq!(parse_repo_digest(&ok, repo).unwrap(), digest);
 
-    let duplicate = serde_json::to_vec(&vec![
+    let duplicate = serde_json::to_string(&vec![
         format!("{repo}@sha256:{digest}"),
         format!("{repo}@sha256:{digest}"),
     ])
     .unwrap();
     assert_eq!(parse_repo_digest(&duplicate, repo).unwrap(), digest);
 
-    let ambiguous = serde_json::to_vec(&vec![
+    let ambiguous = serde_json::to_string(&vec![
         format!("{repo}@sha256:{digest}"),
         format!("{repo}@sha256:{}", "0".repeat(64)),
     ])
@@ -191,10 +194,11 @@ fn parse_repo_digest_requires_one_exact_repository_digest() {
     assert!(parse_repo_digest(&ambiguous, repo).is_err());
 
     let wrong_repo =
-        serde_json::to_vec(&vec![format!("ghcr.io/other/repo@sha256:{digest}")]).unwrap();
+        serde_json::to_string(&vec![format!("ghcr.io/other/repo@sha256:{digest}")]).unwrap();
     assert!(parse_repo_digest(&wrong_repo, repo).is_err());
 
-    let uppercase = serde_json::to_vec(&vec![format!("{repo}@sha256:{}", "A".repeat(64))]).unwrap();
+    let uppercase =
+        serde_json::to_string(&vec![format!("{repo}@sha256:{}", "A".repeat(64))]).unwrap();
     assert!(parse_repo_digest(&uppercase, repo).is_err());
 }
 

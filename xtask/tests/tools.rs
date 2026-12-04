@@ -11,22 +11,17 @@ use p256::ecdsa::{DerSignature, SigningKey, VerifyingKey};
 use serde_json::Value;
 use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex};
 
-use crate::tools::{last_line, tvc, Credentials};
+use xshell::Shell;
+
+use crate::tools::{tvc, Credentials};
 
 #[test]
 fn tvc_places_its_global_flags_before_the_subcommand() {
-    let cmd = tvc(&["deploy", "get-status", "--deploy-id", "dep-1"]);
-    assert_eq!(cmd.get_program(), "tvc");
-    assert!(cmd.get_args().eq([
-        "--non-interactive",
-        "--message-format",
-        "json",
-        "deploy",
-        "get-status",
-        "--deploy-id",
-        "dep-1",
-    ]));
-    assert_eq!(last_line(b"{\"a\":1}\n{\"b\":2}\n\n"), b"{\"b\":2}");
+    let sh = Shell::new().unwrap();
+    assert_eq!(
+        tvc(&sh, &["deploy", "get-status", "--deploy-id", "dep-1"]).to_string(),
+        "tvc --non-interactive --message-format json deploy get-status --deploy-id dep-1"
+    );
 }
 
 #[test]
@@ -83,12 +78,13 @@ fn turnkey_deployment_query_stamps_p256_der_signature_and_rejects_bad_keys_or_re
         .unwrap();
     });
 
-    let creds = Credentials {
-        organization_id: "org-1".into(),
-        api_base_url: format!("http://{addr}"),
-        public_key: pub_hex,
-        private_key: priv_hex.into(),
-    };
+    let creds = Credentials::new(
+        "org-1".into(),
+        format!("http://{addr}"),
+        &pub_hex,
+        &priv_hex,
+    )
+    .unwrap();
     let deployment: Value = creds.get_tvc_deployment("dep-123").unwrap();
     assert_eq!(deployment["id"], "dep-123");
 
@@ -96,14 +92,10 @@ fn turnkey_deployment_query_stamps_p256_der_signature_and_rejects_bad_keys_or_re
     assert!(creds.get_tvc_deployment::<Value>("dep-123").is_err());
     server.join().unwrap();
 
-    // Mismatched public/private key rejected before any network call
-    let bad_creds = Credentials {
-        public_key: "02".to_owned() + &"ff".repeat(32),
-        ..creds
-    };
-    assert!(bad_creds
-        .get_tvc_deployment::<Value>("dep-123")
-        .unwrap_err()
-        .to_string()
-        .contains("public key does not match"));
+    // A public key that is not the private key's is rejected before any network call.
+    let other_public = "02".to_owned() + &"ff".repeat(32);
+    let error = Credentials::new("org-1".into(), String::new(), &other_public, &priv_hex)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("public key"));
 }

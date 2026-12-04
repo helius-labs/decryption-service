@@ -10,7 +10,6 @@ autotests = false
 anyhow = "=1.0.104"
 base64 = "=0.22.1"
 clap = { version = "=4.5.53", features = ["derive"] }
-p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "std"] }
 qos_core = { version = "=0.16.3", default-features = false }
 qos_p256.workspace = true
 reqwest = { version = "=0.12.24", default-features = false, features = ["blocking", "charset", "rustls-tls"] }
@@ -19,5 +18,9 @@ serde_json = "=1.0.150"
 spr-decryption-client = { path = "../client/rust", features = ["operator"] }
 spr-decryption-wire = { path = "../wire" }
 tempfile = "=3.23.0"
-toml_edit = { version = "=0.25.13", default-features = false, features = ["parse"] }
-zeroize = "=1.9.0"
+toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde"] }
+turnkey_api_key_stamper = "=0.21.0"
+xshell = "=0.2.7"
+
+[dev-dependencies]
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "std"] }

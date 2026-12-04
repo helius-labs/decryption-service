@@ -1,7 +1,7 @@
 //! `promote`: the gates before `set-live-deploy`, the live check after it, and the removal of the
 //! deployments it replaces.
 
-use std::thread;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
@@ -15,7 +15,7 @@ use super::manifest::Approved;
 use super::trust::{no_trust_note, read_trust};
 use super::tvc::{
     delete_deployment, deployment_ids, deployment_status, live_deployment_id, set_live_deployment,
-    POLL_INTERVAL,
+    wait_for,
 };
 use crate::cli::PromoteArgs;
 use crate::config::ReleaseContext;
@@ -113,38 +113,24 @@ impl ReleaseContext<'_> {
             return Ok(());
         };
         let deadline = Instant::now() + O::LIVE_CHECK_WINDOW;
-        let mut waiting = false;
-        loop {
-            let checked = ops.live_manifest_hash(trust).and_then(|hash| {
-                let live = encode_lower_hex(&hash);
-                ensure!(
-                    live == approved.manifest_digest,
-                    "live replica runs manifest {live}, not {}",
+        wait_for("live replicas to roll over", deadline, || {
+            Ok(match ops.live_manifest_hash(trust) {
+                Ok(hash) if encode_lower_hex(&hash) == approved.manifest_digest => {
+                    ControlFlow::Break(())
+                }
+                Ok(hash) => ControlFlow::Continue(format!(
+                    "live replica runs manifest {}, not {}",
+                    encode_lower_hex(&hash),
                     approved.manifest_digest
-                );
-                Ok(())
-            });
-            match checked {
-                Ok(()) => {
-                    println!(
-                        "verified live manifest {} at {}",
-                        approved.manifest_digest, self.app.endpoint
-                    );
-                    return Ok(());
-                }
-                Err(err) if Instant::now() >= deadline => return Err(err),
-                Err(err) => {
-                    if !waiting {
-                        println!(
-                            "live check not passing yet ({err:#}); retrying for up to {}s while replicas roll over",
-                            O::LIVE_CHECK_WINDOW.as_secs()
-                        );
-                        waiting = true;
-                    }
-                    thread::sleep(POLL_INTERVAL);
-                }
-            }
-        }
+                )),
+                Err(err) => ControlFlow::Continue(format!("{err:#}")),
+            })
+        })?;
+        println!(
+            "verified live manifest {} at {}",
+            approved.manifest_digest, self.app.endpoint
+        );
+        Ok(())
     }
 
     pub(crate) fn promote_with(&self, ops: &impl CutoverOps, deploy_id: &str) -> Result<()> {
