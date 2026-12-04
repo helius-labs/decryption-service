@@ -1,11 +1,23 @@
 # Publishes one network-agnostic, reproducible decryption enclave image to GHCR.
 # Turnkey pulls it anonymously, so the package must be public. The exact digest
 # verified on devnet is promoted to mainnet with --network as a measured launch arg.
+#
+# A push to main that changes the enclave publishes its image and deploys it to
+# devnet. A manual run on another branch only publishes.
 
 name: publish-enclave-image
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - decryption-service/**
+      - wire/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/publish-enclave-image.yml
 
 permissions:
   contents: read
@@ -79,3 +91,35 @@ jobs:
             echo "source ref:      $GITHUB_REF"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Stages, approves, provisions and promotes the image on devnet, then checks a
+  # live replica and runs the hosted round-trip. The Turnkey API key in the
+  # `devnet-deploy` environment acts for the devnet hosted operators only.
+  deploy-devnet:
+    needs: publish
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: devnet-deploy
+    concurrency:
+      group: devnet-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      TVC_VERSION: 0.21.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Install tvc
+        run: cargo install tvc --version "$TVC_VERSION" --locked
+      - name: Deploy to devnet
+        env:
+          TVC_ORG_ID: ${{ secrets.TVC_ORG_ID }}
+          TVC_API_KEY_PUBLIC: ${{ secrets.TVC_API_KEY_PUBLIC }}
+          TVC_API_KEY_PRIVATE: ${{ secrets.TVC_API_KEY_PRIVATE }}
+          HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
+        run: cargo xtask devnet --commit "$GITHUB_SHA" --endpoint https://devnet.helius-rpc.com
