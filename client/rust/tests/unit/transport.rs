@@ -134,12 +134,6 @@ fn maps_http_error_statuses_and_rejects_malformed_api_key_headers() {
             Some("+5"),
             Expected::RateLimited(None),
         ),
-        (
-            "/v1/decryption/operations",
-            400,
-            None,
-            Expected::Protocol(ErrorCode::TurnkeyEvidenceInvalid),
-        ),
         ("/v1/decryption/operations", 503, None, Expected::Transport),
     ];
 

@@ -43,9 +43,11 @@ pub(crate) fn open_envelope(
 }
 
 /// Seals `result` to the client's response key and signs the App Proof with the
-/// replica's ephemeral key (normalized to low-S P-256).
+/// replica's ephemeral key (normalized to low-S P-256). The proof repeats the Boot
+/// Proof's `attestation_timestamp_ms`.
 pub(crate) fn seal_response(
     ephemeral: &P256Pair,
+    attestation_timestamp_ms: u64,
     request: &ServiceRequest,
     request_digest: [u8; SHA256_LEN],
     response_key: &P256EncryptPublic,
@@ -77,8 +79,9 @@ pub(crate) fn seal_response(
         request_digest,
         result_digest: result_digest(&encrypted_result),
         operation: request.operation.kind(),
+        timestamp_ms: attestation_timestamp_ms,
     };
-    let mut proof_payload_buf = Vec::with_capacity(320);
+    let mut proof_payload_buf = Vec::with_capacity(352);
     write_operation_proof_payload_jcs(&mut proof_payload_buf, &proof_payload_struct)
         .map_err(|_| OperationError::Unavailable)?;
     let proof_payload =

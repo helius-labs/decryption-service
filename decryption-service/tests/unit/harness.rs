@@ -18,3 +18,6 @@ mod qos_startup;
 
 #[path = "self_attestation_and_limits.rs"]
 mod self_attestation_and_limits;
+
+#[path = "server.rs"]
+mod server;

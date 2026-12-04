@@ -8,17 +8,22 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+use spr_decryption_client::operator::verify_live_replica;
+use spr_decryption_client::ReqwestTransport;
+use spr_decryption_wire::constants::SHA256_LEN;
+use spr_decryption_wire::encoding::encode_lower_hex;
 use spr_decryption_wire::protocol::Network;
+use spr_decryption_wire::trust::NetworkTrust;
 
 use super::image::{normalize_deployment_image, release_label};
-use super::manifest::{DeploymentSummary, TurnkeyDeployment};
+use super::manifest::{Approved, DeploymentSummary, TurnkeyDeployment};
+use super::trust::{no_trust_note, read_trust};
 use super::tvc::{
     approve_hosted_deployment, check_candidate_nonce, deployment_status, live_deployment_id,
     provision_hosted_share, provision_hosted_share_with_retry, set_live_deployment, POLL_INTERVAL,
 };
-use crate::cli::{DevnetArgs, PromoteArgs, ReviewArgs, RollbackArgs, StageArgs};
-use crate::config::ReleaseContext;
-use crate::policy::{check_policy_accepts_deployment, load_verified_active_policy};
+use crate::cli::{DevnetArgs, PromoteArgs, ReviewArgs, RollbackArgs, StageArgs, TrustArgs};
+use crate::config::{write_json, ReleaseContext};
 use crate::tools::{capture, run_interactive, tvc_json, tvc_non_interactive_json, Credentials};
 
 /// How long `devnet` waits for share provisioning and READY; re-run with `--deploy-id` to resume.
@@ -134,6 +139,57 @@ pub(crate) fn rollback_hint(network: Network, previous_live: Option<&str>) -> St
     }
 }
 
+/// The external reads and writes behind a live cutover, so `promote_with` and `rollback_with`
+/// hold only the gating and ordering.
+pub(crate) trait CutoverOps {
+    /// How long the post-cutover live check retries while replicas roll over.
+    const LIVE_CHECK_WINDOW: Duration;
+    fn live_deployment_id(&self) -> Result<Option<String>>;
+    fn deployment_status(&self, deploy_id: &str) -> Result<(bool, String)>;
+    fn approved_deployment(&self, deploy_id: &str) -> Result<Approved>;
+    /// The network's pinned trust, or `None` when it has none yet.
+    fn trust(&self) -> Result<Option<NetworkTrust>>;
+    fn set_live_deployment(&self, deploy_id: &str) -> Result<()>;
+    /// The manifest hash of a live replica whose reply verifies against `trust`.
+    fn live_manifest_hash(&self, trust: &NetworkTrust) -> Result<[u8; SHA256_LEN]>;
+}
+
+struct TurnkeyCutover<'a, 'c> {
+    release: &'a ReleaseContext<'c>,
+    credentials: Credentials,
+}
+
+impl CutoverOps for TurnkeyCutover<'_, '_> {
+    const LIVE_CHECK_WINDOW: Duration = Duration::from_secs(30);
+
+    fn live_deployment_id(&self) -> Result<Option<String>> {
+        live_deployment_id(&self.release.app.app_id)
+    }
+
+    fn deployment_status(&self, deploy_id: &str) -> Result<(bool, String)> {
+        deployment_status(deploy_id)
+    }
+
+    fn approved_deployment(&self, deploy_id: &str) -> Result<Approved> {
+        self.release
+            .approved_live_deployment(deploy_id, &self.credentials)
+    }
+
+    fn trust(&self) -> Result<Option<NetworkTrust>> {
+        read_trust(&self.release.trust_path(), self.release.network)
+    }
+
+    fn set_live_deployment(&self, deploy_id: &str) -> Result<()> {
+        set_live_deployment(deploy_id)
+    }
+
+    fn live_manifest_hash(&self, trust: &NetworkTrust) -> Result<[u8; SHA256_LEN]> {
+        let transport = ReqwestTransport::new().context("build live check HTTP client")?;
+        verify_live_replica(&self.release.app.endpoint, trust, &transport)
+            .context("live replica did not verify against the pinned trust")
+    }
+}
+
 impl ReleaseContext<'_> {
     pub(crate) fn stage(&self, args: &StageArgs) -> Result<()> {
         let deploy_id = self.stage_candidate(
@@ -157,7 +213,6 @@ impl ReleaseContext<'_> {
         reproduce: bool,
         resume_deploy_id: Option<&str>,
     ) -> Result<String> {
-        self.mainnet_trust()?;
         let release_id = release_label(commit)?;
         let (image, pivot_digest) =
             self.resolve_and_verify_image(commit, explicit_image, reproduce)?;
@@ -198,11 +253,23 @@ impl ReleaseContext<'_> {
         println!("pivot_sha256={pivot_digest}");
         println!("manifest_digest={}", approved.manifest_digest);
         println!("manifest_nonce={}", approved.manifest_nonce);
+        self.report_trust(&approved)?;
         Ok(deploy_id)
     }
 
+    /// `stage` and `review` report a trust mismatch; `promote` and `rollback` refuse it.
+    fn report_trust(&self, approved: &Approved) -> Result<()> {
+        match read_trust(&self.trust_path(), self.network)? {
+            Some(trust) => match self.check_trust(&trust, approved) {
+                Ok(()) => println!("pinned trust check: MATCH"),
+                Err(err) => println!("WARNING: {err}; `promote` will refuse this deployment"),
+            },
+            None => println!("{}", no_trust_note(self.network)),
+        }
+        Ok(())
+    }
+
     pub(crate) fn review(&self, args: &ReviewArgs) -> Result<()> {
-        let trust = self.mainnet_trust()?;
         let release_id = release_label(&args.commit)?;
         let credentials = Credentials::load()?;
         let candidate_raw: TurnkeyDeployment = credentials.get_tvc_deployment(&args.deploy_id)?;
@@ -236,14 +303,9 @@ impl ReleaseContext<'_> {
             ),
             None => None,
         };
-        let active_policy =
-            load_verified_active_policy(self, args.policy.as_deref(), trust.as_ref())?;
         check_candidate_nonce(
             approved.manifest_nonce,
             live_summary.as_ref().map(|s| s.manifest_nonce),
-            active_policy
-                .as_ref()
-                .map(|p| p.signed.policy.minimum_manifest_nonce),
         )?;
 
         print!(
@@ -254,18 +316,7 @@ impl ReleaseContext<'_> {
                 &args.commit
             )
         );
-        if let Some(loaded) = &active_policy {
-            match check_policy_accepts_deployment(
-                &loaded.signed.policy,
-                &approved,
-                &self.config.qos_identity_pcrs,
-            ) {
-                Ok(()) => println!("active policy check: COMPATIBLE (no policy ceremony needed)"),
-                Err(err) => println!(
-                    "WARNING: active policy does not yet accept this candidate ({err}); publish a transition policy before running `promote`"
-                ),
-            }
-        }
+        self.report_trust(&approved)?;
 
         // `Command::validate` guarantees `--operator-id` is set exactly when approving or provisioning.
         if let Some(selector) = &args.operator_id {
@@ -316,112 +367,156 @@ impl ReleaseContext<'_> {
     }
 
     pub(crate) fn promote(&self, args: &PromoteArgs) -> Result<()> {
-        self.promote_deployment(
-            &args.deploy_id,
-            args.policy.as_deref(),
-            args.allow_bootstrap,
-        )
+        self.promote_with(&self.cutover()?, &args.deploy_id)
     }
 
-    fn promote_deployment(
+    fn cutover(&self) -> Result<TurnkeyCutover<'_, '_>> {
+        Ok(TurnkeyCutover {
+            release: self,
+            credentials: Credentials::load()?,
+        })
+    }
+
+    /// Refuses a deployment that clients pinned to the network's trust would reject.
+    fn trust_gate(
         &self,
-        deploy_id: &str,
-        policy_path: Option<&Path>,
-        allow_bootstrap: bool,
+        ops: &impl CutoverOps,
+        approved: &Approved,
+    ) -> Result<Option<NetworkTrust>> {
+        let trust = ops.trust()?;
+        match &trust {
+            Some(trust) => self.check_trust(trust, approved)?,
+            None => println!("{}", no_trust_note(self.network)),
+        }
+        Ok(trust)
+    }
+
+    /// Skipped when the network has no pinned trust.
+    fn verify_live_cutover<O: CutoverOps>(
+        &self,
+        ops: &O,
+        trust: Option<&NetworkTrust>,
+        approved: &Approved,
     ) -> Result<()> {
-        let trust = self.mainnet_trust()?;
-        let credentials = Credentials::load()?;
-        let previous_live = live_deployment_id(&self.app.app_id)?;
+        let Some(trust) = trust else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + O::LIVE_CHECK_WINDOW;
+        loop {
+            let checked = ops.live_manifest_hash(trust).and_then(|hash| {
+                let live = encode_lower_hex(&hash);
+                ensure!(
+                    live == approved.manifest_digest,
+                    "live replica runs manifest {live}, not {}",
+                    approved.manifest_digest
+                );
+                Ok(())
+            });
+            match checked {
+                Ok(()) => {
+                    println!(
+                        "verified live manifest {} at {}",
+                        approved.manifest_digest, self.app.endpoint
+                    );
+                    return Ok(());
+                }
+                Err(err) if Instant::now() >= deadline => return Err(err),
+                Err(_) => thread::sleep(POLL_INTERVAL),
+            }
+        }
+    }
+
+    pub(crate) fn promote_with(&self, ops: &impl CutoverOps, deploy_id: &str) -> Result<()> {
+        let previous_live = ops.live_deployment_id()?;
         match &previous_live {
             Some(prev) => println!("previous live deployment (rollback target): {prev}"),
             None => println!("previous live deployment: <none>"),
         }
 
         if previous_live.as_deref() != Some(deploy_id) {
-            let (ready, raw_status) = deployment_status(deploy_id)?;
+            let (ready, raw_status) = ops.deployment_status(deploy_id)?;
             ensure!(
                 ready,
                 "deployment {deploy_id} is not READY (status: {raw_status})"
             );
         }
 
-        let approved = self.approved_live_deployment(deploy_id, &credentials)?;
-        let active_policy = load_verified_active_policy(self, policy_path, trust.as_ref())?;
-        match active_policy {
-            Some(loaded) => {
-                check_policy_accepts_deployment(
-                    &loaded.signed.policy,
-                    &approved,
-                    &self.config.qos_identity_pcrs,
-                )?;
-            }
-            None if self.network == Network::Mainnet && !allow_bootstrap => {
-                anyhow::bail!(
-                    "no signed mainnet policy found; pass --policy <path> (or --allow-bootstrap for Day-0)"
-                );
-            }
-            None => {
-                println!(
-                    "note: no bundled/explicit signed policy found for {} (bootstrap mode)",
-                    self.network
-                );
-            }
-        }
+        let approved = ops.approved_deployment(deploy_id)?;
+        let trust = self.trust_gate(ops, &approved)?;
 
         if previous_live.as_deref() != Some(deploy_id) {
-            set_live_deployment(deploy_id)?;
+            ops.set_live_deployment(deploy_id)?;
             println!("promoted {deploy_id} to live on {}", self.network);
         }
 
-        if let Err(err) = self.verify_live_cutover(&approved) {
+        if let Err(err) = self.verify_live_cutover(ops, trust.as_ref(), &approved) {
             let hint = rollback_hint(self.network, previous_live.as_deref());
-            anyhow::bail!("post-cutover verification failed: {err}\n{hint}");
+            anyhow::bail!("post-cutover verification failed: {err:#}\n{hint}");
         }
         println!(
-            "live cutover verified for {} (manifest {})",
-            deploy_id, approved.manifest_digest
+            "live cutover done for {deploy_id} (manifest {})",
+            approved.manifest_digest
         );
         Ok(())
     }
 
     pub(crate) fn rollback(&self, args: &RollbackArgs) -> Result<()> {
-        let trust = self.mainnet_trust()?;
-        let credentials = Credentials::load()?;
-        let current_live = live_deployment_id(&self.app.app_id)?;
+        self.rollback_with(&self.cutover()?, &args.deploy_id)
+    }
+
+    pub(crate) fn rollback_with(&self, ops: &impl CutoverOps, deploy_id: &str) -> Result<()> {
+        let current_live = ops.live_deployment_id()?;
         if let Some(current) = &current_live {
             println!(
-                "rolling back {} from {current} to {}",
-                self.network, args.deploy_id
+                "rolling back {} from {current} to {deploy_id}",
+                self.network
             );
         }
 
-        let approved = self.approved_live_deployment(&args.deploy_id, &credentials)?;
-        if let Some(loaded) =
-            load_verified_active_policy(self, args.policy.as_deref(), trust.as_ref())?
-        {
-            check_policy_accepts_deployment(
-                &loaded.signed.policy,
-                &approved,
-                &self.config.qos_identity_pcrs,
-            )
-            .context("rollback target is incompatible with the active signed policy")?;
-        }
+        let approved = ops.approved_deployment(deploy_id)?;
+        let trust = self.trust_gate(ops, &approved)?;
 
-        if current_live.as_deref() != Some(args.deploy_id.as_str()) {
-            let (ready, raw_status) = deployment_status(&args.deploy_id)?;
+        if current_live.as_deref() != Some(deploy_id) {
+            let (ready, raw_status) = ops.deployment_status(deploy_id)?;
             ensure!(
                 ready,
-                "rollback target {} is not READY (status: {raw_status})",
-                args.deploy_id
+                "rollback target {deploy_id} is not READY (status: {raw_status})"
             );
-            set_live_deployment(&args.deploy_id)?;
+            ops.set_live_deployment(deploy_id)?;
         }
-        self.verify_live_cutover(&approved)?;
+        self.verify_live_cutover(ops, trust.as_ref(), &approved)?;
         println!(
-            "rollback verified for {} (manifest {})",
-            args.deploy_id, approved.manifest_digest
+            "rollback done for {deploy_id} (manifest {})",
+            approved.manifest_digest
         );
         Ok(())
+    }
+
+    pub(crate) fn trust(&self, args: &TrustArgs) -> Result<()> {
+        let credentials = Credentials::load()?;
+        self.write_trust(
+            &credentials.get_tvc_deployment(&args.deploy_id)?,
+            &args.deploy_id,
+            &credentials.organization_id,
+            &self.quorum_public_key()?,
+            &self.trust_path(),
+        )?;
+        println!("Release the SDKs: clients accept this deployment only once they ship this file.");
+        Ok(())
+    }
+
+    /// Writes the trust clients must pin to accept `deployment`, after its manifest invariants hold.
+    pub(crate) fn write_trust(
+        &self,
+        deployment: &TurnkeyDeployment,
+        deploy_id: &str,
+        organization_id: &str,
+        quorum_public_key: &[u8],
+        path: &Path,
+    ) -> Result<()> {
+        let approved =
+            deployment.approve_live(self, deploy_id, organization_id, quorum_public_key)?;
+        write_json(path, &self.trust_of(&approved)?)
     }
 
     pub(crate) fn devnet_promote(&self, args: &DevnetArgs) -> Result<()> {
@@ -459,7 +554,10 @@ impl ReleaseContext<'_> {
             thread::sleep(POLL_INTERVAL);
         }
 
-        self.promote_deployment(&deploy_id, args.policy.as_deref(), true)?;
+        self.promote(&PromoteArgs {
+            network: self.network,
+            deploy_id,
+        })?;
 
         let hosted_endpoint = args
             .endpoint
@@ -470,15 +568,6 @@ impl ReleaseContext<'_> {
                 zeroize::Zeroizing::new(env::var("SPR_E2E_API_KEY").with_context(|| {
                     format!("devnet endpoint {endpoint} was provided, but SPR_E2E_API_KEY is unset")
                 })?);
-            let pin_path = args
-                .policy
-                .clone()
-                .unwrap_or_else(|| self.bundled_policy_path());
-            ensure!(
-                pin_path.try_exists()?,
-                "devnet round-trip check requires a devnet policy pin at {}",
-                pin_path.display()
-            );
             println!("running synthetic PublicKeys + Decrypt round-trip against {endpoint}...");
             run_interactive(
                 Command::new("cargo")
@@ -497,11 +586,7 @@ impl ReleaseContext<'_> {
                     ])
                     .envs([
                         ("SPR_E2E_ENDPOINT", endpoint.as_str()),
-                        ("SPR_E2E_API_KEY", api_key.as_str()),
-                        (
-                            "SPR_E2E_RELEASE_PIN",
-                            pin_path.to_str().context("non-UTF-8 policy path")?,
-                        ),
+                        ("HELIUS_API_KEY", api_key.as_str()),
                     ]),
             )?;
         }

@@ -78,6 +78,7 @@ fn page_encrypted_response_len() -> Result<usize, TvcError> {
         request_digest: [0; 32],
         result_digest: [0; 32],
         operation: OperationKind::ServiceDecrypt,
+        timestamp_ms: u64::MAX,
     })?;
     let response = EncryptedResponse {
         version: API_VERSION,
@@ -132,6 +133,54 @@ fn utxos_larger_than_the_empty_page_fit_until_the_cap() {
     assert!(over.len() > max_inner_len().unwrap());
     assert_eq!(
         parse_canonical_service_request(&over).unwrap_err().code,
+        ErrorCode::RequestTooLarge
+    );
+}
+
+/// The inner ceiling is the body cap seen through the shortest wrapper, so it never refuses a
+/// request whose HTTP body fits, and the first inner length it refuses cannot fit any body.
+#[test]
+fn the_inner_cap_admits_every_request_whose_body_fits() {
+    use spr_decryption_wire::constants::MAX_ENCRYPTED_REQUEST_BYTES;
+
+    let cap = MAX_ENCRYPTED_REQUEST_BYTES as usize;
+    let request = |quorum_key_id: &str, quorum_key_epoch: u64, inner_len: usize| {
+        let mut request = ServiceRequest {
+            version: API_VERSION,
+            request_id: [0; 32],
+            quorum_key_id: quorum_key_id.to_owned(),
+            quorum_key_epoch,
+            client_response_public_key: vec![0x04; SEC1_UNCOMPRESSED_LEN],
+            operation: ServiceOperation::PublicKeys {
+                address: String::new(),
+            },
+        };
+        let padding = inner_len - jcs_serialize(&request).unwrap().len();
+        request.operation = ServiceOperation::PublicKeys {
+            address: "1".repeat(padding),
+        };
+        let inner = jcs_serialize(&request).unwrap();
+        assert_eq!(inner.len(), inner_len);
+        inner
+    };
+
+    // The largest inner JSON whose body fits under a short key ID and a small epoch.
+    let wrapper = encrypted_request_http_len(0, "q", 1).unwrap();
+    let fits = (cap - wrapper) / 2;
+    assert!(encrypted_request_http_len(fits, "q", 1).unwrap() <= cap);
+    assert!(encrypted_request_http_len(fits + 1, "q", 1).unwrap() > cap);
+    parse_canonical_service_request(&request("q", 1, fits)).unwrap();
+
+    // One byte past the ceiling overflows the body cap even with the shortest wrapper.
+    let ceiling = max_inner_len().unwrap();
+    assert!(fits <= ceiling);
+    assert!(encrypted_request_http_len(ceiling, "", 0).unwrap() <= cap);
+    assert!(encrypted_request_http_len(ceiling + 1, "", 0).unwrap() > cap);
+    parse_canonical_service_request(&request("", 0, ceiling)).unwrap();
+    assert_eq!(
+        parse_canonical_service_request(&request("", 0, ceiling + 1))
+            .unwrap_err()
+            .code,
         ErrorCode::RequestTooLarge
     );
 }

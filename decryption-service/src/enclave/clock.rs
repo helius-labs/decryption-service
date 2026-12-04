@@ -73,21 +73,27 @@ impl NsmClock {
     /// Queries NSM up to 3 times and updates the anchor with
     /// the shortest-RTT valid sample. Leaves the previous anchor intact on error.
     pub(crate) fn refresh_once(&self) -> Result<u64, ()> {
-        let sample = sample_nsm_anchor(self.nsm.as_ref()).ok_or(())?;
+        self.refresh_once_at(Instant::now)
+    }
+
+    /// [`Self::refresh_once`] with the monotonic time source as a parameter, so tests can
+    /// script round-trip times.
+    pub(crate) fn refresh_once_at(&self, now: impl Fn() -> Instant) -> Result<u64, ()> {
+        let sample = sample_nsm_anchor(self.nsm.as_ref(), now).ok_or(())?;
         let mut anchor = self.anchor.write().map_err(|_| ())?;
         *anchor = sample;
         Ok(sample.nsm_ms)
     }
 }
 
-fn sample_nsm_anchor(nsm: &dyn NsmProvider) -> Option<Anchor> {
+fn sample_nsm_anchor(nsm: &dyn NsmProvider, now: impl Fn() -> Instant) -> Option<Anchor> {
     let mut best: Option<(Duration, Anchor)> = None;
     for _ in 0..3 {
-        let before = Instant::now();
+        let before = now();
         let Ok(nsm_ms) = nsm.timestamp_ms() else {
             continue;
         };
-        let rtt = before.elapsed();
+        let rtt = now().duration_since(before);
         if nsm_ms == 0 || rtt > Duration::from_secs(1) {
             continue;
         }

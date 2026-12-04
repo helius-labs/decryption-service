@@ -1,0 +1,97 @@
+import devnet from "../../trust/devnet.json";
+import mainnet from "../../trust/mainnet.json";
+import { parseQosP256Public } from "../crypto/qos.js";
+import { MAX_IDENTIFIER_LEN, MIN_MAINNET_THRESHOLD } from "./constants.js";
+import { assertExactObjectKeys, decodeDecimalU64, decodeLowerHex } from "./encoding.js";
+import { DecryptionServiceError } from "./error.js";
+import type { Network } from "./protocol.js";
+
+/** One manifest-set member. `publicKey` is the QOS key, encrypt key then signing key. */
+type ManifestSetMember = {
+  readonly alias: string;
+  readonly publicKey: string;
+};
+
+/**
+ * The pinned trust of one network: its QOS namespace, the operators who may
+ * approve a manifest, and the Quorum key requests are encrypted to.
+ */
+export type NetworkTrust = {
+  readonly network: Network;
+  /** QOS namespace name. A manifest for any other namespace is rejected. */
+  readonly namespace: string;
+  readonly manifestSet: {
+    readonly threshold: number;
+    readonly members: readonly ManifestSetMember[];
+  };
+  readonly quorumKeyId: string;
+  readonly quorumKeyEpoch: string;
+  readonly quorumPublicKey: string;
+};
+
+const PINNED: Readonly<Record<Network, unknown>> = { devnet, mainnet };
+
+function isIdentifier(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    new TextEncoder().encode(value).length <= MAX_IDENTIFIER_LEN
+  );
+}
+
+function requireShape(value: unknown, keys: readonly string[]): void {
+  try {
+    assertExactObjectKeys(value, keys, "TrustInvalid");
+  } catch (error) {
+    if (error instanceof DecryptionServiceError && error.code === "UnknownJsonField") throw error;
+    throw new DecryptionServiceError("TrustInvalid");
+  }
+}
+
+/** Mirrors `NetworkTrust::validate` in `wire/`: an unknown field is `UnknownJsonField`, anything else `TrustInvalid`. */
+export function validateNetworkTrust(value: unknown): NetworkTrust {
+  requireShape(value, [
+    "network",
+    "namespace",
+    "manifestSet",
+    "quorumKeyId",
+    "quorumKeyEpoch",
+    "quorumPublicKey",
+  ]);
+  const trust = value as NetworkTrust;
+  requireShape(trust.manifestSet, ["threshold", "members"]);
+  const { threshold, members } = trust.manifestSet;
+  if (!Array.isArray(members)) throw new DecryptionServiceError("TrustInvalid");
+  for (const member of members) requireShape(member, ["alias", "publicKey"]);
+  const minimum = trust.network === "mainnet" ? MIN_MAINNET_THRESHOLD : 1;
+  try {
+    decodeDecimalU64(trust.quorumKeyEpoch);
+    parseQosP256Public(decodeLowerHex(trust.quorumPublicKey));
+    for (const member of members) parseQosP256Public(decodeLowerHex(member.publicKey));
+  } catch {
+    throw new DecryptionServiceError("TrustInvalid");
+  }
+  if (
+    (trust.network !== "devnet" && trust.network !== "mainnet") ||
+    !isIdentifier(trust.namespace) ||
+    !isIdentifier(trust.quorumKeyId) ||
+    !Number.isSafeInteger(threshold) ||
+    threshold < minimum ||
+    threshold > members.length ||
+    !members.every((member) => isIdentifier(member.alias)) ||
+    new Set(members.map((member) => member.alias)).size !== members.length ||
+    new Set(members.map((member) => member.publicKey)).size !== members.length
+  ) {
+    throw new DecryptionServiceError("TrustInvalid");
+  }
+  return trust;
+}
+
+/** `supplied`, or the trust this package pins for `network`; a network without one is `ReleaseNotPinned`. */
+export function trustFor(network: Network, supplied?: NetworkTrust): NetworkTrust {
+  const trust = supplied ?? PINNED[network];
+  if (trust === null) throw new DecryptionServiceError("ReleaseNotPinned");
+  const valid = validateNetworkTrust(trust);
+  if (valid.network !== network) throw new DecryptionServiceError("NetworkMismatch");
+  return valid;
+}

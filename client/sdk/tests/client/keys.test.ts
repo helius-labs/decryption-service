@@ -1,6 +1,13 @@
-// Covers INV-13 (indexed commitment verification and deterministic per-nullifier transaction keys).
+// Covers INV-13 (shared decrypt calls, deterministic per-nullifier transaction keys, and destroy).
 
-import { NullifierKey, ShieldedAddress, ShieldedPublicKey, initializePoseidon, type Bytes32 } from "@heliuslabs/spr";
+import {
+  LocalShieldedKeys,
+  NullifierKey,
+  ShieldedAddress,
+  ShieldedPublicKey,
+  initializePoseidon,
+  type Bytes32,
+} from "@heliuslabs/spr";
 import { X25519Keypair, type Bytes31 } from "@heliuslabs/spr/keypair";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -94,9 +101,16 @@ describe("the keys of an address under the service", () => {
 
   it("wipes the nullifier secret and refuses further calls after destroy", async () => {
     const secret = bytes(5, 31) as Bytes31;
-    const { address, keys: held } = keys(secret);
+    const { address, decrypt, keys: held } = keys(secret);
+    const install = vi.spyOn(LocalShieldedKeys, "fromKeys");
     expect(await held.nullifierSecret()).toEqual(bytes(5, 31));
+    const local = install.mock.results[0]?.value as LocalShieldedKeys;
+    install.mockRestore();
+    // The buffer the service call returned is wiped once its key is installed.
+    expect((await decrypt.mock.results[0]?.value as OpenedUtxos).nullifierSecret).toEqual(new Uint8Array(31));
+    expect(local.withNullifierKey((key) => key.secretBytes())).toEqual(bytes(5, 31));
     held.destroy();
+    expect(() => local.withNullifierKey((key) => key.secretBytes())).toThrow("KEYPAIR_INVALID_SECRET_KEY");
     await expect(held.nullifierSecret()).rejects.toThrow("destroyed");
     await expect(held.decrypt([])).rejects.toThrow("destroyed");
     await expect(
@@ -105,5 +119,26 @@ describe("the keys of an address under the service", () => {
     await expect(
       held.transactionKeys([{ viewingPublicKey: address.viewingPublicKey, firstNullifier: bytes(1) as Bytes32 }]),
     ).rejects.toThrow("destroyed");
+  });
+
+  it("wipes a nullifier secret that arrives after destroy without installing it", async () => {
+    let arrive!: (opened: OpenedUtxos) => void;
+    const { keys: held } = keys(
+      bytes(5, 31) as Bytes31,
+      vi.fn(() => new Promise<OpenedUtxos>((resolve) => { arrive = resolve; })),
+    );
+    const install = vi.spyOn(LocalShieldedKeys, "fromKeys");
+    try {
+      const pending = expect(held.nullifierSecret()).rejects.toThrow("destroyed");
+      await vi.waitFor(() => expect(arrive).toBeDefined());
+      held.destroy();
+      const late = opened(bytes(5, 31) as Bytes31, []);
+      arrive(late);
+      await pending;
+      expect(late.nullifierSecret).toEqual(new Uint8Array(31));
+      expect(install).not.toHaveBeenCalled();
+    } finally {
+      install.mockRestore();
+    }
   });
 });

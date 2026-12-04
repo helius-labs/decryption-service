@@ -11,9 +11,9 @@ use sha2::{Digest, Sha256};
 
 use super::page::{page_encrypted_request_len, page_inner_json};
 use spr_decryption_wire::constants::{
-    API_VERSION, EMPTY_RECIPIENT_CIPHERTEXT_LEN, EXPECTED_TURNKEY_TRUST_ROOT_ID,
-    MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES, QOS_ENVELOPE_OVERHEAD,
-    QOS_P256_PUBLIC_LEN, UTXOS_PER_SIGNATURE,
+    API_VERSION, EMPTY_RECIPIENT_CIPHERTEXT_LEN, MAX_ENCRYPTED_REQUEST_BYTES,
+    MAX_ENCRYPTED_RESPONSE_BYTES, QOS_ENVELOPE_OVERHEAD, QOS_P256_PUBLIC_LEN,
+    SEC1_UNCOMPRESSED_LEN, UTXOS_PER_SIGNATURE,
 };
 use spr_decryption_wire::crypto::{
     public_key_uncompressed, result_digest, sign_p256_message, sign_p256_prehash,
@@ -23,15 +23,11 @@ use spr_decryption_wire::encoding::{
     canonicalize_json_value, decode_lower_hex, encode_lower_hex, jcs_serialize,
 };
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-use spr_decryption_wire::policy::{
-    policy_signing_digest, sign_release_policy, verify_signed_release_policy, IdentityPcrs,
-    ManifestSetMember, ManifestSetPolicy, PinnedReleaseAuthorities, ReleaseAuthorityKey,
-    ReleaseAuthoritySignature, ReleasePolicy, SignedReleasePolicy,
-};
 use spr_decryption_wire::protocol::{
-    Network, OperationKind, OperationProofPayload, NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE,
-    X25519_PUBLIC_KEY_LEN,
+    view_grant_digest, view_grant_message, Network, OperationKind, OperationProofPayload,
+    ViewGrant, NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
 };
+use spr_decryption_wire::trust::{ManifestSet, ManifestSetMember, NetworkTrust};
 
 // The SDK reproduces this fixed envelope and qos_p256 decrypts it.
 const QOS_ENVELOPE: &str = concat!(
@@ -39,11 +35,6 @@ const QOS_ENVELOPE: &str = concat!(
     "cbf61930c324a75b0d7e0979d0df22fdb74b834294a0f69192f7704c41be1615225d4ee68452600",
     "00005cd56a73bfd2a1f67113b8c52e2d69a9ead364f101fabe9d87a937b2d47204958014e7d39805",
 );
-
-const OPERATIONS: [OperationKind; 2] = [
-    OperationKind::ServicePublicKeys,
-    OperationKind::ServiceDecrypt,
-];
 
 fn sha256_label(label: &str) -> [u8; 32] {
     Sha256::digest(label.as_bytes()).into()
@@ -79,58 +70,85 @@ fn der_encode_signature(raw: &[u8; 64]) -> Vec<u8> {
         .to_vec()
 }
 
-fn authority_public(secret: &[u8; 32]) -> Vec<u8> {
+fn p256_public(label: &str) -> Vec<u8> {
     public_key_uncompressed(
-        &SecretKey::from_slice(secret)
-            .expect("authority scalar")
+        &SecretKey::from_slice(&sha256_label(label))
+            .expect("test scalar")
             .public_key(),
     )
     .to_vec()
 }
 
-fn sample_pcrs(seed: u8) -> IdentityPcrs {
-    IdentityPcrs {
-        pcr0: [seed; 48],
-        pcr1: [seed.wrapping_add(1); 48],
-        pcr2: [seed.wrapping_add(2); 48],
-        pcr3: [seed.wrapping_add(3); 48],
-    }
-}
-
-fn sample_policy(quorum_public_key: Vec<u8>) -> ReleasePolicy {
-    let encrypt = authority_public(&sha256_label("decryption-service-test-manifest-encrypt"));
-    let sign = authority_public(&sha256_label("decryption-service-test-manifest-sign"));
-    ReleasePolicy {
-        version: API_VERSION,
+/// One valid `NetworkTrust` and one-change variants of it that both clients must refuse with
+/// `error`: at parse for the unknown field, in `validate` for the rest.
+fn trust_fixture(quorum_public_key: Vec<u8>) -> Value {
+    let valid = NetworkTrust {
         network: Network::Devnet,
-        security_domain_id: sha256_label("decryption-service-test-security-domain"),
         namespace: "fixture-namespace".into(),
-        manifest_set: ManifestSetPolicy {
-            threshold: 1,
-            members: vec![ManifestSetMember {
-                alias: "fixture-operator".into(),
-                public_key: [encrypt, sign].concat(),
-            }],
+        manifest_set: ManifestSet {
+            threshold: 2,
+            members: (1..=3)
+                .map(|i| ManifestSetMember {
+                    alias: format!("fixture-operator-{i}"),
+                    public_key: [
+                        p256_public(&format!("decryption-service-test-operator-{i}-encrypt")),
+                        p256_public(&format!("decryption-service-test-operator-{i}-sign")),
+                    ]
+                    .concat(),
+                })
+                .collect(),
         },
-        minimum_manifest_nonce: 0,
-        allowed_qos_identity_pcrs: vec![sample_pcrs(0x10)],
-        quorum_key_id: "quorum-dev-1".to_owned(),
+        quorum_key_id: "quorum-dev-1".into(),
         quorum_key_epoch: 1,
         quorum_public_key,
-        allowed_operations: OPERATIONS.to_vec(),
-        max_encrypted_request_bytes: u32::try_from(MAX_ENCRYPTED_REQUEST_BYTES).expect("u32"),
-        max_encrypted_response_bytes: u32::try_from(MAX_ENCRYPTED_RESPONSE_BYTES).expect("u32"),
-        turnkey_trust_root_id: EXPECTED_TURNKEY_TRUST_ROOT_ID.to_owned(),
-        valid_from_ms: 1_700_000_000_000,
-        expires_at_ms: 1_800_000_000_000,
-        revocation_epoch: 0,
-    }
+    };
+    valid.validate().expect("the fixture trust is valid");
+    // Uncompressed-point framing around (0, 0), which is not on the curve.
+    let off_curve = |key: &mut [u8]| key[SEC1_UNCOMPRESSED_LEN + 1..].fill(0);
+
+    let variant = |name: &str, change: &dyn Fn(&mut NetworkTrust)| {
+        let mut trust = valid.clone();
+        change(&mut trust);
+        let error = trust.validate().expect_err("the variant is refused").code;
+        json!({"name": name, "error": error.as_str(), "trust": trust})
+    };
+    let mut invalid = vec![
+        variant("zero_threshold", &|t| t.manifest_set.threshold = 0),
+        variant("threshold_above_member_count", &|t| {
+            t.manifest_set.threshold = 4
+        }),
+        variant("duplicate_alias", &|t| {
+            t.manifest_set.members[1].alias = t.manifest_set.members[0].alias.clone()
+        }),
+        variant("duplicate_member_key", &|t| {
+            t.manifest_set.members[1].public_key = t.manifest_set.members[0].public_key.clone()
+        }),
+        variant("bad_member_key", &|t| {
+            off_curve(&mut t.manifest_set.members[2].public_key)
+        }),
+        variant("bad_quorum_key", &|t| off_curve(&mut t.quorum_public_key)),
+        variant("empty_namespace", &|t| t.namespace.clear()),
+        variant("empty_quorum_key_id", &|t| t.quorum_key_id.clear()),
+        variant("empty_alias", &|t| t.manifest_set.members[0].alias.clear()),
+        variant("mainnet_threshold_1", &|t| {
+            t.network = Network::Mainnet;
+            t.manifest_set.threshold = 1;
+        }),
+    ];
+    let mut unknown_field = json!(valid);
+    unknown_field["revocationEpoch"] = json!("0");
+    invalid.push(json!({
+        "name": "unknown_field",
+        "error": ErrorCode::UnknownJsonField.as_str(),
+        "trust": unknown_field,
+    }));
+
+    json!({"id": "trust", "valid": valid, "invalid": invalid})
 }
 
 /// Build the committed fixture set. File bodies are compact JSON objects.
 pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
     let client_sk = sha256_label("decryption-service-test-client-sk");
-    let encryption_sk = sha256_label("decryption-service-test-encryption-sk");
     let signing_sk = sha256_label("decryption-service-test-signing-sk");
     let ephemeral_sk = sha256_label("decryption-service-test-ephemeral-sk");
     let wrong_sk = sha256_label("decryption-service-test-wrong-sk");
@@ -139,8 +157,8 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
 
     let client_key = SecretKey::from_slice(&client_sk).expect("test client scalar");
     let client_public = public_key_uncompressed(&client_key.public_key());
-    let encryption_public = authority_public(&encryption_sk);
-    let signing_public = authority_public(&signing_sk);
+    let encryption_public = p256_public("decryption-service-test-encryption-sk");
+    let signing_public = p256_public("decryption-service-test-signing-sk");
     let quorum = [encryption_public.as_slice(), signing_public.as_slice()].concat();
     let envelope = decode_lower_hex(QOS_ENVELOPE)?;
 
@@ -254,6 +272,7 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
         request_digest: [0x22; 32],
         result_digest: result_digest(b"encrypted-result"),
         operation: OperationKind::ServiceDecrypt,
+        timestamp_ms: 1_700_000_000_000,
     };
     let proof_payload = jcs_serialize(&proof)?;
     let proof_sig = sign_p256_message(&signing_sk, proof_payload.as_bytes())?;
@@ -281,19 +300,33 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
         }),
     );
 
+    // Base58 of 32 bytes of 0x07 (the owner) and of 0x09 (the grantee).
+    let view_grant = ViewGrant {
+        owner: "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx".to_owned(),
+        grantee: "cGfHiC6Kgg3FpFZvgwGcswsCRtp4aBP2fzuXRQPizuN".to_owned(),
+        network: Network::Mainnet,
+        quorum_key_id: "quorum-dev-1".to_owned(),
+        quorum_key_epoch: 1,
+        not_before_ms: 1_700_000_000_000,
+        expiry_ms: 1_700_001_800_000,
+        signature: [0; 64],
+    };
+    let view_grant_hash = view_grant_digest(&view_grant)?;
     insert(
         "digests.json",
         json!({
             "id": "digests",
             "result_digest": encode_lower_hex(&result_digest(b"encrypted-result")),
+            "view_grant": {
+                "grant": view_grant,
+                "owner_public_key": encode_lower_hex(&[7u8; 32]),
+                "digest": encode_lower_hex(&view_grant_hash),
+                "message": encode_lower_hex(&view_grant_message(&[7; 32], &view_grant_hash)),
+            },
         }),
     );
 
-    insert(
-        "signed-release-policy.json",
-        signed_release_policy_fixture(quorum.clone())?,
-    );
-    insert("policy-store.json", policy_store_fixture(quorum)?);
+    insert("trust.json", trust_fixture(quorum));
 
     let page_inner = page_inner_json()?;
     insert(
@@ -312,236 +345,6 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
     );
 
     Ok(files)
-}
-
-fn release_authority_secret(index: usize) -> [u8; 32] {
-    sha256_label(&format!(
-        "decryption-service-test-release-authority-{index}"
-    ))
-}
-
-fn fixture_authorities() -> PinnedReleaseAuthorities {
-    PinnedReleaseAuthorities {
-        authority_set_id: "dev-release-1".to_owned(),
-        threshold: 1,
-        minimum_revocation_epoch: 0,
-        keys: (1..=3)
-            .map(|i| ReleaseAuthorityKey {
-                key_id: format!("release-{i}"),
-                public_key: authority_public(&release_authority_secret(i)),
-            })
-            .collect(),
-    }
-}
-
-fn sign_fixture_policy(policy: ReleasePolicy) -> Result<SignedReleasePolicy, TvcError> {
-    let signature = sign_release_policy(&policy, &release_authority_secret(1))?.to_vec();
-    Ok(SignedReleasePolicy {
-        policy,
-        authority_set_id: "dev-release-1".to_owned(),
-        signatures: vec![ReleaseAuthoritySignature {
-            key_id: "release-1".to_owned(),
-            signature,
-        }],
-    })
-}
-
-/// Policy-store scenarios both clients replay: what the store serves, or the code it fails
-/// with, after each CDN response, and how many fetches it has made by then. A `cdn` of
-/// `null` is a step the store must answer from cache.
-fn policy_store_fixture(quorum: Vec<u8>) -> Result<Value, TvcError> {
-    const T0: u64 = 1_700_000_000_000;
-    const DAY: u64 = 86_400_000;
-    const TTL: u64 = 300_000;
-    const FRESH: u64 = T0 + 5_000;
-    const EXPIRED: u64 = T0 + DAY + 1;
-
-    let authorities = fixture_authorities();
-    let base = ReleasePolicy {
-        revocation_epoch: 2,
-        minimum_manifest_nonce: 5,
-        valid_from_ms: T0,
-        expires_at_ms: T0 + DAY,
-        ..sample_policy(quorum)
-    };
-    let renewed = ReleasePolicy {
-        valid_from_ms: T0 + 1_000,
-        expires_at_ms: T0 + DAY + 1_000,
-        ..base.clone()
-    };
-    let lower_epoch = ReleasePolicy {
-        revocation_epoch: 1,
-        ..renewed.clone()
-    };
-    let lower_nonce = ReleasePolicy {
-        minimum_manifest_nonce: 4,
-        ..renewed.clone()
-    };
-    let older_valid_from = ReleasePolicy {
-        valid_from_ms: T0 - 1,
-        expires_at_ms: T0 + DAY - 1,
-        ..base.clone()
-    };
-    let mut forged = sign_fixture_policy(renewed.clone())?;
-    forged.signatures[0].signature[0] ^= 1;
-    assert_eq!(
-        verify_signed_release_policy(&forged, &authorities, Network::Devnet, FRESH)
-            .unwrap_err()
-            .code,
-        ErrorCode::InvalidSignature
-    );
-
-    let step = |now: u64, cdn: Value, expect: Value, fetches: u64| json!({"now_ms": now.to_string(), "cdn": cdn, "expect": expect, "fetches": fetches});
-    let policy = |name: &str| json!({ "policy": name });
-    let status = |code: u16| json!({ "status": code });
-    let error = |code: ErrorCode| json!({"error": code.as_str()});
-
-    Ok(json!({
-        "id": "policy-store",
-        "network": Network::Devnet,
-        "authorities": authorities,
-        "cache_ttl_ms": TTL,
-        "policies": {
-            "base": sign_fixture_policy(base)?,
-            "renewed": sign_fixture_policy(renewed)?,
-            "lower_epoch": sign_fixture_policy(lower_epoch)?,
-            "lower_nonce": sign_fixture_policy(lower_nonce)?,
-            "older_valid_from": sign_fixture_policy(older_valid_from)?,
-            "forged": forged,
-        },
-        "scenarios": [
-            {
-                "name": "adopts a renewed policy and serves it from cache for the TTL",
-                "initial": "base",
-                "steps": [
-                    step(FRESH, policy("renewed"), policy("renewed"), 1),
-                    step(FRESH + TTL - 1, Value::Null, policy("renewed"), 1),
-                    step(FRESH + TTL, policy("renewed"), policy("renewed"), 2),
-                ],
-            },
-            {
-                "name": "keeps the cached policy when a refresh is rejected or fails, retrying once per TTL",
-                "initial": "base",
-                "steps": [
-                    step(FRESH, policy("lower_epoch"), policy("base"), 1),
-                    step(FRESH, Value::Null, policy("base"), 1),
-                    step(FRESH + TTL, policy("lower_nonce"), policy("base"), 2),
-                    step(FRESH + 2 * TTL, policy("older_valid_from"), policy("base"), 3),
-                    step(FRESH + 3 * TTL, policy("forged"), policy("base"), 4),
-                    step(FRESH + 4 * TTL, status(404), policy("base"), 5),
-                    step(FRESH + 5 * TTL, status(503), policy("base"), 6),
-                    step(FRESH + 6 * TTL, status(429), policy("base"), 7),
-                ],
-            },
-            {
-                "name": "fails closed once the cached policy expires, until a valid refresh lands",
-                "initial": "base",
-                "steps": [
-                    step(EXPIRED, status(503), error(ErrorCode::ExpiredRequest), 1),
-                    step(EXPIRED, status(429), error(ErrorCode::ExpiredRequest), 2),
-                    step(EXPIRED, policy("lower_epoch"), error(ErrorCode::ReleasePolicyInvalid), 3),
-                    step(EXPIRED, status(404), error(ErrorCode::DiscoveryUntrusted), 4),
-                    step(EXPIRED, policy("renewed"), policy("renewed"), 5),
-                ],
-            },
-            {
-                "name": "pins the first verified policy when none is bundled",
-                "initial": null,
-                "steps": [
-                    step(FRESH, status(404), error(ErrorCode::DiscoveryUntrusted), 1),
-                    step(FRESH, policy("base"), policy("base"), 2),
-                    step(FRESH + 1, Value::Null, policy("base"), 2),
-                ],
-            },
-        ],
-    }))
-}
-
-fn signed_release_policy_fixture(quorum: Vec<u8>) -> Result<Value, TvcError> {
-    let policy = sample_policy(quorum);
-    let authorities = fixture_authorities();
-    let sign = sign_fixture_policy;
-    let reject = |s: &SignedReleasePolicy, a: &PinnedReleaseAuthorities, net: Network, now: u64| {
-        verify_signed_release_policy(s, a, net, now)
-            .expect_err("the case is refused")
-            .code
-            .as_str()
-    };
-
-    const NOW: u64 = 1_750_000_000_000;
-    let signed = sign(policy.clone())?;
-    verify_signed_release_policy(&signed, &authorities, Network::Devnet, NOW).expect("signed");
-
-    let mut unsigned = signed.clone();
-    unsigned.signatures.clear();
-    let mut duplicate = signed.clone();
-    duplicate.signatures.push(signed.signatures[0].clone());
-    let mut unknown = signed.clone();
-    unknown.signatures[0].key_id = "release-unknown".to_owned();
-    let mut mutated = signed.clone();
-    mutated.policy.namespace = "other-namespace".to_owned();
-    let mut wrong_trust_root = signed.clone();
-    wrong_trust_root.policy.turnkey_trust_root_id = "other-root".to_owned();
-
-    let zero_threshold = PinnedReleaseAuthorities {
-        threshold: 0,
-        ..authorities.clone()
-    };
-    let revoking_authorities = PinnedReleaseAuthorities {
-        minimum_revocation_epoch: 1,
-        ..authorities.clone()
-    };
-
-    let with_pcrs = |pcrs: Vec<IdentityPcrs>| -> Result<SignedReleasePolicy, TvcError> {
-        sign(ReleasePolicy {
-            allowed_qos_identity_pcrs: pcrs,
-            ..policy.clone()
-        })
-    };
-    let two_pcrs_signed = with_pcrs(vec![sample_pcrs(0x10), sample_pcrs(0x20)])?;
-    verify_signed_release_policy(&two_pcrs_signed, &authorities, Network::Devnet, NOW)
-        .expect("two distinct PCR tuples");
-    let empty_pcrs = with_pcrs(vec![])?;
-    let duplicate_pcrs = with_pcrs(vec![sample_pcrs(0x10), sample_pcrs(0x10)])?;
-    let too_many_pcrs = with_pcrs(vec![
-        sample_pcrs(0x10),
-        sample_pcrs(0x20),
-        sample_pcrs(0x30),
-    ])?;
-
-    Ok(json!({
-        "id": "signed-release-policy",
-        "now_ms": NOW.to_string(),
-        "network": Network::Devnet,
-        "authorities": authorities,
-        "signed": signed,
-        "two_pcrs_signed": two_pcrs_signed,
-        "policy_digest": encode_lower_hex(&policy_signing_digest(&policy)?),
-        "empty_signatures": reject(&unsigned, &authorities, Network::Devnet, NOW),
-        "empty_signatures_input": unsigned,
-        "duplicate_key_id": reject(&duplicate, &authorities, Network::Devnet, NOW),
-        "duplicate_key_id_input": duplicate,
-        "unknown_key_id": reject(&unknown, &authorities, Network::Devnet, NOW),
-        "unknown_key_id_input": unknown,
-        "mutated_policy": reject(&mutated, &authorities, Network::Devnet, NOW),
-        "mutated_policy_input": mutated,
-        "zero_threshold": reject(&signed, &zero_threshold, Network::Devnet, NOW),
-        "zero_threshold_authorities": zero_threshold,
-        "expired": reject(&signed, &authorities, Network::Devnet, 1_900_000_000_000),
-        "expired_now_ms": "1900000000000",
-        "wrong_trust_root": reject(&wrong_trust_root, &authorities, Network::Devnet, NOW),
-        "wrong_trust_root_input": wrong_trust_root,
-        "revoked_epoch": reject(&signed, &revoking_authorities, Network::Devnet, NOW),
-        "revoked_epoch_authorities": revoking_authorities,
-        "wrong_network": reject(&signed, &authorities, Network::Mainnet, NOW),
-        "wrong_network_expected": Network::Mainnet,
-        "empty_pcrs": reject(&empty_pcrs, &authorities, Network::Devnet, NOW),
-        "empty_pcrs_input": empty_pcrs,
-        "duplicate_pcrs": reject(&duplicate_pcrs, &authorities, Network::Devnet, NOW),
-        "duplicate_pcrs_input": duplicate_pcrs,
-        "too_many_pcrs": reject(&too_many_pcrs, &authorities, Network::Devnet, NOW),
-        "too_many_pcrs_input": too_many_pcrs,
-    }))
 }
 
 /// A fixture body as canonical JSON, so its bytes do not depend on whether a

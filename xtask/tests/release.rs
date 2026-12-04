@@ -1,7 +1,8 @@
-//! Operator deploy and policy CLI argument validation and TVC profile tests (INV-21).
+//! Operator CLI argument validation, `release.json`, and TVC profile tests (INV-21).
 
 use std::fs;
 
+use clap::error::ErrorKind;
 use clap::Parser;
 
 use crate::cli::Cli;
@@ -10,7 +11,7 @@ use crate::tools::Credentials;
 use spr_decryption_wire::protocol::Network;
 
 #[test]
-fn cli_validates_inputs_for_all_operator_and_policy_commands() {
+fn cli_validates_inputs_for_every_command() {
     let parse_ok = |argv: &[&str]| {
         Cli::try_parse_from(argv)
             .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"))
@@ -142,17 +143,6 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
         ],
         vec![
             "xtask",
-            "promote",
-            "--network",
-            "mainnet",
-            "--deploy-id",
-            "dep-1",
-            "--allow-bootstrap",
-            "--policy",
-            "mainnet.json",
-        ],
-        vec![
-            "xtask",
             "rollback",
             "--network",
             "mainnet",
@@ -160,46 +150,7 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
             "   ",
         ],
         vec!["xtask", "devnet", "--commit", &short_sha],
-        vec![
-            "xtask",
-            "policy",
-            "propose",
-            "--network",
-            "mainnet",
-            "--devnet-sign",
-        ],
-        vec![
-            "xtask",
-            "policy",
-            "propose",
-            "--network",
-            "mainnet",
-            "--valid-days",
-            "0",
-        ],
-        vec!["xtask", "policy", "sign", "proposal.json", "--key-id", "k1"],
-        vec![
-            "xtask",
-            "policy",
-            "sign",
-            "proposal.json",
-            "--key-id",
-            "k1",
-            "--secret-key-env",
-            "K1",
-            "--secret-key-file",
-            "k1.hex",
-        ],
-        vec![
-            "xtask",
-            "policy",
-            "sign",
-            "proposal.json",
-            "--key-id",
-            "../escape",
-            "--secret-key-env",
-            "K1",
-        ],
+        vec!["xtask", "trust", "mainnet", "--deploy-id", " "],
     ] {
         assert!(
             parse_ok(&bad).is_err(),
@@ -207,7 +158,7 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
         );
     }
 
-    // Valid invocations across every operator & policy subcommand.
+    // Valid invocations across every subcommand.
     for good in [
         vec![
             "xtask",
@@ -271,15 +222,6 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
         ],
         vec![
             "xtask",
-            "promote",
-            "--network",
-            "mainnet",
-            "--deploy-id",
-            "dep-1",
-            "--allow-bootstrap",
-        ],
-        vec![
-            "xtask",
             "rollback",
             "--network",
             "mainnet",
@@ -297,62 +239,51 @@ fn cli_validates_inputs_for_all_operator_and_policy_commands() {
             "--operator-id",
             "op-2",
         ],
-        vec![
-            "xtask",
-            "policy",
-            "propose",
-            "--network",
-            "mainnet",
-            "--minimum-manifest-nonce",
-            "3",
-            "--valid-days",
-            "14",
-            "--extra-qos-pcrs",
-            "next-pcrs.json",
-        ],
-        vec![
-            "xtask",
-            "policy",
-            "propose",
-            "--network",
-            "devnet",
-            "--devnet-sign",
-        ],
-        vec![
-            "xtask",
-            "policy",
-            "sign",
-            "proposal.json",
-            "--key-id",
-            "release-1",
-            "--secret-key-env",
-            "AUTHORITY_1_KEY",
-        ],
-        vec![
-            "xtask",
-            "policy",
-            "assemble",
-            "proposal.json",
-            "s1.json",
-            "s2.json",
-            "--write-bundled-fallback",
-        ],
-        vec![
-            "xtask",
-            "policy",
-            "verify",
-            "mainnet.json",
-            "--network",
-            "mainnet",
-            "--verify-live",
-        ],
+        vec!["xtask", "trust", "devnet", "--deploy-id", "dep-1"],
     ] {
         parse_ok(&good).unwrap_or_else(|e| panic!("expected {good:?} to pass: {e}"));
     }
 }
 
 #[test]
-fn tvc_uses_the_active_profile_and_ignores_nested_operator_ids() {
+fn removed_flags_and_the_policy_subcommand_are_rejected() {
+    let sha = "1".repeat(40);
+    let promote = [
+        "xtask",
+        "promote",
+        "--network",
+        "devnet",
+        "--deploy-id",
+        "d",
+    ];
+    let devnet = ["xtask", "devnet", "--commit", &sha];
+    let review = [&promote[..], &["--commit", &sha]].concat();
+    let review = [&["xtask", "review"], &review[2..]].concat();
+    for (base, removed) in [
+        (&promote[..], &["--skip-set-live"][..]),
+        (&promote[..], &["--allow-bootstrap"][..]),
+        (&promote[..], &["--policy", "p.json"][..]),
+        (&review[..], &["--policy", "p.json"][..]),
+        (&devnet[..], &["--policy", "p.json"][..]),
+        (&devnet[..], &["--api-key-env", "SPR_E2E_API_KEY"][..]),
+        (&devnet[..], &["--ready-timeout-secs", "300"][..]),
+    ] {
+        // The base invocation parses, so the removed flag alone causes the rejection.
+        assert!(Cli::try_parse_from(base).is_ok());
+        let argv = [base, removed].concat();
+        let Err(error) = Cli::try_parse_from(&argv) else {
+            panic!("expected {argv:?} to be rejected");
+        };
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{argv:?}");
+    }
+    let Err(error) = Cli::try_parse_from(["xtask", "policy", "verify", "p.json"]) else {
+        panic!("expected the policy subcommand to be rejected");
+    };
+    assert_eq!(error.kind(), ErrorKind::InvalidSubcommand);
+}
+
+#[test]
+fn tvc_profile_loader_reads_the_active_org_and_ignores_nested_operator_ids() {
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("key.json");
     fs::write(&key, r#"{"public_key":"unused","private_key":"unused"}"#).unwrap();

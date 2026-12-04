@@ -12,7 +12,6 @@ const CANONICAL_DECIMAL_RE = /^(?:0|[1-9]\d*)$/;
 /** Matches `serde_json`'s recursion limit, so both clients reject the same nesting. */
 const MAX_JSON_DEPTH = 128;
 
-export { equalBytes as bytesEqual } from "@noble/curves/abstract/utils";
 export { bytesToHex as encodeLowerHex };
 
 /** Lowercase only: uppercase hex is not canonical on the wire. */

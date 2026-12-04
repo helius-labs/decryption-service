@@ -1,9 +1,9 @@
-// Covers INV-11, INV-12, INV-16, INV-18, INV-19, INV-22 (cross-runtime canonical wire, P-256, QOS, PCR17 & policy conformance).
+// Covers INV-09, INV-11, INV-12, INV-18 (cross-runtime canonical wire, view-grant digest, P-256, QOS envelope, and App Proof payload conformance).
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { sha256 } from "@noble/hashes/sha256";
+import { sha256 } from "@noble/hashes/sha2";
 import { describe, expect, it } from "vitest";
 import {
   canonicalizeJsonValue,
@@ -16,11 +16,13 @@ import {
 } from "../../src/wire/encoding.js";
 import {
   resultDigest,
-  type Network,
-  type PinnedReleaseAuthorities,
-  type SignedReleasePolicy,
+  viewGrantDigest,
+  viewGrantMessage,
+  type ViewGrant,
 } from "../../src/wire/protocol.js";
 import {
+  MAX_ENCRYPTED_REQUEST_BYTES,
+  MAX_ENCRYPTED_RESPONSE_BYTES,
   NULLIFIER_SECRET_LEN,
   QOS_ENVELOPE_OVERHEAD,
   X25519_PUBLIC_KEY_LEN,
@@ -36,10 +38,7 @@ import {
   qosDecrypt,
   qosEncryptWith,
 } from "../../src/crypto/qos.js";
-import { computeQosLiveManifestCommitmentPcr } from "../../src/attestation/boot-proof.js";
-import { verifySignedReleasePolicy } from "../../src/attestation/release-policy.js";
-import { createPolicyStore } from "../../src/connection/policy.js";
-import { MAX_ENCRYPTED_REQUEST_BYTES } from "../support/limits.js";
+import { secret } from "../support/p256.js";
 
 const fixturesDir = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -82,7 +81,7 @@ describe("page limit", () => {
     const page = readJson("page-limit.json");
     expect(page.qos_envelope_overhead).toBe(QOS_ENVELOPE_OVERHEAD);
     expect(page.max_encrypted_request_bytes).toBe(MAX_ENCRYPTED_REQUEST_BYTES);
-    expect(page.max_encrypted_response_bytes).toBe(MAX_ENCRYPTED_REQUEST_BYTES);
+    expect(page.max_encrypted_response_bytes).toBe(MAX_ENCRYPTED_RESPONSE_BYTES);
     expect(page.nullifier_secret_len).toBe(NULLIFIER_SECRET_LEN);
     expect(page.x25519_public_key_len).toBe(X25519_PUBLIC_KEY_LEN);
   });
@@ -101,8 +100,19 @@ describe("RFC 8785 / JCS", () => {
     expect(canonicalizeJsonValue({ "\ue000": 1, "𝄞": "\u001b" })).toBe(
       '{"𝄞":"\\u001b","\ue000":1}',
     );
-    expect(isRfc8785('{"x":"\\ud800"}')).toBe(false);
-    expect(isRfc8785('{"\\ud800":1}')).toBe(false);
+    // Each text is what a lenient encoder would emit, so only the surrogate check refuses it.
+    expect(() => parseCanonicalJson('{"x":"\\ud800"}')).toThrowError("InvalidCanonicalJson");
+    expect(() => parseCanonicalJson('{"\\ud800":1}')).toThrowError("InvalidCanonicalJson");
+    expect(isRfc8785('{"x":"\ud834\udd1e"}')).toBe(true);
+  });
+});
+
+describe("canonical hex", () => {
+  it("accepts lowercase only", () => {
+    expect(decodeLowerHex("00ab")).toEqual(Uint8Array.of(0x00, 0xab));
+    for (const bad of ["AB", "aB", "0x", "abc"]) {
+      expect(() => decodeLowerHex(bad), bad).toThrowError("InvalidHex");
+    }
   });
 });
 
@@ -167,12 +177,16 @@ describe("QOS envelope", () => {
   });
 
   it("rejects truncated ciphertext and the wrong receiver key", () => {
+    const positive = readJson("qos-borsh-envelope.json");
     const fixture = readJson("qos-negative.json");
     const envelope = decodeLowerHex(String(fixture.envelope));
     const truncated = decodeLowerHex(String(fixture.truncated_envelope));
     const wrong = decodeLowerHex(String(fixture.wrong_receiver_secret));
+    // The receiver secret `wire/tests/fixtures/mod.rs` sealed the envelope to.
+    const receiver = secret("decryption-service-test-encryption-sk");
+    expect(encodeLowerHex(qosDecrypt(receiver, envelope))).toBe(positive.plaintext);
     expect(() => qosDecrypt(wrong, envelope)).toThrowError(/InvalidEncryptedEnvelope/);
-    expect(() => qosDecrypt(wrong, truncated)).toThrowError(/InvalidEncryptedEnvelope/);
+    expect(() => qosDecrypt(receiver, truncated)).toThrowError(/InvalidEncryptedEnvelope/);
   });
 });
 
@@ -231,134 +245,24 @@ it("matches the Rust encrypted-result digest", () => {
   );
 });
 
-describe("signed release policy", () => {
-  const fixture = readJson("signed-release-policy.json");
-  const authorities = fixture.authorities as PinnedReleaseAuthorities;
-  const network = fixture.network as Network;
-  const nowMs = BigInt(String(fixture.now_ms));
+it("matches the Rust view-grant digest and off-chain message", () => {
+  const { grant, owner_public_key, digest, message } = readJson("digests.json").view_grant as {
+    grant: ViewGrant;
+    owner_public_key: string;
+    digest: string;
+    message: string;
+  };
+  expect(encodeLowerHex(viewGrantDigest(grant))).toBe(digest);
+  expect(encodeLowerHex(viewGrantDigest({ ...grant, signature: "ab".repeat(64) }))).toBe(digest);
+  expect(
+    encodeLowerHex(viewGrantMessage(decodeLowerHex(owner_public_key), decodeLowerHex(digest))),
+  ).toBe(message);
 
-  it("accepts the 1-of-3 signature for its network", () => {
-    expect(() =>
-      verifySignedReleasePolicy(
-        fixture.signed as SignedReleasePolicy,
-        authorities,
-        network,
-        nowMs,
-      ),
-    ).not.toThrow();
-  });
-
-  it("matches the Rust error code for another network", () => {
-    expect(() =>
-      verifySignedReleasePolicy(
-        fixture.signed as SignedReleasePolicy,
-        authorities,
-        fixture.wrong_network_expected as Network,
-        nowMs,
-      ),
-    ).toThrowError(new RegExp(String(fixture.wrong_network)));
-  });
-
-  // Each case runs the same input Rust ran and must reach the same error code.
-  it.each([
-    ["empty_signatures", "empty_signatures_input"],
-    ["duplicate_key_id", "duplicate_key_id_input"],
-    ["unknown_key_id", "unknown_key_id_input"],
-    ["mutated_policy", "mutated_policy_input"],
-    ["wrong_trust_root", "wrong_trust_root_input"],
-    ["empty_pcrs", "empty_pcrs_input"],
-    ["duplicate_pcrs", "duplicate_pcrs_input"],
-    ["too_many_pcrs", "too_many_pcrs_input"],
-  ])("matches the Rust error code for %s", (expected, inputKey) => {
-    expect(() =>
-      verifySignedReleasePolicy(
-        fixture[inputKey] as SignedReleasePolicy,
-        authorities,
-        network,
-        nowMs,
-      ),
-    ).toThrowError(new RegExp(String(fixture[expected])));
-  });
-
-  it("accepts a transition policy with two distinct PCR tuples", () => {
-    expect(() =>
-      verifySignedReleasePolicy(
-        fixture.two_pcrs_signed as SignedReleasePolicy,
-        authorities,
-        network,
-        nowMs,
-      ),
-    ).not.toThrow();
-  });
-
-  it("matches the Rust error code for a revoked epoch", () => {
-    expect(() =>
-      verifySignedReleasePolicy(
-        fixture.signed as SignedReleasePolicy,
-        fixture.revoked_epoch_authorities as PinnedReleaseAuthorities,
-        network,
-        nowMs,
-      ),
-    ).toThrowError(new RegExp(String(fixture.revoked_epoch)));
-  });
-
-  it("matches the Rust error code for a zero threshold", () => {
-    expect(() =>
-      verifySignedReleasePolicy(
-        fixture.signed as SignedReleasePolicy,
-        fixture.zero_threshold_authorities as PinnedReleaseAuthorities,
-        network,
-        nowMs,
-      ),
-    ).toThrowError(new RegExp(String(fixture.zero_threshold)));
-  });
-
-  it("matches the Rust error code for an expired policy", () => {
-    expect(() =>
-      verifySignedReleasePolicy(
-        fixture.signed as SignedReleasePolicy,
-        authorities,
-        network,
-        BigInt(String(fixture.expired_now_ms)),
-      ),
-    ).toThrowError(new RegExp(String(fixture.expired)));
-  });
-});
-
-describe("policy store", () => {
-  it("rejects an unsigned policy before contacting any endpoint", () => {
-    const policyFixture = readJson("signed-release-policy.json");
-    const signed = structuredClone(policyFixture.signed) as SignedReleasePolicy;
-    signed.signatures = [];
-    expect(() =>
-      createPolicyStore({
-        network: "devnet",
-        initialPolicy: signed,
-        releaseAuthorities: policyFixture.authorities as PinnedReleaseAuthorities,
-        mainnetTrust: null,
-        nowMs: () => BigInt(String(policyFixture.now_ms)),
-        transport: {
-          fetch: async () => {
-            throw new Error("unsigned policy must not fetch");
-          },
-        },
-      }),
-    ).toThrow(expect.objectContaining({ code: "ReleasePolicyInvalid" }));
-  });
-});
-
-describe("QOS live manifest PCR commitment", () => {
-  // Derived from qos_nsm `nitro::LIVE_MANIFEST_COMMITMENT_PCR_INDEX` (17),
-  // domain "qos-live-manifest-pcr-commitment-v1", extended from
-  // MANIFEST_COMMITMENT_INITIAL_PCR ([0u8; 48]).
-  it("matches the qos_nsm live-manifest PCR commitment", () => {
-    const manifestDigest = new Uint8Array(32);
-    const ephemeralPublicKey = new Uint8Array(130).fill(0x11);
-    ephemeralPublicKey[0] = 0x04;
-    expect(
-      encodeLowerHex(computeQosLiveManifestCommitmentPcr(manifestDigest, ephemeralPublicKey)),
-    ).toBe(
-      "d19443155765a0795affb170c1e13a2360ea38202a5fa703950261f3d0a0c2321dd0ae2b8d7c9d1798d6898b1e25a94c",
-    );
-  });
+  // The documented construction: H(domain || 0x00 || JCS(grant without signature)), then the label and hex digest.
+  const { signature: _signature, ...unsigned } = grant;
+  const te = new TextEncoder();
+  expect(
+    encodeLowerHex(sha256(te.encode(`SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1\0${canonicalizeJsonValue(unsigned)}`))),
+  ).toBe(digest);
+  expect(message.endsWith(encodeLowerHex(te.encode(`TSPP/decryption-service/view-grant/v1/${digest}`)))).toBe(true);
 });

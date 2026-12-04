@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+The signed release policy is gone. Each network has a pinned `NetworkTrust` (namespace, manifest set, Quorum key) compiled in from `trust/<network>.json`; devnet is pinned and mainnet is not yet, so it fails with `ReleaseNotPinned`. `createDecryptionService` takes `network`, `endpoint`, `apiKey`, and optionally `trust`, `transport`, and `requestTimeoutMs`. The `release`, `policyUrl`, `policyCacheTtlMs`, `policyRefreshCooldownMs`, and `nowMs` options are removed, with `defaultPolicyUrl`, the `DEFAULT_*_POLICY_URL` constants, `DECRYPTION_SERVICE_RELEASES`, and the policy and request wire types.
+
+The Nitro attestation is verified by `verifyWithQosPolicy` from `@turnkey/crypto` against the hash and PCR0-3 of the manifest the pinned set approved; the hand-written CBOR, COSE, and X.509 code and the `cborg` and `@peculiar/x509` dependencies are removed. The App Proof payload must carry `timestampMs`. The body caps are fixed at 10 MiB. Error code `ReleasePolicyInvalid` is now `TrustInvalid`, `DiscoveryUntrusted` no longer occurs, and errors carry no `detail`.
+
 ## 0.2.0-alpha.0
 
 `createDecryptionService` posts `keys` and `decrypt` to `/v1/decryption/operations`. The request names the Quorum key in the signed pin. Each reply carries the Boot Proof of the replica that signed it. The client requires the pinned manifest set to have approved that manifest, then checks the Nitro document, PCR0–3, PCR17, and the App Proof before opening the result. An image upgrade on the same Quorum key, PCRs, and manifest set needs no client release. The Nitro certificate chain check enforces `pathLenConstraint`, refuses an unprocessed critical extension, and requires `serverAuth` when an extended key usage is present.

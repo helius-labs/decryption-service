@@ -54,7 +54,7 @@ fn an_encrypted_result_must_fit_the_response_ceiling() {
         plaintexts: vec![vec![0; MAX_ENCRYPTED_RESPONSE_BYTES as usize / 2]],
     });
     assert_eq!(
-        seal_response(&pair, &request, [0; 32], &response_key, &oversized).unwrap_err(),
+        seal_response(&pair, 0, &request, [0; 32], &response_key, &oversized).unwrap_err(),
         OperationError::Unavailable,
     );
 }

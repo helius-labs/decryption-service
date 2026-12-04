@@ -62,7 +62,7 @@ impl std::str::FromStr for Network {
     }
 }
 
-/// Operation named in the release policy and in the App Proof.
+/// Operation named in the App Proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum OperationKind {
@@ -174,6 +174,9 @@ pub struct OperationProofPayload {
     #[serde(with = "hex")]
     pub result_digest: [u8; SHA256_LEN],
     pub operation: OperationKind,
+    /// The enclave's Boot Proof attestation timestamp.
+    #[serde(rename = "timestampMs", with = "decimal_u64")]
+    pub timestamp_ms: u64,
 }
 
 /// The plaintext of an `EncryptedRequest` to the decryption service.

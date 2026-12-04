@@ -9,245 +9,139 @@ use spr_decryption_wire::constants::{
 use spr_decryption_wire::crypto::verify_p256_message;
 use spr_decryption_wire::encoding::parse_strict_json;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-#[cfg(test)]
-use spr_decryption_wire::policy::policy_signing_digest;
-use spr_decryption_wire::policy::{
-    MainnetTrust, PinnedReleaseAuthorities, ReleasePolicy, SignedReleasePolicy,
-};
 use spr_decryption_wire::protocol::{AppProof, Network};
+use spr_decryption_wire::trust::NetworkTrust;
 
-use super::policy::{DynamicPolicyConfig, PolicyStore};
-use super::transport::Transport;
-use crate::attestation::{
-    approved_manifest_digest, now_ms, verify_boot_proof, BootProof, VerifiedBootBounds,
-};
+use crate::attestation::{is_from_the_future, now_ms, verify_boot_proof, BootProof, VerifiedBoot};
 use crate::ClientError;
 
+const DEVNET_TRUST_JSON: &str = include_str!("../../../sdk/trust/devnet.json");
 const MAINNET_TRUST_JSON: &str = include_str!("../../../sdk/trust/mainnet.json");
-const MAX_VERIFIED_BOOT_CACHE_ENTRIES: usize = 64;
+const MAX_VERIFIED_BOOTS: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct VerifiedBootKey {
-    policy_digest: [u8; SHA256_LEN],
-    ephemeral_key: [u8; QOS_P256_PUBLIC_LEN],
-    boot_digest: [u8; SHA256_LEN],
+/// The trust compiled in for `network`: its namespace, manifest set, and Quorum key.
+/// [`ErrorCode::ReleaseNotPinned`] while the network has none.
+pub fn pinned_trust(network: Network) -> Result<NetworkTrust, ClientError> {
+    let json = match network {
+        Network::Devnet => DEVNET_TRUST_JSON,
+        Network::Mainnet => MAINNET_TRUST_JSON,
+    };
+    parse_pinned_trust(json, network)
 }
 
-struct BootCacheState {
-    entries: HashMap<VerifiedBootKey, VerifiedBootBounds>,
-    order: VecDeque<VerifiedBootKey>,
-}
-
-struct VerifiedBootCache {
-    state: Mutex<BootCacheState>,
-}
-
-impl VerifiedBootCache {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(BootCacheState {
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-            }),
-        }
+fn parse_pinned_trust(json: &str, network: Network) -> Result<NetworkTrust, ClientError> {
+    let trust = parse_strict_json::<Option<NetworkTrust>>(json)?
+        .ok_or(TvcError::new(ErrorCode::ReleaseNotPinned))?;
+    if trust.network != network {
+        return Err(TvcError::new(ErrorCode::NetworkMismatch).into());
     }
+    trust.validate()?;
+    Ok(trust)
+}
 
-    fn is_verified(&self, key: &VerifiedBootKey, now_ms: u64) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get(key)
-            .is_some_and(|bounds| bounds.is_valid_at(now_ms))
-    }
+/// Boot Proofs this session has verified, by [`verified_boot_key`], oldest first.
+///
+/// A proof's verdict depends on its bytes, the App Proof key, the session's trust, and one
+/// clock check: the attestation timestamp is not in the future. A hit repeats that check, so
+/// it answers exactly as verifying again would.
+#[derive(Default)]
+struct VerifiedBoots {
+    entries: HashMap<[u8; SHA256_LEN], VerifiedBoot>,
+    order: VecDeque<[u8; SHA256_LEN]>,
+}
 
-    fn insert(&self, key: VerifiedBootKey, bounds: VerifiedBootBounds) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = state.entries.get_mut(&key) {
-            *existing = bounds;
+impl VerifiedBoots {
+    fn insert(&mut self, key: [u8; SHA256_LEN], verified: VerifiedBoot) {
+        if self.entries.insert(key, verified).is_some() {
             return;
         }
-        if state.entries.len() >= MAX_VERIFIED_BOOT_CACHE_ENTRIES {
-            if let Some(oldest) = state.order.pop_front() {
-                state.entries.remove(&oldest);
+        self.order.push_back(key);
+        if self.order.len() > MAX_VERIFIED_BOOTS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
             }
         }
-        state.order.push_back(key.clone());
-        state.entries.insert(key, bounds);
     }
 }
 
-fn boot_proof_digest(boot: &BootProof) -> [u8; SHA256_LEN] {
+fn verified_boot_key(
+    app_proof_key: &[u8; QOS_P256_PUBLIC_LEN],
+    boot: &BootProof,
+) -> [u8; SHA256_LEN] {
     let mut hasher = Sha256::new();
+    hasher.update(app_proof_key);
+    hasher.update(boot.ephemeral_public_key);
     hasher.update((boot.attestation.len() as u64).to_be_bytes());
     hasher.update(&boot.attestation);
-    hasher.update(boot.ephemeral_public_key);
-    hasher.update((boot.manifest_envelope.len() as u64).to_be_bytes());
     hasher.update(&boot.manifest_envelope);
     hasher.finalize().into()
 }
 
-pub(crate) fn pinned_mainnet_trust() -> Result<Option<MainnetTrust>, TvcError> {
-    parse_strict_json(MAINNET_TRUST_JSON)
-}
-
-pub(crate) struct ConnectConfig {
-    pub(crate) network: Network,
-    pub(crate) endpoint: String,
-    pub(crate) release: Option<SignedReleasePolicy>,
-    pub(crate) authorities: PinnedReleaseAuthorities,
-    pub(crate) dynamic_policy: Option<DynamicPolicyConfig>,
-    /// Test clock. Mainnet always reads the system clock.
-    pub(crate) now_ms: Option<fn() -> u64>,
-}
-
 pub(crate) struct Session {
     endpoint: String,
-    policies: Box<PolicyStore>,
-    boot_cache: VerifiedBootCache,
+    trust: NetworkTrust,
+    now_ms: fn() -> u64,
+    verified_boots: Mutex<VerifiedBoots>,
 }
 
 impl Session {
-    pub(crate) fn connect(config: ConnectConfig) -> Result<Self, ClientError> {
-        let now = if config.network == Network::Mainnet {
-            now_ms
-        } else {
-            config.now_ms.unwrap_or(now_ms)
-        };
-        let mainnet_trust = if config.network == Network::Mainnet {
-            pinned_mainnet_trust()?
-        } else {
-            None
-        };
-        let policies = PolicyStore::new(
-            config.network,
-            config.release,
-            config.authorities,
-            mainnet_trust,
-            config.dynamic_policy,
-            now,
-        )?;
+    pub(crate) fn new(trust: NetworkTrust, endpoint: String) -> Result<Self, ClientError> {
+        trust.validate()?;
         Ok(Self {
-            endpoint: config.endpoint,
-            policies: Box::new(policies),
-            boot_cache: VerifiedBootCache::new(),
+            endpoint,
+            trust,
+            now_ms,
+            verified_boots: Mutex::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, now_ms: fn() -> u64) -> Self {
+        self.now_ms = now_ms;
+        self
     }
 
     pub(crate) fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
+    pub(crate) fn trust(&self) -> &NetworkTrust {
+        &self.trust
+    }
+
     pub(crate) fn now_ms(&self) -> u64 {
-        self.policies.now_ms()
+        (self.now_ms)()
     }
 
-    pub(crate) fn current_policy(
-        &self,
-        transport: &dyn Transport,
-    ) -> Result<ReleasePolicy, ClientError> {
-        Ok(self.policies.current_policy(transport)?.policy)
-    }
-
-    pub(crate) fn require_current(&self) -> Result<SignedReleasePolicy, ClientError> {
-        self.policies
-            .require_current_with_digest()
-            .map(|(signed, _)| signed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seed_verified_boot(
-        &self,
-        policy: &ReleasePolicy,
-        ephemeral_key: [u8; QOS_P256_PUBLIC_LEN],
-        boot: &BootProof,
-    ) {
-        self.boot_cache.insert(
-            VerifiedBootKey {
-                policy_digest: policy_signing_digest(policy).expect("policy digest"),
-                ephemeral_key,
-                boot_digest: boot_proof_digest(boot),
-            },
-            VerifiedBootBounds {
-                attestation_ms: self.now_ms(),
-                root_not_before_ms: 0,
-                root_not_after_ms: u64::MAX,
-            },
-        );
-    }
-
-    pub(crate) fn verify_reply_boot_cached(
+    /// Checks the App Proof signature, then the Boot Proof for the key that made it.
+    pub(crate) fn verify_reply_boot(
         &self,
         proof: &AppProof,
         boot: &BootProof,
-        transport: &dyn Transport,
-    ) -> Result<(), ClientError> {
-        let key = verify_app_signature(proof)?;
-        let (release, policy_digest) = self.policies.require_current_with_digest()?;
-        let boot_digest = boot_proof_digest(boot);
-        let now = self.policies.now_ms();
-        let cache_key = VerifiedBootKey {
-            policy_digest,
-            ephemeral_key: key,
-            boot_digest,
-        };
-        if self.boot_cache.is_verified(&cache_key, now) {
-            return Ok(());
+    ) -> Result<VerifiedBoot, ClientError> {
+        let app_proof_key = verify_app_signature(proof)?;
+        let key = verified_boot_key(&app_proof_key, boot);
+        let now = self.now_ms();
+        let cached = self.verified_boots().entries.get(&key).copied();
+        if let Some(verified) = cached.filter(|boot| !is_from_the_future(boot.attestation_ms, now))
+        {
+            return Ok(verified);
         }
-        match verify_boot_against_policy(&key, boot, &release.policy, now) {
-            Ok(bounds) => {
-                self.boot_cache.insert(cache_key, bounds);
-                Ok(())
-            }
-            Err(error) if is_policy_mismatch_boot_error(&error) => {
-                let Some((updated, updated_digest)) =
-                    self.policies.try_reactive_refresh(transport)?
-                else {
-                    return Err(error);
-                };
-                let updated_key = VerifiedBootKey {
-                    policy_digest: updated_digest,
-                    ephemeral_key: key,
-                    boot_digest,
-                };
-                let refresh_now = self.policies.now_ms();
-                if self.boot_cache.is_verified(&updated_key, refresh_now) {
-                    return Ok(());
-                }
-                let bounds = verify_boot_against_policy(&key, boot, &updated.policy, refresh_now)?;
-                self.boot_cache.insert(updated_key, bounds);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        let verified = verify_boot_proof(&app_proof_key, boot, &self.trust, now)?;
+        self.verified_boots().insert(key, verified);
+        Ok(verified)
     }
-}
 
-pub(crate) fn verify_boot_against_policy(
-    key: &[u8; QOS_P256_PUBLIC_LEN],
-    boot: &BootProof,
-    policy: &ReleasePolicy,
-    now: u64,
-) -> Result<VerifiedBootBounds, ClientError> {
-    let (digest, matched_pcrs) = approved_manifest_digest(&boot.manifest_envelope, policy)?;
-    Ok(verify_boot_proof(key, boot, &digest, &matched_pcrs, now)?)
-}
-
-fn is_policy_mismatch_boot_error(error: &ClientError) -> bool {
-    matches!(
-        error,
-        ClientError::Protocol(TvcError {
-            code: ErrorCode::BootProofUnverified,
-            detail: Some("manifest" | "bindings"),
-        })
-    )
+    fn verified_boots(&self) -> std::sync::MutexGuard<'_, VerifiedBoots> {
+        self.verified_boots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// Checks the App Proof signature over the raw payload bytes and returns the replica key that
 /// made it. `bind_operation_proof` then requires the payload to be canonical.
-pub(crate) fn verify_app_signature(
-    proof: &AppProof,
-) -> Result<[u8; QOS_P256_PUBLIC_LEN], TvcError> {
+fn verify_app_signature(proof: &AppProof) -> Result<[u8; QOS_P256_PUBLIC_LEN], TvcError> {
     if proof.scheme != TVC_APP_PROOF_SCHEME {
         return Err(TvcError::new(ErrorCode::TurnkeyEvidenceInvalid));
     }

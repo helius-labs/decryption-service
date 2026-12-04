@@ -9,31 +9,27 @@ flowchart TB
   CI["GitHub Actions (untrusted builder)<br/>Builds OCI image + SLSA provenance<br/>Zero Turnkey secrets"]
   GHCR["GHCR (public)<br/>Immutable @sha256 image"]
   Ops["Operators (local CLI + Turnkey-hosted operators)<br/>Verify provenance / reproducible hash + ManifestV2<br/>Approve manifest, provision hosted shares, promote"]
-  Auth["Release Authorities (offline / hardware keys)<br/>Sign ReleasePolicy (threshold >= 2)"]
-  CDN["Static Public CDN (S3 + CloudFront)<br/>Serves signed ReleasePolicy JSON<br/>Zero Gatekeeper changes"]
   TVC["Turnkey TVC (one app per network)<br/>Hosts Nitro enclave replicas<br/>Self-serves Boot Proof via /dev/nsm"]
   Edge["Helius Edge Proxy (Gatekeeper)<br/>Authenticates API keys, meters, forwards /v1/decryption/operations"]
-  SDK["Wallet SDK (Rust / TS)<br/>Pins immutable MainnetTrust + bundled fallback<br/>Verifies policy, Boot Proof, App Proof"]
+  SDK["Wallet SDK (Rust / TS)<br/>Pins NetworkTrust (operator set, namespace, Quorum key)<br/>Verifies manifest approvals, Boot Proof, App Proof"]
 
   CI --> GHCR
   GHCR --> TVC
   GHCR -. verified by .-> Ops
   Ops -->|stage / approve / provision / promote| TVC
-  Auth -->|signed ReleasePolicy JSON| CDN
-  CDN --> SDK
   TVC --> Edge
   Edge --> SDK
 ```
 
 Core invariants:
 
-1. **CI is untrusted.** GitHub Actions holds no Turnkey write credentials, operator keys, Quorum shares, or Release Authority keys.
+1. **CI is untrusted.** GitHub Actions holds no Turnkey write credentials, operator keys, or Quorum shares.
 2. **Operators verify locally before approving.** Each operator runs `cargo xtask review` to check provenance, the `ManifestV2` invariants below, and the diff against the live deployment.
 3. **Turnkey-hosted threshold custody.** Operator identities (`tvc operator create --kind hosted`) and Shamir-split Quorum shares (`tvc keys create-quorum-key --threshold T`) live inside Turnkey HSM/enclave custody. Mainnet enforces `manifestSet.threshold >= 2` and `shareSet.threshold >= 2` across distinct Turnkey wallets with Turnkey consensus policies.
-4. **CDN and edge proxy are untrusted for identity.** The static CDN serves public signed `ReleasePolicy` JSON, and the edge proxy relays encrypted operations + Boot Proofs; wallets verify all signatures, PCRs, manifest approvals, and policy bounds offline against `MainnetTrust`.
+4. **The edge proxy is untrusted for identity.** It relays encrypted operations and Boot Proofs; wallets verify the manifest approvals, the Nitro attestation, and the App Proof offline against the `NetworkTrust` compiled into the SDK (`client/sdk/trust/<network>.json`).
 5. **One Turnkey app per network.** Static upstream origins for `devnet` and `mainnet` avoid edge-proxy URL cutovers during routine upgrades.
 
-See [Lifecycle separation](spec.md#lifecycle-separation) for how image builds, enclave upgrades, policy ceremonies, and trust-root rotations are decoupled.
+See [Release tracks](spec.md#release-tracks) for which changes need an SDK release.
 
 ## Single reproducible enclave artifact
 
@@ -49,6 +45,7 @@ See [Lifecycle separation](spec.md#lifecycle-separation) for how image builds, e
 2. Create the hosted threshold Quorum key: `tvc keys create-quorum-key --threshold 2 --operator-ids <op1>,<op2>,<op3>`.
 3. Wire those `existingOperatorIds` into `manifestSetParams` and `shareSetParams` (`threshold: 2`, `enableEgress: false`, `dangerousEnableDebugModeDeployments: false`) in `decryption-service/deploy/<network>/decryption-service-<network>.app.json`, and run `tvc app create --config-file ...`.
 4. Record `appId`, `endpoint`, `securityDomainId`, `quorumKeyId`, `quorumKeyEpoch`, `quorumThreshold`, and `hostedOperators` in `decryption-service/deploy/release.json`.
+5. After the first deployment is approved and live, run `cargo xtask trust <network> --deploy-id <id>` to write `client/sdk/trust/<network>.json`, and release the SDKs. `mainnet.json` is `null` until then, so mainnet clients fail closed with `ReleaseNotPinned`.
 
 ### Invariants enforced by the release commands
 
@@ -58,10 +55,10 @@ See [Lifecycle separation](spec.md#lifecycle-separation) for how image builds, e
 - `debug_mode == false`, `delete == false`, and `manifest.pivot.env.is_empty()`,
 - `manifest.pivot.args` matches the declarative launch args verbatim,
 - the image is a `@sha256:` reference in the configured repository,
-- `manifest.namespace.quorum_key` equals the Quorum public key in the network's `.app.json` (on mainnet also pinned in `MainnetTrust`),
+- `manifest.namespace.quorum_key` equals the Quorum public key in the network's `.app.json`,
 - on mainnet, `manifest.manifest_set.threshold >= 2` and `manifest.share_set.threshold >= 2`.
 
-`stage` and `review` also require the image tag to name the reviewed commit and `manifest.pivot.hash` to equal the `/tvc_app` SHA-256 measured from the published image (SLSA-verified on mainnet, optionally rebuilt with `--reproduce`). `review` requires `manifest.namespace.nonce >= current_live_nonce` and `>= active_policy.minimumManifestNonce`. `promote` and `rollback` require the active signed policy to accept the deployment's namespace, `manifestSet`, Quorum key, nonce, and QOS `PCR0–3`, then verify the live enclave after cutover.
+`stage` and `review` also require the image tag to name the reviewed commit and `manifest.pivot.hash` to equal the `/tvc_app` SHA-256 measured from the published image (SLSA-verified on mainnet, optionally rebuilt with `--reproduce`). `review` requires `manifest.namespace.nonce >= current_live_nonce`. `promote` and `rollback` also require the manifest's namespace, `manifestSet`, and Quorum key to equal the network's `NetworkTrust`, so a deployment that shipped clients would refuse never goes live; `stage` and `review` only warn, because a rotation must stage the new deployment before `trust` can pin it. After cutover they verify the live enclave against `NetworkTrust` and require its manifest hash to be the target's. Both checks are skipped with a note while the network has no trust file.
 
 Neither devnet nor mainnet upgrades open PRs or commit release files. The commands are in [xtask/README.md](../xtask/README.md).
 
@@ -80,35 +77,10 @@ The enclave runs its own `hyper` HTTP/1 server (`decryption-service/src/http/mod
 
 Keep-alive can be turned back on once Turnkey confirms the ingress idle timeout: set the header read timeout above it, since the side that closes idle connections first must be the ingress.
 
-## Dynamic signed release policy
+## Upgrades, recovery and rotation
 
-`MainnetTrust` (`client/sdk/trust/mainnet.json`, compiled into both SDKs) pins the immutable trust root: `securityDomainId`, `quorumPublicKey`, `releaseAuthorities` (with `minimumRevocationEpoch`), and `maximumPolicyLifetimeMs` (at most 30 days, enforced by both verifiers). Each SDK also bundles a verified fallback `SignedReleasePolicy` (`client/sdk/releases/mainnet.json`).
-
-Short-lived signed policies are hosted as public HTTPS JSON on the proving-keys CloudFront distribution (`s3://zolana-proving-keys/decryption-policy/` in `helius-labs/zolana-infra`), requiring zero Gatekeeper or router changes:
-
-- Devnet: `https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/devnet.json`
-- Mainnet: `https://d3gbdb0egjwcw9.cloudfront.net/decryption-policy/mainnet.json`
-
-Served with `Content-Type: application/json`, `ETag`, CORS `*`, `Cross-Origin-Resource-Policy: cross-origin`, `Cache-Control: public, max-age=300` (or `no-cache` for urgent revocations; the CloudFront cache policy has `min_ttl = 0` and follows the origin header), and no API key (SDKs never send `x-api-key` to the policy CDN). See [Client verification](spec.md#client-verification) for exact offline verification, monotonicity, expiry, and reactive refresh rules.
-
-### Threat model
-
-| Threat | Mitigation |
-| --- | --- |
-| Compromised CDN, bucket, or MITM serves forged policy | Rejected offline: requires `>= 2` valid low-S P-256 signatures from pinned `releaseAuthorities` in `MainnetTrust`. |
-| Adversarial CDN or MITM replays an old policy to bypass a `minimumManifestNonce` revocation | Bounded by `maximumPolicyLifetimeMs` (at most 30 days), local monotonicity against bundled/seen policy, and shutting down the revoked Turnkey deployment. |
-| Single compromised Release Authority key | Cannot mint a valid policy alone (`threshold >= 2` distinct keys required). |
-| Compromised CI builder or Turnkey deploy API key | Cannot approve a `ManifestV2`, forward Quorum shares, or sign a `ReleasePolicy`. |
-| Missed policy renewal | Monitoring alerts at `< 14d` and `< 7d`; renewal requires one ceremony (`cargo xtask policy`) and a static JSON upload with zero edge-proxy or SDK release. |
-
-## Zero-downtime QOS runtime upgrade
-
-A QOS runtime upgrade publishes a transition policy with both the old and new `allowedQosIdentityPcrs`, promotes the new deployment, then retires the old PCRs. The steps are in the [operator runbook](../xtask/README.md#zero-downtime-qos-runtime-upgrade).
-
-## Disaster recovery and rotation
-
+- **Enclave or QOS runtime upgrade:** Approve and promote the new deployment. Clients take PCR0–3 from the approved manifest, so a new QOS image needs no client change.
 - **Quorum key restore:** Rehearse provisioning the Turnkey-hosted Quorum key onto a fresh deployment and verify a previously encrypted UTXO still claims and sweeps.
-- **Operator (`manifestSet`) rotation:** Two-step transition — first publish a policy adding the new operator key, approve and promote a manifest with the updated set, then publish a follow-up policy removing the retired key.
-- **Emergency binary revocation:** Replace or shut down the affected Turnkey deployment immediately, then publish a signed policy raising `minimumManifestNonce` above the revoked manifest's nonce.
-- **Emergency authority / epoch revocation:** Bump `minimumRevocationEpoch` in `MainnetTrust` and publish an SDK release to rotate the Release Authority set or invalidate all prior policies.
-- **Quorum key rotation:** Changes derived viewing keys for all addresses; keep the previous enclave service running while recipients sweep existing UTXOs.
+- **Operator (`manifestSet`) rotation:** Needs a new trust file and an SDK release. Old clients refuse the new set and new clients refuse the old one, so cut over the deployment when the new SDKs are out.
+- **Emergency binary revocation:** Shut the affected Turnkey deployment down and do not provision it again. Clients cannot refuse an approved build on their own; a hard cut needs a Quorum key rotation.
+- **Quorum key rotation:** Changes derived viewing keys for all addresses and needs a new trust file; keep the previous enclave service running while recipients sweep existing UTXOs.

@@ -8,7 +8,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use spr_decryption_wire::constants::{MIN_MAINNET_THRESHOLD, SHA256_LEN};
 use spr_decryption_wire::encoding::{decimal_u64, hex as wire_hex};
-use spr_decryption_wire::policy::IdentityPcrs;
 use spr_decryption_wire::protocol::Network;
 
 const DEPLOY_DIR: &str = "decryption-service/deploy";
@@ -20,9 +19,6 @@ pub(crate) const SHORT_SHA_HEX_LEN: usize = 12;
 pub(crate) struct ReleaseConfig {
     pub(crate) image_repository: String,
     pub(crate) qos_version: String,
-    pub(crate) turnkey_trust_root_id: String,
-    pub(crate) qos_identity_pcrs: IdentityPcrs,
-    pub(crate) policy_validity_days: u64,
     pub(crate) networks: Networks,
 }
 
@@ -120,8 +116,8 @@ impl ReleaseContext<'_> {
             .unwrap_or(&self.config.qos_version)
     }
 
-    pub(crate) fn bundled_policy_path(&self) -> PathBuf {
-        Path::new("client/sdk/releases").join(format!("{}.json", self.network))
+    pub(crate) fn trust_path(&self) -> PathBuf {
+        Path::new("client/sdk/trust").join(format!("{}.json", self.network))
     }
 }
 
@@ -136,6 +132,7 @@ pub(crate) fn with_release_context<T>(
         config: &config,
         app,
     };
+    ctx.ensure_separate_from_devnet()?;
     f(&ctx)
 }
 

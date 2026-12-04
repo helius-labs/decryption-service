@@ -1,5 +1,5 @@
-#[path = "policy.rs"]
-mod policy;
+#[path = "cutover.rs"]
+mod cutover;
 
 #[path = "release.rs"]
 mod release;
@@ -10,3 +10,6 @@ mod stage;
 #[cfg(unix)]
 #[path = "tools.rs"]
 mod tools;
+
+#[path = "trust.rs"]
+mod trust;

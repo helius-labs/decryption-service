@@ -8,7 +8,7 @@ The code verifies the recipient and the decryption service before depositing. Th
 
 ## Devnet
 
-Run this example against a deployed enclave with a matching signed SDK release pin.
+Run this example against a deployed enclave that matches the trust the SDK pins for its network.
 
 1. Create or select a funded Turnkey Solana account with no SPR registry record.
 2. Copy [`client.env.example`](client.env.example) to `.env` in this directory.

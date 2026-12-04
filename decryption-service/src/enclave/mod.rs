@@ -35,6 +35,8 @@ pub struct Service {
     pub(crate) quorum: P256Pair,
     pub(crate) master_seed: Zeroizing<[u8; SHA256_LEN]>,
     pub(crate) boot_proof: Option<Arc<RawValue>>,
+    /// The Boot Proof's attestation timestamp, which every App Proof repeats.
+    pub(crate) attestation_timestamp_ms: u64,
     pub(crate) clock: EnclaveClock,
     pub(crate) limits: InFlightLimiter,
 }
@@ -49,6 +51,7 @@ impl Service {
             quorum,
             master_seed,
             boot_proof: None,
+            attestation_timestamp_ms: 0,
             clock: EnclaveClock::System,
             limits: InFlightLimiter::new(ConcurrencyLimits::default()),
         }
@@ -151,6 +154,7 @@ impl Service {
             quorum,
             master_seed,
             boot_proof: Some(Arc::from(boot_proof.json)),
+            attestation_timestamp_ms: boot_proof.attestation_timestamp_ms,
             clock: EnclaveClock::Nsm(clock),
             limits: InFlightLimiter::new(ConcurrencyLimits::default()),
         })

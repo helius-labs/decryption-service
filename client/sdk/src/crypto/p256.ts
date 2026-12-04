@@ -1,5 +1,5 @@
 import { p256 } from "@noble/curves/p256";
-import { sha256 } from "@noble/hashes/sha256";
+import { sha256 } from "@noble/hashes/sha2";
 import {
   RAW_P256_SIGNATURE_LEN,
   SEC1_COMPRESSED_LEN,

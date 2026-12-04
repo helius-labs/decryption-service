@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use anyhow::{ensure, Result};
 use clap::{Args, Parser, Subcommand};
 use spr_decryption_wire::protocol::Network;
@@ -9,7 +7,7 @@ use crate::config::{validate_commit, validate_deploy_id};
 #[derive(Parser)]
 #[command(
     bin_name = "cargo xtask",
-    about = "Operator CLI for Turnkey enclave releases and dynamic signed release policies"
+    about = "Operator CLI for Turnkey enclave releases and the pinned network trust"
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -28,11 +26,8 @@ pub(crate) enum Command {
     Rollback(RollbackArgs),
     /// Lightweight devnet promotion (stage -> approve/provision -> promote -> live verification).
     Devnet(DevnetArgs),
-    /// Dynamic signed release policy ceremony commands (propose, sign, assemble, verify).
-    Policy {
-        #[command(subcommand)]
-        action: PolicyCommand,
-    },
+    /// Write `client/sdk/trust/<network>.json` from a verified deployment manifest and `release.json`.
+    Trust(TrustArgs),
 }
 
 #[derive(Args)]
@@ -69,9 +64,6 @@ pub(crate) struct ReviewArgs {
     /// Rebuild `/tvc_app` locally from `--commit` and require byte-identical SHA-256.
     #[arg(long)]
     pub(crate) reproduce: bool,
-    /// Optional signed policy JSON to check manifest-nonce and PCR compatibility against.
-    #[arg(long)]
-    pub(crate) policy: Option<PathBuf>,
     /// Run `tvc deploy approve` for `--operator-id` after printing the verified diff and confirming.
     #[arg(long)]
     pub(crate) approve: bool,
@@ -93,12 +85,6 @@ pub(crate) struct PromoteArgs {
     /// READY candidate deployment ID to promote to live.
     #[arg(long)]
     pub(crate) deploy_id: String,
-    /// Signed policy JSON that live clients verify against (defaults to `client/sdk/releases/<network>.json`).
-    #[arg(long)]
-    pub(crate) policy: Option<PathBuf>,
-    /// Allow promoting on Day-0 before any signed mainnet policy exists yet.
-    #[arg(long)]
-    pub(crate) allow_bootstrap: bool,
 }
 
 #[derive(Args)]
@@ -108,9 +94,6 @@ pub(crate) struct RollbackArgs {
     /// Previously verified deployment ID to switch live traffic back to.
     #[arg(long)]
     pub(crate) deploy_id: String,
-    /// Signed policy JSON that live clients verify against (defaults to `client/sdk/releases/<network>.json`).
-    #[arg(long)]
-    pub(crate) policy: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -130,104 +113,18 @@ pub(crate) struct DevnetArgs {
     /// Turnkey-hosted operator UUIDs (or names) for approve + provision (repeatable; defaults to quorum threshold from release.json).
     #[arg(long = "operator-id")]
     pub(crate) operator_ids: Vec<String>,
-    /// Optional devnet policy pin JSON for policy compatibility and synthetic round-trip check.
-    #[arg(long)]
-    pub(crate) policy: Option<PathBuf>,
     /// Devnet HTTPS origin for the synthetic PublicKeys + Decrypt check (defaults to `SPR_E2E_ENDPOINT`; needs `SPR_E2E_API_KEY`).
     #[arg(long)]
     pub(crate) endpoint: Option<String>,
 }
 
-#[derive(Subcommand)]
-pub(crate) enum PolicyCommand {
-    /// Propose a canonical ReleasePolicy + signing digest against the live attested enclave.
-    Propose(PolicyProposeArgs),
-    /// Sign a PolicyProposal digest offline with a Release Authority P-256 key.
-    Sign(PolicySignArgs),
-    /// Assemble detached authority signatures into a verified SignedReleasePolicy JSON for CDN upload.
-    Assemble(PolicyAssembleArgs),
-    /// Verify a SignedReleasePolicy JSON offline (and optionally against the live enclave).
-    Verify(PolicyVerifyArgs),
-}
-
 #[derive(Args)]
-pub(crate) struct PolicyProposeArgs {
-    #[arg(long)]
+pub(crate) struct TrustArgs {
+    /// Network whose pin is written.
     pub(crate) network: Network,
-    /// Minimum approved manifest nonce (defaults to previous policy floor or 0).
+    /// Deployment whose manifest becomes the pin.
     #[arg(long)]
-    pub(crate) minimum_manifest_nonce: Option<u32>,
-    /// Revocation epoch (defaults to max of trust floor and previous policy epoch).
-    #[arg(long)]
-    pub(crate) revocation_epoch: Option<u64>,
-    /// Policy validity window in days (must not exceed MainnetTrust maximumPolicyLifetimeMs on mainnet).
-    #[arg(long)]
-    pub(crate) valid_days: Option<u64>,
-    /// Optional JSON file with a second QOS IdentityPcrs tuple for zero-downtime QOS transitions.
-    #[arg(long)]
-    pub(crate) extra_qos_pcrs: Option<PathBuf>,
-    /// Optional previous SignedReleasePolicy JSON to enforce monotonicity against.
-    #[arg(long)]
-    pub(crate) previous_policy: Option<PathBuf>,
-    /// Output path (defaults to `policy-proposal.json`, or `client/sdk/releases/devnet.json` with `--devnet-sign`).
-    #[arg(long)]
-    pub(crate) out: Option<PathBuf>,
-    /// Devnet only: sign the proposal with a one-time devnet authority and write a DevnetReleasePin.
-    #[arg(long)]
-    pub(crate) devnet_sign: bool,
-}
-
-#[derive(Args)]
-pub(crate) struct PolicySignArgs {
-    /// Proposal JSON written by `cargo xtask policy propose`.
-    pub(crate) proposal: PathBuf,
-    /// Authority `keyId` from `releaseAuthorities.keys`.
-    #[arg(long)]
-    pub(crate) key_id: String,
-    /// Name of the environment variable holding the 32-byte hex P-256 private scalar.
-    #[arg(long)]
-    pub(crate) secret_key_env: Option<String>,
-    /// Path to a file containing the 32-byte hex P-256 private scalar.
-    #[arg(long)]
-    pub(crate) secret_key_file: Option<PathBuf>,
-    /// Output path for the detached signature fragment (defaults to `<key-id>.sig.json`).
-    #[arg(long)]
-    pub(crate) out: Option<PathBuf>,
-}
-
-#[derive(Args)]
-pub(crate) struct PolicyAssembleArgs {
-    /// Proposal JSON written by `cargo xtask policy propose`.
-    pub(crate) proposal: PathBuf,
-    /// Detached signature fragment JSON files (one per signing authority).
-    #[arg(required = true)]
-    pub(crate) signatures: Vec<PathBuf>,
-    /// Optional previous SignedReleasePolicy JSON to enforce monotonicity against.
-    #[arg(long)]
-    pub(crate) previous_policy: Option<PathBuf>,
-    /// Also verify that the live enclave's Boot Proof and manifest match the assembled policy.
-    #[arg(long)]
-    pub(crate) verify_live: bool,
-    /// Output path for the CDN-ready SignedReleasePolicy JSON (defaults to `mainnet-policy.json`).
-    #[arg(long)]
-    pub(crate) out: Option<PathBuf>,
-    /// Also archive the assembled policy to `client/sdk/releases/mainnet.json` as the SDK bundled fallback.
-    #[arg(long)]
-    pub(crate) write_bundled_fallback: bool,
-}
-
-#[derive(Args)]
-pub(crate) struct PolicyVerifyArgs {
-    /// SignedReleasePolicy JSON (or DevnetReleasePin for devnet) to verify.
-    pub(crate) policy: PathBuf,
-    #[arg(long)]
-    pub(crate) network: Network,
-    /// Optional previous policy JSON to verify monotonicity against.
-    #[arg(long)]
-    pub(crate) previous_policy: Option<PathBuf>,
-    /// Also verify compatibility against the live enclave's deployment and Boot Proof.
-    #[arg(long)]
-    pub(crate) verify_live: bool,
+    pub(crate) deploy_id: String,
 }
 
 impl Command {
@@ -264,87 +161,15 @@ impl Command {
                     "--yes requires --approve or --provision"
                 );
             }
-            Self::Promote(args) => {
-                validate_deploy_id(&args.deploy_id)?;
-                ensure!(
-                    !(args.allow_bootstrap && args.policy.is_some()),
-                    "--allow-bootstrap cannot be combined with --policy"
-                );
-            }
-            Self::Rollback(args) => {
-                validate_deploy_id(&args.deploy_id)?;
-            }
+            Self::Promote(PromoteArgs { deploy_id, .. })
+            | Self::Rollback(RollbackArgs { deploy_id, .. })
+            | Self::Trust(TrustArgs { deploy_id, .. }) => validate_deploy_id(deploy_id)?,
             Self::Devnet(args) => {
                 validate_commit(&args.commit)?;
                 if let Some(id) = &args.deploy_id {
                     validate_deploy_id(id)?;
                 }
             }
-            Self::Policy { action } => match action {
-                PolicyCommand::Propose(args) => {
-                    ensure!(
-                        !args.devnet_sign || args.network == Network::Devnet,
-                        "--devnet-sign is only allowed on devnet"
-                    );
-                    if let Some(days) = args.valid_days {
-                        ensure!(days > 0, "--valid-days must be positive");
-                    }
-                }
-                PolicyCommand::Sign(args) => {
-                    ensure!(
-                        !args.key_id.trim().is_empty()
-                            && !args.key_id.contains(['/', '\\'])
-                            && !args.key_id.contains(".."),
-                        "--key-id must be a non-empty identifier without path separators"
-                    );
-                    ensure!(
-                        args.secret_key_env.is_some() ^ args.secret_key_file.is_some(),
-                        "specify exactly one of --secret-key-env or --secret-key-file"
-                    );
-                }
-                PolicyCommand::Assemble(_) | PolicyCommand::Verify(_) => {}
-            },
-        }
-        Ok(())
-    }
-
-    pub(crate) fn absolutize_paths(&mut self) -> Result<()> {
-        let abs = |path: &mut Option<PathBuf>| -> Result<()> {
-            if let Some(value) = path.take() {
-                *path = Some(std::path::absolute(value)?);
-            }
-            Ok(())
-        };
-        match self {
-            Self::Stage(_) => {}
-            Self::Review(args) => abs(&mut args.policy)?,
-            Self::Promote(args) => abs(&mut args.policy)?,
-            Self::Rollback(args) => abs(&mut args.policy)?,
-            Self::Devnet(args) => abs(&mut args.policy)?,
-            Self::Policy { action } => match action {
-                PolicyCommand::Propose(args) => {
-                    abs(&mut args.extra_qos_pcrs)?;
-                    abs(&mut args.previous_policy)?;
-                    abs(&mut args.out)?;
-                }
-                PolicyCommand::Sign(args) => {
-                    args.proposal = std::path::absolute(&args.proposal)?;
-                    abs(&mut args.secret_key_file)?;
-                    abs(&mut args.out)?;
-                }
-                PolicyCommand::Assemble(args) => {
-                    args.proposal = std::path::absolute(&args.proposal)?;
-                    for sig in &mut args.signatures {
-                        *sig = std::path::absolute(&*sig)?;
-                    }
-                    abs(&mut args.previous_policy)?;
-                    abs(&mut args.out)?;
-                }
-                PolicyCommand::Verify(args) => {
-                    args.policy = std::path::absolute(&args.policy)?;
-                    abs(&mut args.previous_policy)?;
-                }
-            },
         }
         Ok(())
     }

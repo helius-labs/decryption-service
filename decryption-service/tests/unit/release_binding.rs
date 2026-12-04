@@ -21,9 +21,12 @@ fn a_request_is_bound_to_the_quorum_key() {
         |r| r.quorum_key_id.push('x'),
         |r| r.quorum_key_epoch = 2,
     ];
+    let digest = service_request_digest(&base).unwrap();
     for edit in edits {
         let mut request = base.clone();
         edit(&mut request);
+        // The digest a signer approves covers the field too.
+        assert_ne!(service_request_digest(&request).unwrap(), digest);
         refused(&service, &request);
     }
 

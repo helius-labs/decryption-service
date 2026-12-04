@@ -1,9 +1,6 @@
 import { concatBytes } from "@noble/hashes/utils";
 
-import {
-  DEFAULT_REQUEST_TIMEOUT_MS,
-  MAX_SAFE_INTEGER_BIGINT,
-} from "../wire/constants.js";
+import { DEFAULT_REQUEST_TIMEOUT_MS } from "../wire/constants.js";
 import { DecryptionServiceError, DecryptionServiceHttpError } from "../wire/error.js";
 
 /** Fetch implementation used for enclave HTTP requests. */
@@ -65,7 +62,7 @@ export function endpointUrl(endpoint: URL, path: string): URL {
  * amount of data. TVC responses are canonical JSON, so malformed UTF-8 is a
  * protocol error rather than text that may be repaired with U+FFFD.
  */
-export async function readBoundedText(response: Response, maxBytes: bigint, signal?: AbortSignal): Promise<string> {
+export async function readBoundedText(response: Response, maxBytes: number, signal?: AbortSignal): Promise<string> {
   const body = await readBoundedBytes(response, maxBytes, signal);
   try {
     return td.decode(body);
@@ -77,14 +74,10 @@ export async function readBoundedText(response: Response, maxBytes: bigint, sign
 /** Reads an untrusted response body as bytes, refusing more than `maxBytes`. */
 async function readBoundedBytes(
   response: Response,
-  maxBytes: bigint,
+  limit: number,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
   signal?.throwIfAborted();
-  if (maxBytes <= 0n || maxBytes > MAX_SAFE_INTEGER_BIGINT) {
-    throw new DecryptionServiceError("ResponseTooLarge");
-  }
-  const limit = Number(maxBytes);
   if (!response.body) {
     const body = new Uint8Array(await awaitWithSignal(response.arrayBuffer(), signal));
     if (body.length > limit) throw new DecryptionServiceError("ResponseTooLarge");

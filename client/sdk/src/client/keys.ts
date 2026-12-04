@@ -12,7 +12,7 @@ import {
 import type { Bytes31, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { TransactionKeyRequest } from "@heliuslabs/spr/transaction";
 import { hkdf } from "@noble/hashes/hkdf";
-import { sha256 } from "@noble/hashes/sha256";
+import { sha256 } from "@noble/hashes/sha2";
 
 import { awaitWithSignal } from "../connection/http.js";
 import { SHA256_LEN } from "../wire/constants.js";
@@ -55,7 +55,6 @@ export async function batched<TItem, TAnswer>(
       await send(batch.slice(middle));
       return;
     }
-    if (answer.length !== batch.length) throw new Error("BatchMismatch");
     answers.push(...answer);
   };
   if (items.length > 0) await send(items);

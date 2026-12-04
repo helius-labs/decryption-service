@@ -6,7 +6,7 @@ import { generateKeyPairSigner, type KeyPairSigner } from "@solana/kit";
 import {
   createDecryptionService,
   type DecryptionService,
-  type DecryptionServiceConfig,
+  type NetworkTrust,
 } from "@heliuslabs/spr-decryption-service";
 
 function required(name: string): string {
@@ -24,13 +24,12 @@ export function hostedService(): DecryptionService {
     console.error("Set HELIUS_API_KEY or API_KEY");
     process.exit(1);
   }
+  const trustPath = process.env["SPR_E2E_TRUST"];
   return createDecryptionService({
     network: "devnet",
     endpoint: new URL(required("SPR_E2E_ENDPOINT")),
     apiKey,
-    release: JSON.parse(readFileSync(required("SPR_E2E_RELEASE_PIN"), "utf8")) as NonNullable<
-      DecryptionServiceConfig["release"]
-    >,
+    ...(trustPath ? { trust: JSON.parse(readFileSync(trustPath, "utf8")) as NetworkTrust } : {}),
   });
 }
 

@@ -1,14 +1,14 @@
 # Decryption wire v1
 
-`spr-decryption-wire` holds the wire structs, codecs, digests, QOS envelope
-helpers, and release-policy verification shared by the enclave, the Rust
+`spr-decryption-wire` holds the wire structs, codecs, digests, QOS frame
+sizing, and the `NetworkTrust` pin shared by the enclave, the Rust
 client, and `xtask`. Types, routes, checks, and limits are in the
 [spec](../docs/spec.md#service-specification). This file covers the byte-level
 details the spec leaves to the crate.
 
 ## Encoding
 
-The general JSON rules are in the [spec](../docs/spec.md#types). P-256 public
+The general JSON rules are in the [spec](../docs/spec.md#encoding). P-256 public
 keys are 65-byte uncompressed SEC1 points. P-256 signatures are 64-byte raw
 low-S `r || s`. A viewing public key is `0x04 || u`, with a canonical 32-byte
 little-endian X25519 coordinate `u`.
@@ -20,7 +20,6 @@ little-endian X25519 coordinate `u`.
 | `SPR_DECRYPTION_SERVICE_REQUEST_V1` | `JCS(request)` with `operation.signature` omitted |
 | `SPR_DECRYPTION_SERVICE_RESULT_V1` | Encrypted result bytes |
 | `SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1` | `JCS(grant)` with `signature` omitted |
-| `SPR_DECRYPTION_SERVICE_RELEASE_POLICY_V1` | `JCS(policy)` |
 
 ## QOS request and reply envelopes
 
@@ -45,13 +44,13 @@ key. The reply receiver is the client's one-time response key.
 `Decrypt` and `ViewGrant` signatures are 64-byte Ed25519 signatures over a
 Solana off-chain message v0, format 0, with one signer. The application domains
 and payload strings are in the
-[spec](../docs/spec.md#post-v1decryptionoperations). The App Proof signature is
+[spec](../docs/spec.md#types). The App Proof signature is
 P-256/SHA-256 over the exact UTF-8 bytes of `proof_payload`.
 
 ## SPR UTXO cipher
 
-The derivation table and key schedule are in the
-[spec](../docs/spec.md#key-derivation-and-utxo-cipher). The cipher matches the
+The derivation table and key schedule are in the spec under
+[Key derivation](../docs/spec.md#key-derivation) and [UTXO cipher](../docs/spec.md#utxo-cipher). The cipher matches the
 [pinned SPR implementation](https://github.com/helius-labs/zolana/blob/c5297afa13e8bfb6edadf6408304ef3fc2f8c676/sdk-libs/keypair/src/encryption.rs).
 
 ## Fixtures

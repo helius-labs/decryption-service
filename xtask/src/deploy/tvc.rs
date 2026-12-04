@@ -75,22 +75,11 @@ pub(crate) fn expected_pivot_args(release: &ReleaseContext<'_>, release_id: &str
     .into()
 }
 
-/// Checks `candidate_nonce >= live_nonce` and `candidate_nonce >= policy_min_nonce`.
-pub(crate) fn check_candidate_nonce(
-    candidate_nonce: u32,
-    live_nonce: Option<u32>,
-    policy_min_nonce: Option<u64>,
-) -> Result<()> {
+pub(crate) fn check_candidate_nonce(candidate_nonce: u32, live_nonce: Option<u32>) -> Result<()> {
     if let Some(live) = live_nonce {
         ensure!(
             candidate_nonce >= live,
             "candidate manifest nonce {candidate_nonce} is below current live nonce {live}"
-        );
-    }
-    if let Some(floor) = policy_min_nonce {
-        ensure!(
-            u64::from(candidate_nonce) >= floor,
-            "candidate manifest nonce {candidate_nonce} is below active policy minimumManifestNonce {floor}"
         );
     }
     Ok(())

@@ -48,13 +48,16 @@ pub fn encrypted_request_http_len(
         .ok_or_else(|| TvcError::new(ErrorCode::RequestTooLarge))
 }
 
-/// Largest canonical inner JSON whose encrypted HTTP body fits in the cap.
+/// Largest canonical inner JSON whose encrypted HTTP body can fit in the cap.
+///
+/// Uses the shortest possible wrapper, so it never rejects a request whose body fits; the
+/// HTTP body limit is the exact bound.
 pub fn max_inner_len() -> Result<usize, TvcError> {
     static LEN: OnceLock<usize> = OnceLock::new();
     if let Some(len) = LEN.get() {
         return Ok(*len);
     }
-    let wrapper = encrypted_request_http_len(0, "", u64::MAX)?;
+    let wrapper = encrypted_request_http_len(0, "", 0)?;
     let cap = usize::try_from(MAX_ENCRYPTED_REQUEST_BYTES).expect("the body cap fits in usize");
     let len = cap.saturating_sub(wrapper) / 2;
     Ok(*LEN.get_or_init(|| len))
@@ -356,6 +359,8 @@ pub fn write_operation_proof_payload_jcs(
     write_lower_hex_to(out, &payload.request_id)?;
     write_raw(out, br#"","result_digest":""#)?;
     write_lower_hex_to(out, &payload.result_digest)?;
+    write_raw(out, br#"","timestampMs":""#)?;
+    write_decimal_u64_to(out, payload.timestamp_ms)?;
     write_raw(out, br#"","type":"#)?;
     write_json_str_to(out, &payload.r#type)?;
     write_raw(out, br#","version":"#)?;

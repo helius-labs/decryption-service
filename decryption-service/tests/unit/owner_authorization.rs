@@ -131,11 +131,22 @@ fn only_an_address_a_key_can_sign_for_has_service_keys() {
         .find(|bytes| ed25519_dalek::VerifyingKey::from_bytes(bytes).is_err())
         .expect("an off-curve address");
     // The identity point, of order one.
-    let mut small_order = [0u8; 32];
-    small_order[0] = 1;
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    // The point (0, -1), of order two: y = p - 1.
+    let mut order_two = [0xff; 32];
+    order_two[0] = 0xec;
+    order_two[31] = 0x7f;
+    // A point with y = 0, of order four.
+    let order_four = [0u8; 32];
+    for small_order in [identity, order_two, order_four] {
+        assert!(ed25519_dalek::VerifyingKey::from_bytes(&small_order).is_ok());
+    }
     for address in [
         bs58::encode(off_curve).into_string(),
-        bs58::encode(small_order).into_string(),
+        bs58::encode(identity).into_string(),
+        bs58::encode(order_two).into_string(),
+        bs58::encode(order_four).into_string(),
         "not base58!".to_owned(),
     ] {
         for operation in [

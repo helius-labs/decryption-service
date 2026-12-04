@@ -6,12 +6,9 @@ use spr_decryption_wire::error::{ErrorCode, TvcError};
 use crate::ClientError;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-/// The policy document is at most 64 KiB on a static CDN; a slow fetch falls back to the cached policy.
-const POLICY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// HTTP transport to the enclave and policy CDN. Mobile callers may supply their own.
+/// HTTP transport to the service. Mobile callers may supply their own.
 pub trait Transport {
-    fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError>;
     fn post(&self, url: &str, body: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError>;
     fn post_with_api_key(
         &self,
@@ -61,24 +58,11 @@ impl ReqwestTransport {
         read(
             request.send().map_err(|_| ClientError::Transport)?,
             max_bytes,
-            ErrorCode::TurnkeyEvidenceInvalid,
         )
     }
 }
 
 impl Transport for ReqwestTransport {
-    fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
-        read(
-            self.client
-                .get(url)
-                .timeout(POLICY_FETCH_TIMEOUT)
-                .send()
-                .map_err(|_| ClientError::Transport)?,
-            max_bytes,
-            ErrorCode::DiscoveryUntrusted,
-        )
-    }
-
     fn post(&self, url: &str, body: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
         self.send(url, body, None, max_bytes)
     }
@@ -94,11 +78,7 @@ impl Transport for ReqwestTransport {
     }
 }
 
-fn read(
-    response: reqwest::blocking::Response,
-    max_bytes: usize,
-    failure: ErrorCode,
-) -> Result<Vec<u8>, ClientError> {
+fn read(response: reqwest::blocking::Response, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
     if !response.status().is_success() {
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let retry_after_secs = parse_retry_after_secs(response.headers());
@@ -107,7 +87,7 @@ fn read(
         if response.status().is_server_error() {
             return Err(ClientError::Transport);
         }
-        return Err(TvcError::new(failure).into());
+        return Err(TvcError::new(ErrorCode::TurnkeyEvidenceInvalid).into());
     }
     let mut bytes = Vec::new();
     response

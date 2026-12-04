@@ -1,14 +1,6 @@
 {
   "imageRepository": "ghcr.io/helius-labs/decryption-service",
   "qosVersion": "0.12.1",
-  "turnkeyTrustRootId": "aws-nitro-root-g1",
-  "qosIdentityPcrs": {
-    "0": "a16c37b49023089be139b667cf87a32c796a9ccacacf9f0c87bf1a2f58546f2b46218ee6c0a17885f8a7d1b8cccff078",
-    "1": "a16c37b49023089be139b667cf87a32c796a9ccacacf9f0c87bf1a2f58546f2b46218ee6c0a17885f8a7d1b8cccff078",
-    "2": "21b9efbc184807662e966d34f390821309eeac6802309798826296bf3e8bec7c10edb30948c90ba67310f7b964fc500a",
-    "3": "321c3cd57bd9dc5549f349c315b93167fca1adbaf19fbb9c548101bae757970fe269e530ba684826e2f5fb043319a20f"
-  },
-  "policyValidityDays": 365,
   "networks": {
     "devnet": {
       "appId": "c138b8e2-fc69-4f58-901e-bbed3ac17463",

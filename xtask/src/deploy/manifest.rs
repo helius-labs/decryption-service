@@ -1,23 +1,15 @@
-use std::thread;
-use std::time::{Duration, Instant};
-
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use qos_core::protocol::services::boot::manifest::{canonical_json_hash, ManifestV2};
 use qos_p256::P256Public;
 use serde::Deserialize;
-use spr_decryption_client::operator::{verify_live_replica, LiveReplicaCheck};
-use spr_decryption_client::ReqwestTransport;
 use spr_decryption_wire::constants::MIN_MAINNET_THRESHOLD;
-use spr_decryption_wire::encoding::{decode_lower_hex_array, encode_lower_hex};
-use spr_decryption_wire::policy::{
-    MainnetTrust, ManifestSetMember, ManifestSetPolicy, SignedReleasePolicy,
-};
+use spr_decryption_wire::encoding::encode_lower_hex;
 use spr_decryption_wire::protocol::Network;
+use spr_decryption_wire::trust::{ManifestSet, ManifestSetMember};
 
-use super::tvc::{expected_pivot_args, Descriptor, POLL_INTERVAL};
-use crate::config::{app_config, lower_hex, read_json, ReleaseContext, SHA256_HEX_LEN};
-use crate::policy::load_mainnet_trust_file;
+use super::tvc::{expected_pivot_args, Descriptor};
+use crate::config::{app_config, lower_hex, ReleaseContext, SHA256_HEX_LEN};
 use crate::tools::Credentials;
 
 #[derive(Deserialize)]
@@ -51,7 +43,7 @@ pub(crate) struct Approved {
     pub(crate) executable_digest: String,
     pub(crate) quorum_public_key: Vec<u8>,
     pub(crate) namespace: String,
-    pub(crate) manifest_set: ManifestSetPolicy,
+    pub(crate) manifest_set: ManifestSet,
     pub(crate) manifest_nonce: u32,
     pub(crate) share_set_threshold: u32,
     pub(crate) qos_version: String,
@@ -146,7 +138,7 @@ impl TurnkeyDeployment {
     }
 
     /// Verification of an existing Turnkey deployment against declarative app config without
-    /// rebuilding a Docker descriptor (used by `promote`, `rollback`, and `policy propose`).
+    /// rebuilding a Docker descriptor (used by `promote`, `rollback`, and `trust`).
     pub(crate) fn approve_live(
         &self,
         release: &ReleaseContext<'_>,
@@ -224,7 +216,7 @@ impl TurnkeyDeployment {
             executable_digest: encode_lower_hex(&manifest.pivot.hash),
             quorum_public_key: quorum_public_key.to_vec(),
             namespace: manifest.namespace.name.clone(),
-            manifest_set: ManifestSetPolicy {
+            manifest_set: ManifestSet {
                 threshold: manifest.manifest_set.threshold,
                 members: manifest
                     .manifest_set
@@ -281,38 +273,18 @@ fn extract_release_id(args: &[String]) -> Option<String> {
 }
 
 impl ReleaseContext<'_> {
-    pub(crate) fn mainnet_trust(&self) -> Result<Option<MainnetTrust>> {
-        (self.network == Network::Mainnet)
-            .then(|| self.production_trust())
-            .transpose()
-    }
-
-    pub(crate) fn production_trust(&self) -> Result<MainnetTrust> {
-        let trust = load_mainnet_trust_file()?;
-        let mainnet = app_config(Network::Mainnet)?;
-        let devnet = &self.config.networks.devnet;
-        let devnet_key = app_config(Network::Devnet)?.quorum_public_key;
-        ensure!(
-            trust.security_domain_id == self.app.security_domain_id
-                && trust.quorum_public_key == mainnet.quorum_public_key,
-            "mainnet app must match the independently pinned Quorum key and security domain"
-        );
-        ensure!(
-            devnet.app_id != self.app.app_id
-                && devnet.security_domain_id != trust.security_domain_id
-                && devnet_key != trust.quorum_public_key,
-            "mainnet and devnet require separate apps, domains, and Quorum keys"
-        );
-        if let Some(previous) =
-            read_json::<Option<SignedReleasePolicy>>(&self.bundled_policy_path())?
-        {
+    pub(crate) fn ensure_separate_from_devnet(&self) -> Result<()> {
+        if self.network == Network::Mainnet {
+            let devnet = &self.config.networks.devnet;
             ensure!(
-                previous.policy.security_domain_id == trust.security_domain_id
-                    && previous.policy.quorum_public_key == trust.quorum_public_key,
-                "changing the pinned Quorum domain requires recipient migration"
+                devnet.app_id != self.app.app_id
+                    && devnet.security_domain_id != self.app.security_domain_id
+                    && app_config(Network::Devnet)?.quorum_public_key
+                        != app_config(Network::Mainnet)?.quorum_public_key,
+                "mainnet and devnet require separate apps, domains, and Quorum keys"
             );
         }
-        Ok(trust)
+        Ok(())
     }
 
     pub(crate) fn quorum_public_key(&self) -> Result<Vec<u8>> {
@@ -330,36 +302,5 @@ impl ReleaseContext<'_> {
         let deployment: TurnkeyDeployment = credentials.get_tvc_deployment(deploy_id)?;
         let quorum_key = self.quorum_public_key()?;
         deployment.approve_live(self, deploy_id, &credentials.organization_id, &quorum_key)
-    }
-
-    pub(crate) fn verify_live_attestation(&self, approved: &Approved) -> Result<()> {
-        let transport = ReqwestTransport::new().context("build live attestation HTTP client")?;
-        let check = LiveReplicaCheck {
-            endpoint: &self.app.endpoint,
-            quorum_key_id: &self.app.quorum_key_id,
-            quorum_key_epoch: self.app.quorum_key_epoch,
-            quorum_public_key: &approved.quorum_public_key,
-            manifest_digest: decode_lower_hex_array(&approved.manifest_digest)?,
-            executable_digest: decode_lower_hex_array(&approved.executable_digest)?,
-            qos_identity_pcrs: self.config.qos_identity_pcrs,
-            turnkey_trust_root_id: &self.config.turnkey_trust_root_id,
-        };
-        verify_live_replica(&check, &transport).context("live attestation did not verify")?;
-        println!(
-            "verified live manifest {} at {}",
-            approved.manifest_digest, self.app.endpoint
-        );
-        Ok(())
-    }
-
-    pub(super) fn verify_live_cutover(&self, approved: &Approved) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match self.verify_live_attestation(approved) {
-                Ok(()) => return Ok(()),
-                Err(err) if Instant::now() >= deadline => return Err(err),
-                Err(_) => thread::sleep(POLL_INTERVAL),
-            }
-        }
     }
 }

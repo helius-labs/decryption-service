@@ -1,4 +1,5 @@
-//! Live hosted operations end-to-end test, ignored without SPR_E2E_* env vars (INV-13, INV-18, INV-28).
+//! Live hosted devnet operations end-to-end test, ignored without `SPR_E2E_ENDPOINT` and an API
+//! key (INV-05, INV-13, INV-18). The endpoint is verified against the compiled-in devnet trust.
 
 use std::sync::Mutex;
 
@@ -6,12 +7,11 @@ use ed25519_dalek::Signer;
 use qos_p256::encrypt::P256EncryptPair;
 use serde::Deserialize;
 use spr_decryption_wire::encoding::parse_strict_json;
-use spr_decryption_wire::policy::{PinnedReleaseAuthorities, SignedReleasePolicy};
-use spr_decryption_wire::protocol::{DecryptLabel, EncryptedResponse};
+use spr_decryption_wire::protocol::{DecryptLabel, EncryptedResponse, Network};
 use spr_keypair::{random_salt, ShieldedAddress, ViewingKey};
 
 use spr_decryption_client::{
-    ClientError, OperationsClient, OperationsConfig, OwnerSigner, ReqwestTransport, Transport, Utxo,
+    ClientError, OperationsClient, OwnerSigner, ReqwestTransport, Transport, Utxo,
 };
 
 struct Key(ed25519_dalek::SigningKey);
@@ -83,10 +83,6 @@ impl<T> Tape<T> {
 }
 
 impl<T: Transport> Transport for &Tape<T> {
-    fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
-        self.inner.get(url, max_bytes)
-    }
-
     fn post(&self, url: &str, body: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
         let response = self.inner.post(url, body, max_bytes)?;
         self.record(url, body, &response);
@@ -106,13 +102,6 @@ impl<T: Transport> Transport for &Tape<T> {
         self.record(url, body, &response);
         Ok(response)
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Pin {
-    release_policy: SignedReleasePolicy,
-    release_authorities: PinnedReleaseAuthorities,
 }
 
 #[derive(Deserialize)]
@@ -144,25 +133,15 @@ fn replay<T: Transport>(tape: &Tape<T>, post: &Post, api_key: &str) {
 }
 
 #[test]
-#[ignore = "needs SPR_E2E_ENDPOINT, an API key, and SPR_E2E_RELEASE_PIN"]
+#[ignore = "needs SPR_E2E_ENDPOINT and an API key"]
 fn operations_open_one_utxo() {
     let endpoint = std::env::var("SPR_E2E_ENDPOINT").expect("SPR_E2E_ENDPOINT");
     let api_key = std::env::var("HELIUS_API_KEY")
         .or_else(|_| std::env::var("API_KEY"))
         .expect("HELIUS_API_KEY or API_KEY");
-    let pin_path = std::env::var("SPR_E2E_RELEASE_PIN").expect("SPR_E2E_RELEASE_PIN");
-    let pin: Pin =
-        parse_strict_json(&std::fs::read_to_string(pin_path).expect("pin file")).expect("pin");
-    let network = pin.release_policy.policy.network;
     let tape = Tape::new(ReqwestTransport::new().expect("client"));
-    let client = OperationsClient::connect(
-        network,
-        OperationsConfig::new(endpoint, api_key.clone()),
-        pin.release_policy,
-        pin.release_authorities,
-        &tape,
-    )
-    .expect("session");
+    let client = OperationsClient::connect(Network::Devnet, endpoint, api_key.clone(), &tape)
+        .expect("devnet trust");
     let owner = Key::from_seed(7);
     let other = Key::from_seed(8);
     let mut keys = client.keys(&owner).expect("keys");

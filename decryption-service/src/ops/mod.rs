@@ -68,6 +68,7 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Operatio
     };
     seal_response(
         &service.ephemeral,
+        service.attestation_timestamp_ms,
         &request,
         request_digest,
         &response_key,

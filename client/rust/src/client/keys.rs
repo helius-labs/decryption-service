@@ -6,12 +6,12 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use spr_decryption_wire::constants::SHA256_LEN;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-use spr_decryption_wire::policy::ReleasePolicy;
 use spr_decryption_wire::protocol::{
     accept_view_grant_window, view_grant_digest, view_grant_message, DecryptItem, DecryptLabel,
     DecryptedOutputs, KdfMode, Network, ViewGrant, ADDRESS_LEN, ED25519_SIGNATURE_LEN,
     NULLIFIER_SECRET_LEN, X25519_PUBLIC_KEY_LEN,
 };
+use spr_decryption_wire::trust::NetworkTrust;
 use spr_keypair::ShieldedAddress;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -78,10 +78,6 @@ impl ServiceKeys<'_> {
             })
             .collect();
         let mut outputs = self.open(&items)?;
-        if outputs.plaintexts.len() != items.len() {
-            outputs.nullifier_secret.zeroize();
-            return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
-        }
         self.store_secret(outputs.nullifier_secret);
         Ok(std::mem::take(&mut outputs.plaintexts))
     }
@@ -111,11 +107,14 @@ impl ServiceKeys<'_> {
     }
 
     fn open(&self, items: &[DecryptItem]) -> Result<DecryptedOutputs, ClientError> {
-        if items.len() < 2 {
-            return decrypt_items_with(self.client, self.signer, items, self.grant);
-        }
         match decrypt_items_with(self.client, self.signer, items, self.grant) {
-            Err(ClientError::Protocol(error)) if error.code == ErrorCode::RequestTooLarge => {
+            Ok(mut outputs) if outputs.plaintexts.len() != items.len() => {
+                outputs.nullifier_secret.zeroize();
+                Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into())
+            }
+            Err(ClientError::Protocol(error))
+                if items.len() >= 2 && error.code == ErrorCode::RequestTooLarge =>
+            {
                 let middle = items.len() / 2;
                 let mut left = self.open(&items[..middle])?;
                 let mut right = self.open(&items[middle..])?;
@@ -170,16 +169,16 @@ impl SignViewGrant<'_> {
 pub(super) fn grant_owner(
     grantee: &dyn OwnerSigner,
     grant: &ViewGrant,
-    policy: &ReleasePolicy,
+    trust: &NetworkTrust,
     now_ms: u64,
 ) -> Result<[u8; ADDRESS_LEN], ClientError> {
     let grantee_key = address_bytes(&grant.grantee)?;
     let owner = address_bytes(&grant.owner)?;
     if grantee_key != grantee.pubkey()
         || owner == grantee_key
-        || grant.network != policy.network
-        || grant.quorum_key_id != policy.quorum_key_id
-        || grant.quorum_key_epoch != policy.quorum_key_epoch
+        || grant.network != trust.network
+        || grant.quorum_key_id != trust.quorum_key_id
+        || grant.quorum_key_epoch != trust.quorum_key_epoch
     {
         return Err(TvcError::new(ErrorCode::InvalidSignature).into());
     }

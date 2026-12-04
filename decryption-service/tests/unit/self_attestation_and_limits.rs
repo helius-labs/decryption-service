@@ -1,9 +1,10 @@
-//! Enclave self-attested Boot Proof, NSM-anchored clock, and concurrency-limit tests.
+//! Enclave self-attested Boot Proof, NSM-anchored clock, and concurrency-limit tests (INV-23, INV-24, INV-25).
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
@@ -25,6 +26,7 @@ use spr_decryption_wire::protocol::{
 
 use crate::enclave::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS};
 use crate::enclave::Service;
+use crate::http::handle_request;
 use crate::http::limits::{ConcurrencyLimits, PROJECT_ID_HEADER};
 use crate::tests::testing;
 
@@ -69,7 +71,7 @@ fn base58(key: &SigningKey) -> String {
     bs58::encode(key.verifying_key().to_bytes()).into_string()
 }
 
-fn public_keys_body(service: &Service, response_secret: &[u8; 32]) -> String {
+pub(super) fn public_keys_body(service: &Service, response_secret: &[u8; 32]) -> String {
     let owner = SigningKey::from_bytes(&[7; 32]);
     let request = ServiceRequest {
         version: API_VERSION,
@@ -92,6 +94,17 @@ fn public_keys_body(service: &Service, response_secret: &[u8; 32]) -> String {
 fn decrypt_body(
     service: &Service,
     signer: &SigningKey,
+    grant: Option<ViewGrant>,
+    response_secret: &[u8; 32],
+) -> String {
+    decrypt_body_signed_by(service, signer, signer, grant, response_secret)
+}
+
+/// A `Decrypt` naming `signer` that carries a signature made by `key`.
+fn decrypt_body_signed_by(
+    service: &Service,
+    signer: &SigningKey,
+    key: &SigningKey,
     grant: Option<ViewGrant>,
     response_secret: &[u8; 32],
 ) -> String {
@@ -120,7 +133,7 @@ fn decrypt_body(
     let ServiceOperation::Decrypt { signature, .. } = &mut request.operation else {
         unreachable!();
     };
-    *signature = signer.sign(&message).to_bytes();
+    *signature = key.sign(&message).to_bytes();
     let plaintext = jcs_serialize(&request).unwrap();
     let encrypted = testing::encrypt_request(service, &plaintext);
     jcs_serialize(&encrypted).unwrap()
@@ -225,6 +238,61 @@ async fn decryption_operations_bundles_verified_self_attested_boot_proof() {
     );
 }
 
+/// A `MockNsm` whose clock queries answer an hour after its attestation documents.
+struct LaterClockNsm(MockNsm);
+
+impl NsmProvider for LaterClockNsm {
+    fn nsm_process_request(&self, request: NsmRequest) -> NsmResponse {
+        self.0.nsm_process_request(request)
+    }
+
+    fn timestamp_ms(&self) -> Result<u64, nitro::AttestError> {
+        Ok(MOCK_ATTESTATION_DOC_TIMESTAMP + 3_600_000)
+    }
+}
+
+/// The clock has moved an hour past the attestation, so only the Boot Proof's own timestamp
+/// can match.
+#[tokio::test]
+async fn the_app_proof_carries_the_boot_proof_attestation_timestamp() {
+    let service = Arc::new(attested_service(
+        Arc::new(LaterClockNsm(MockNsm::new())),
+        NSM_MAX_STALENESS,
+    ));
+    service.clock.nsm_clock().unwrap().refresh_once().unwrap();
+    assert!(service.clock.now_ms().unwrap() >= MOCK_ATTESTATION_DOC_TIMESTAMP + 3_600_000);
+    let response_secret = [0x99; 32];
+
+    let response = testing::send(
+        &service,
+        Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(public_keys_body(
+                &service,
+                &response_secret,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let parsed: serde_json::Value = parse_strict_json(&testing::body(response).await).unwrap();
+    let doc_bytes = STANDARD
+        .decode(
+            parsed["bootProof"]["awsAttestationDocB64"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    let doc = nitro::unsafe_attestation_doc_from_der(&doc_bytes).unwrap();
+    let (payload, _) = testing::open_response(
+        &service.ephemeral.public_key().to_bytes(),
+        &serde_json::to_string(&parsed["response"]).unwrap(),
+        &response_secret,
+    );
+    assert_eq!(doc.timestamp, MOCK_ATTESTATION_DOC_TIMESTAMP);
+    assert_eq!(payload.timestamp_ms, doc.timestamp);
+}
+
 #[tokio::test]
 async fn unattested_service_fails_closed_on_decryption_operations() {
     let quorum = P256Pair::generate().unwrap();
@@ -244,13 +312,13 @@ async fn unattested_service_fails_closed_on_decryption_operations() {
     assert_eq!(testing::body(hosted).await, r#"{"error":"Unavailable"}"#);
 }
 
-struct ControllableNsm {
-    now_ms: AtomicU64,
+pub(super) struct ControllableNsm {
+    pub(super) now_ms: AtomicU64,
     fail: AtomicBool,
 }
 
 impl ControllableNsm {
-    fn new(now_ms: u64) -> Self {
+    pub(super) fn new(now_ms: u64) -> Self {
         Self {
             now_ms: AtomicU64::new(now_ms),
             fail: AtomicBool::new(false),
@@ -388,6 +456,147 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
     )
     .await;
     assert_eq!(owner_ok.status(), StatusCode::OK);
+}
+
+/// The status of a grantee `Decrypt` under a valid grant, signed by someone other than the
+/// grantee, on a replica whose clock was last anchored at `captured_at`.
+async fn forged_grantee_status(captured_at: Instant) -> StatusCode {
+    let base_ms: u64 = 1_700_000_000_000;
+    let clock = NsmClock::new(
+        Arc::new(ControllableNsm::new(base_ms)),
+        base_ms,
+        captured_at,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let quorum = P256Pair::generate().unwrap();
+    let ephemeral = P256Pair::generate().unwrap();
+    let service = Arc::new(
+        Service::new(testing::release(), ephemeral, quorum)
+            .with_test_boot_proof()
+            .with_clock(EnclaveClock::Nsm(Arc::new(clock))),
+    );
+    let owner = SigningKey::from_bytes(&[5; 32]);
+    let grantee = SigningKey::from_bytes(&[9; 32]);
+    let grant = signed_grant(
+        &service,
+        &owner,
+        &grantee,
+        base_ms - 10_000,
+        base_ms + 600_000,
+    );
+    let body = decrypt_body_signed_by(&service, &grantee, &owner, Some(grant), &[0x55; 32]);
+    let response = testing::send(
+        &service,
+        Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body(body))
+            .unwrap(),
+    )
+    .await;
+    response.status()
+}
+
+#[tokio::test]
+async fn a_stale_clock_answers_503_before_the_grantee_signature_is_checked() {
+    let now = Instant::now();
+    assert_eq!(forged_grantee_status(now).await, StatusCode::BAD_REQUEST);
+    let stale = now.checked_sub(Duration::from_secs(61)).unwrap();
+    assert_eq!(
+        forged_grantee_status(stale).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+/// An NSM whose timestamp queries each take a scripted time on a scripted monotonic clock.
+struct ScriptedNsm {
+    /// Round-trip milliseconds and the timestamp returned (`None` fails the query).
+    samples: Mutex<VecDeque<(u64, Option<u64>)>>,
+    elapsed_ms: AtomicU64,
+    queries: AtomicUsize,
+}
+
+impl NsmProvider for ScriptedNsm {
+    fn nsm_process_request(&self, _: NsmRequest) -> NsmResponse {
+        NsmResponse::Error(NsmErrorCode::InternalError)
+    }
+
+    fn timestamp_ms(&self) -> Result<u64, nitro::AttestError> {
+        let (round_trip_ms, timestamp) = self.samples.lock().unwrap().pop_front().unwrap();
+        self.elapsed_ms.fetch_add(round_trip_ms, Ordering::Relaxed);
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        timestamp.ok_or(nitro::AttestError::UnexpectedNsmResponse(
+            NsmResponse::Error(NsmErrorCode::InternalError),
+        ))
+    }
+}
+
+const INITIAL_NSM_MS: u64 = 1_000_000;
+/// How long before the test the scripted monotonic clock starts.
+const SCRIPT_AGE: Duration = Duration::from_secs(10);
+
+/// One refresh of a clock anchored at `INITIAL_NSM_MS` over `samples`: its result, how many
+/// samples it took, and the time the clock reads afterwards.
+fn refresh(samples: &[(u64, Option<u64>)]) -> (Result<u64, ()>, usize, u64) {
+    let nsm = Arc::new(ScriptedNsm {
+        samples: Mutex::new(samples.iter().copied().collect()),
+        elapsed_ms: AtomicU64::new(0),
+        queries: AtomicUsize::new(0),
+    });
+    let start = Instant::now().checked_sub(SCRIPT_AGE).unwrap();
+    let clock = NsmClock::new(
+        Arc::clone(&nsm) as Arc<dyn NsmProvider>,
+        INITIAL_NSM_MS,
+        Instant::now(),
+        NSM_MAX_STALENESS,
+    )
+    .unwrap();
+    let refreshed = clock
+        .refresh_once_at(|| start + Duration::from_millis(nsm.elapsed_ms.load(Ordering::Relaxed)));
+    (
+        refreshed,
+        nsm.queries.load(Ordering::Relaxed),
+        clock.now_ms().unwrap(),
+    )
+}
+
+#[test]
+fn a_refresh_keeps_the_fastest_of_three_valid_samples() {
+    // Three samples are taken, however good a fourth would be.
+    let (refreshed, queries, _) = refresh(&[
+        (300, Some(2_000_000)),
+        (100, Some(3_000_000)),
+        (200, Some(4_000_000)),
+        (1, Some(5_000_000)),
+    ]);
+    assert_eq!((refreshed, queries), (Ok(3_000_000), 3));
+
+    // A zero timestamp and a failed query are discarded even when they are the fastest.
+    let (refreshed, ..) = refresh(&[(1, Some(0)), (900, Some(2_000_000)), (2, None)]);
+    assert_eq!(refreshed, Ok(2_000_000));
+
+    // A sample that took exactly 1 second is kept; a slower one is not.
+    let (refreshed, ..) = refresh(&[
+        (1_001, Some(2_000_000)),
+        (1_000, Some(3_000_000)),
+        (5_000, Some(4_000_000)),
+    ]);
+    assert_eq!(refreshed, Ok(3_000_000));
+
+    // With no valid sample the refresh fails and the previous anchor stays.
+    let (refreshed, queries, now_ms) =
+        refresh(&[(1_001, Some(2_000_000)), (1, Some(0)), (1, None)]);
+    assert_eq!((refreshed, queries), (Err(()), 3));
+    assert!((INITIAL_NSM_MS..INITIAL_NSM_MS + 1_000).contains(&now_ms));
+}
+
+#[test]
+fn a_refresh_moves_the_anchor_to_the_middle_of_the_round_trip() {
+    let (refreshed, _, now_ms) = refresh(&[(1_000, Some(2_000_000)), (1, None), (1, None)]);
+    assert_eq!(refreshed, Ok(2_000_000));
+    // The sample started `SCRIPT_AGE` ago and took 1 second, so its timestamp is 9.5 seconds old.
+    let since_anchor = now_ms - 2_000_000;
+    assert!((9_500..9_990).contains(&since_anchor), "{since_anchor}");
 }
 
 #[tokio::test]
@@ -529,4 +738,67 @@ async fn malformed_or_duplicate_project_id_header_is_refused() {
         testing::body(duplicate).await,
         r#"{"error":"InvalidRequest"}"#
     );
+}
+
+#[test]
+fn a_replica_admits_256_requests_and_16_per_project_by_default() {
+    let service = attested_service(Arc::new(MockNsm::new()), NSM_MAX_STALENESS);
+    let admit = |project| service.limits.try_acquire(project);
+
+    let project: Vec<_> = (0..16).map(|_| admit(Some("project-a")).unwrap()).collect();
+    assert!(admit(Some("project-a")).is_none());
+    let others: Vec<_> = (16..256).map(|_| admit(None).unwrap()).collect();
+    assert!(admit(None).is_none());
+    assert!(admit(Some("project-b")).is_none());
+
+    drop((project, others));
+    assert!(admit(Some("project-a")).is_some());
+}
+
+#[test]
+fn an_in_flight_slot_outlives_its_caller_until_the_operation_ends() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let quorum = P256Pair::generate().unwrap();
+        let ephemeral = P256Pair::generate().unwrap();
+        let limits = ConcurrencyLimits {
+            max_in_flight: 1,
+            max_in_flight_per_project: 1,
+        };
+        let service = Arc::new(
+            Service::new(testing::release(), ephemeral, quorum)
+                .with_test_boot_proof()
+                .with_concurrency_limits(limits)
+                .unwrap(),
+        );
+        // Hold the only blocking thread, so the operation cannot end before `finish` says so.
+        let (finish, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+
+        let request = Request::post("/v1/decryption/operations")
+            .header(CONTENT_TYPE, "application/json")
+            .body(testing::bytes_body("{}"))
+            .unwrap();
+        let caller = tokio::spawn(handle_request(Arc::clone(&service), request));
+        while service.limits.try_acquire(None).is_some() {
+            tokio::task::yield_now().await;
+        }
+
+        // The caller disconnects: hyper drops the request future.
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(service.limits.try_acquire(None).is_none());
+
+        finish.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.limits.try_acquire(None).is_none() {
+            assert!(Instant::now() < deadline, "the slot was never released");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
 }

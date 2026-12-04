@@ -1,27 +1,16 @@
 //! Shared devnet setup for the decryption-client examples.
 //!
-//! Set `SPR_E2E_ENDPOINT`, `HELIUS_API_KEY` or `API_KEY`, and
-//! `SPR_E2E_RELEASE_PIN` to a signed release pin JSON file.
+//! Set `SPR_E2E_ENDPOINT` and `HELIUS_API_KEY` or `API_KEY`. The client verifies
+//! the endpoint against the devnet trust compiled into it.
 
 use ed25519_dalek::{Signer, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
-use serde::Deserialize;
 use spr_decryption_client::{
-    ClientError, OperationsClient, OperationsConfig, OwnerSigner, ReqwestTransport, Utxo,
+    ClientError, Network, OperationsClient, OwnerSigner, ReqwestTransport, Utxo,
 };
-use spr_decryption_wire::encoding::parse_strict_json;
-use spr_decryption_wire::policy::PinnedReleaseAuthorities;
-use spr_decryption_wire::policy::SignedReleasePolicy;
 use spr_decryption_wire::protocol::DecryptLabel;
 use spr_keypair::{random_salt, ShieldedAddress, ViewingKey};
 
 const DEMO_OWNER_SEED_BYTE: u8 = 7;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Pin {
-    release_policy: SignedReleasePolicy,
-    release_authorities: PinnedReleaseAuthorities,
-}
 
 pub struct Key(ed25519_dalek::SigningKey);
 
@@ -41,24 +30,20 @@ impl OwnerSigner for Key {
     }
 }
 
-/// Connects to a hosted devnet endpoint using `SPR_E2E_ENDPOINT`, `HELIUS_API_KEY`
-/// (or `API_KEY`), and `SPR_E2E_RELEASE_PIN`.
+/// A client for the hosted devnet endpoint in `SPR_E2E_ENDPOINT`, with `HELIUS_API_KEY`
+/// (or `API_KEY`).
 pub fn hosted_client() -> OperationsClient<ReqwestTransport> {
     let endpoint = env("SPR_E2E_ENDPOINT");
     let api_key = std::env::var("HELIUS_API_KEY")
         .or_else(|_| std::env::var("API_KEY"))
         .unwrap_or_else(|_| env("HELIUS_API_KEY"));
-    let pin: Pin =
-        parse_strict_json(&std::fs::read_to_string(env("SPR_E2E_RELEASE_PIN")).expect("pin file"))
-            .expect("pin");
     OperationsClient::connect(
-        pin.release_policy.policy.network,
-        OperationsConfig::new(endpoint, api_key),
-        pin.release_policy,
-        pin.release_authorities,
+        Network::Devnet,
+        endpoint,
+        api_key,
         ReqwestTransport::new().expect("client"),
     )
-    .expect("session")
+    .expect("devnet trust")
 }
 
 /// A deterministic owner key so repeated example runs derive the same service address.

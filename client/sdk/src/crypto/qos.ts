@@ -1,7 +1,7 @@
 import { gcm } from "@noble/ciphers/aes";
 import { p256 } from "@noble/curves/p256";
 import { hmac } from "@noble/hashes/hmac";
-import { sha512 } from "@noble/hashes/sha512";
+import { sha512 } from "@noble/hashes/sha2";
 import { concatBytes } from "@noble/hashes/utils";
 import {
   AES_GCM_NONCE_LEN,

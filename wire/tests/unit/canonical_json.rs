@@ -81,6 +81,7 @@ fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
         request_digest: [2; 32],
         result_digest: [3; 32],
         operation: OperationKind::ServiceDecrypt,
+        timestamp_ms: 1_700_000_000_000,
     };
     let mut payload_buf = Vec::new();
     write_operation_proof_payload_jcs(&mut payload_buf, &payload).unwrap();
@@ -207,5 +208,68 @@ fn parse_strict_struct_rejects_duplicate_and_unknown_fields() {
         .unwrap_err()
         .code,
         ErrorCode::UnknownJsonField
+    );
+}
+
+/// The App Proof payload carries `timestampMs` as a canonical decimal string between
+/// `result_digest` and `type`, and the parser accepts no other form of it.
+#[test]
+fn the_proof_payload_carries_timestamp_ms_as_a_decimal_string_in_jcs_order() {
+    let canonical = concat!(
+        r#"{"operation":"ServicePublicKeys","#,
+        r#""request_digest":"0202020202020202020202020202020202020202020202020202020202020202","#,
+        r#""request_id":"0101010101010101010101010101010101010101010101010101010101010101","#,
+        r#""result_digest":"0303030303030303030303030303030303030303030303030303030303030303","#,
+        r#""timestampMs":"18446744073709551615","type":"spr.decryption_service.v1","version":1}"#,
+    );
+    let payload = OperationProofPayload {
+        r#type: "spr.decryption_service.v1".into(),
+        version: 1,
+        request_id: [1; 32],
+        request_digest: [2; 32],
+        result_digest: [3; 32],
+        operation: OperationKind::ServicePublicKeys,
+        timestamp_ms: u64::MAX,
+    };
+    let mut written = Vec::new();
+    write_operation_proof_payload_jcs(&mut written, &payload).unwrap();
+    assert_eq!(String::from_utf8(written).unwrap(), canonical);
+    assert_eq!(
+        parse_canonical_operation_proof_payload(canonical).unwrap(),
+        payload
+    );
+
+    let field = r#""timestampMs":"18446744073709551615","#;
+    let refused = |json: String, code: ErrorCode| {
+        assert_eq!(
+            parse_canonical_operation_proof_payload(&json)
+                .unwrap_err()
+                .code,
+            code,
+            "{json}"
+        );
+    };
+    refused(
+        canonical.replace(field, ""),
+        ErrorCode::InvalidCanonicalJson,
+    );
+    refused(
+        canonical.replace(field, r#""timestampMs":1700000000000,"#),
+        ErrorCode::InvalidCanonicalJson,
+    );
+    refused(
+        canonical.replace(field, r#""timestampMs":"01","#),
+        ErrorCode::InvalidDecimal,
+    );
+    refused(
+        canonical.replace(field, r#""timestamp_ms":"1","#),
+        ErrorCode::UnknownJsonField,
+    );
+    // Valid fields in serde order rather than JCS order.
+    refused(
+        canonical
+            .replace(field, "")
+            .replace(r#""version":1}"#, r#""version":1,"timestampMs":"1"}"#),
+        ErrorCode::InvalidCanonicalJson,
     );
 }

@@ -5,11 +5,11 @@
 //! [`SignViewGrant`] creates an owner-signed view grant for up to 30 minutes.
 //!
 //! Every reply carries the replica's Boot Proof and is checked against the
-//! signed release policy before opening: manifest approval under the pinned
-//! manifest set, Nitro COSE_Sign1 and X.509 certificate chain, PCR0–3 and
-//! PCR17, and the App Proof binding the request. A failed Boot Proof returns
-//! `BootProofUnverified` with its stage name (`manifest`, `decode`, `shape`,
-//! `timestamp`, `bindings`, or `aws-chain`).
+//! [`NetworkTrust`] pinned for the network before it is opened: the QOS
+//! manifest is approved by the pinned manifest set for the pinned namespace
+//! and Quorum key, the AWS Nitro attestation carries that manifest's hash and
+//! PCR0-3 and the replica's key, and that key signed an App Proof binding
+//! this request. A failed Boot Proof returns `BootProofUnverified`.
 
 #![forbid(unsafe_code)]
 
@@ -20,13 +20,8 @@ mod error;
 #[cfg(feature = "operator")]
 pub mod operator;
 
-pub use client::{OperationsClient, OperationsConfig, ServiceKeys, SignViewGrant, Utxo};
-pub use connection::{
-    DynamicPolicyConfig, DEFAULT_POLICY_CACHE_TTL_MS, DEFAULT_POLICY_REFRESH_COOLDOWN_MS,
-};
-pub use connection::{ReqwestTransport, Transport};
+pub use client::{OperationsClient, ServiceKeys, SignViewGrant, Utxo};
+pub use connection::{pinned_trust, ReqwestTransport, Transport};
 pub use error::{ClientError, OwnerSigner};
-pub use spr_decryption_wire::constants::{
-    default_policy_url, DEFAULT_DEVNET_POLICY_URL, DEFAULT_MAINNET_POLICY_URL,
-};
-pub use spr_decryption_wire::protocol::ViewGrant;
+pub use spr_decryption_wire::protocol::{Network, ViewGrant};
+pub use spr_decryption_wire::trust::NetworkTrust;

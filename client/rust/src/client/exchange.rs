@@ -2,12 +2,12 @@ use base64::Engine;
 use qos_p256::encrypt::{P256EncryptPair, P256EncryptPublic};
 use serde::Deserialize;
 use spr_decryption_wire::constants::{
-    API_VERSION, QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN,
+    API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES, QOS_P256_PUBLIC_LEN,
+    SEC1_UNCOMPRESSED_LEN, SHA256_LEN,
 };
 use spr_decryption_wire::crypto::result_digest;
 use spr_decryption_wire::encoding::{decode_lower_hex_array, parse_strict_struct};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-use spr_decryption_wire::policy::ReleasePolicy;
 use spr_decryption_wire::protocol::{
     decrypt_message, encrypted_request_http_len, parse_canonical_operation_proof_payload,
     parse_canonical_service_result, service_request_ref_digest_and_signed_len,
@@ -15,8 +15,6 @@ use spr_decryption_wire::protocol::{
     DecryptedOutputs, EncryptedRequest, EncryptedResponse, OperationKind, ServiceOperationRef,
     ServiceRequestRef, ServiceResult, ViewGrant, ADDRESS_LEN, SERVICE_PROOF_TYPE,
 };
-#[cfg(feature = "operator")]
-use spr_decryption_wire::protocol::{write_service_request_jcs, ServiceRequest};
 use spr_keypair::pubkey::PublicKey;
 use spr_keypair::x25519::X25519Pubkey;
 use spr_keypair::ShieldedAddress;
@@ -26,26 +24,27 @@ use crate::attestation::BootProof;
 use crate::connection::{join, response_keypair, Session, Transport};
 use crate::{ClientError, OwnerSigner};
 
-const RESPONSE_ENVELOPE_OVERHEAD: u64 = 65_536 + 512 * 1024;
+/// The encrypted result in hex, with room for the proofs around it.
+const RESPONSE_HTTP_LIMIT: usize = MAX_ENCRYPTED_RESPONSE_BYTES as usize * 2 + 65_536 + 512 * 1024;
 
 #[derive(Clone, Copy)]
-pub(super) struct ExchangeClient<'a> {
-    pub(super) session: &'a Session,
-    pub(super) transport: &'a dyn Transport,
-    pub(super) api_key: &'a str,
+pub(crate) struct ExchangeClient<'a> {
+    pub(crate) session: &'a Session,
+    pub(crate) transport: &'a dyn Transport,
+    /// Sent as `x-api-key`. `None` posts straight to an enclave, which takes none.
+    pub(crate) api_key: Option<&'a str>,
 }
 
 pub(super) fn fetch_address(
     client: ExchangeClient<'_>,
     owner: &[u8; ADDRESS_LEN],
 ) -> Result<ShieldedAddress, ClientError> {
-    let policy = client.session.current_policy(client.transport)?;
     let address = bs58::encode(owner).into_string();
     let operation = ServiceOperationRef::PublicKeys { address: &address };
     let ServiceResult::PublicKeys {
         viewing_public_key,
         nullifier_public_key,
-    } = exchange(client, &policy, operation, None)?
+    } = exchange(client, operation, None)?.0
     else {
         return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
     };
@@ -63,9 +62,13 @@ pub(super) fn decrypt_items_with(
     items: &[DecryptItem],
     grant: Option<&ViewGrant>,
 ) -> Result<DecryptedOutputs, ClientError> {
-    let policy = client.session.current_policy(client.transport)?;
     if let Some(grant) = grant {
-        grant_owner(signer, grant, &policy, client.session.now_ms())?;
+        grant_owner(
+            signer,
+            grant,
+            client.session.trust(),
+            client.session.now_ms(),
+        )?;
     }
     let signer_address = bs58::encode(signer.pubkey()).into_string();
     let operation = ServiceOperationRef::Decrypt {
@@ -74,7 +77,7 @@ pub(super) fn decrypt_items_with(
         items,
         grant,
     };
-    match exchange(client, &policy, operation, Some(signer))? {
+    match exchange(client, operation, Some(signer))?.0 {
         ServiceResult::Decrypt(outputs) => Ok(outputs),
         ServiceResult::PublicKeys { .. } => {
             Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into())
@@ -82,22 +85,7 @@ pub(super) fn decrypt_items_with(
     }
 }
 
-#[cfg(feature = "operator")]
-pub(crate) fn seal_request(
-    request: &ServiceRequest,
-    quorum_public_key: &[u8],
-) -> Result<String, ClientError> {
-    let mut inner = Vec::with_capacity(512);
-    write_service_request_jcs(&mut inner, request, true)?;
-    seal_request_inner(
-        &inner,
-        &request.quorum_key_id,
-        request.quorum_key_epoch,
-        quorum_public_key,
-    )
-}
-
-fn seal_request_inner(
+fn seal_request(
     inner: &[u8],
     quorum_key_id: &str,
     quorum_key_epoch: u64,
@@ -122,16 +110,7 @@ fn seal_request_inner(
     String::from_utf8(out).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson).into())
 }
 
-pub(crate) fn response_http_limit(max_response_bytes: u64) -> Result<usize, ClientError> {
-    usize::try_from(
-        max_response_bytes
-            .saturating_mul(2)
-            .saturating_add(RESPONSE_ENVELOPE_OVERHEAD),
-    )
-    .map_err(|_| ClientError::ResponseTooLarge)
-}
-
-pub(crate) fn open_service_result(
+fn open_service_result(
     pair: &P256EncryptPair,
     encrypted_result: &[u8],
 ) -> Result<ServiceResult, ClientError> {
@@ -143,7 +122,7 @@ pub(crate) fn open_service_result(
     Ok(parse_canonical_service_result(plaintext)?)
 }
 
-pub(crate) fn bind_operation_proof(
+fn bind_operation_proof(
     proof: &AppProof,
     request_digest: &[u8; SHA256_LEN],
     encrypted_result: &[u8],
@@ -171,7 +150,7 @@ pub(crate) fn bind_operation_proof(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WireBootProof {
+struct WireBootProof {
     aws_attestation_doc_b64: String,
     ephemeral_public_key_hex: String,
     #[serde(default)]
@@ -180,25 +159,17 @@ pub(crate) struct WireBootProof {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct OperationAnswer {
-    pub(crate) response: EncryptedResponse,
-    pub(crate) boot_proof: Option<WireBootProof>,
+struct OperationAnswer {
+    response: EncryptedResponse,
+    boot_proof: Option<WireBootProof>,
 }
 
-pub(crate) fn decode_boot_proof(wire: &WireBootProof) -> Result<BootProof, TvcError> {
-    let attestation = base64::engine::general_purpose::STANDARD
-        .decode(wire.aws_attestation_doc_b64.as_bytes())
-        .map_err(|_| TvcError::boot("decode"))?;
-    let ephemeral_public_key =
-        decode_lower_hex_array::<QOS_P256_PUBLIC_LEN>(&wire.ephemeral_public_key_hex)
-            .map_err(|_| TvcError::boot("decode"))?;
-    let manifest_envelope = base64::engine::general_purpose::STANDARD
-        .decode(wire.qos_manifest_envelope_b64.as_bytes())
-        .map_err(|_| TvcError::boot("decode"))?;
-    Ok(BootProof {
-        attestation,
-        ephemeral_public_key,
-        manifest_envelope,
+fn decode_boot_proof(wire: &WireBootProof) -> Option<BootProof> {
+    let base64 = base64::engine::general_purpose::STANDARD;
+    Some(BootProof {
+        attestation: base64.decode(&wire.aws_attestation_doc_b64).ok()?,
+        ephemeral_public_key: decode_lower_hex_array(&wire.ephemeral_public_key_hex).ok()?,
+        manifest_envelope: base64.decode(&wire.qos_manifest_envelope_b64).ok()?,
     })
 }
 
@@ -208,24 +179,24 @@ pub(crate) fn parse_operation_answer(
     let text =
         std::str::from_utf8(body).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
     let answer: OperationAnswer = parse_strict_struct(text)?;
-    let wire = answer.boot_proof.ok_or_else(|| TvcError::boot("decode"))?;
-    Ok((answer.response, decode_boot_proof(&wire)?))
+    let boot = answer
+        .boot_proof
+        .as_ref()
+        .and_then(decode_boot_proof)
+        .ok_or(TvcError::new(ErrorCode::BootProofUnverified))?;
+    Ok((answer.response, boot))
 }
 
-/// Sends one operation and returns its result once the reply's App Proof and Boot Proof bind it
-/// to this request. The caller matches the result variant.
-fn exchange(
+/// Sends one operation and returns its result, with the hash of the manifest the replica runs,
+/// once the reply's App Proof and Boot Proof bind it to this request. The caller matches the
+/// result variant.
+pub(crate) fn exchange(
     client: ExchangeClient<'_>,
-    policy: &ReleasePolicy,
     operation: ServiceOperationRef<'_>,
     signer: Option<&dyn OwnerSigner>,
-) -> Result<ServiceResult, ClientError> {
+) -> Result<(ServiceResult, [u8; SHA256_LEN]), ClientError> {
+    let trust = client.session.trust();
     let op_kind = operation.kind();
-    if !policy.allowed_operations.contains(&op_kind) {
-        return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
-    }
-    let max_request = u64::from(policy.max_encrypted_request_bytes);
-    let max_response_bytes = u64::from(policy.max_encrypted_response_bytes);
     let (pair, public) = response_keypair();
     let request_id = random_32()?;
 
@@ -233,21 +204,21 @@ fn exchange(
     let mut request = ServiceRequestRef {
         version: API_VERSION,
         request_id: &request_id,
-        quorum_key_id: &policy.quorum_key_id,
-        quorum_key_epoch: policy.quorum_key_epoch,
+        quorum_key_id: &trust.quorum_key_id,
+        quorum_key_epoch: trust.quorum_key_epoch,
         client_response_public_key: &public,
         operation,
     };
     // The digest covers the request without its signature, which is still unset here.
     let (digest, inner_len) = service_request_ref_digest_and_signed_len(&request)?;
     let http_len =
-        encrypted_request_http_len(inner_len, &policy.quorum_key_id, policy.quorum_key_epoch)?;
-    if http_len as u64 > max_request {
+        encrypted_request_http_len(inner_len, &trust.quorum_key_id, trust.quorum_key_epoch)?;
+    if http_len as u64 > MAX_ENCRYPTED_REQUEST_BYTES {
         return Err(TvcError::new(ErrorCode::RequestTooLarge).into());
     }
 
     if let Some(signer) = signer {
-        let message = decrypt_message(&signer.pubkey(), policy.network, &digest);
+        let message = decrypt_message(&signer.pubkey(), trust.network, &digest);
         signature_bytes = signer.sign_offchain(&message)?;
         if let ServiceOperationRef::Decrypt {
             signature: slot, ..
@@ -256,35 +227,37 @@ fn exchange(
             *slot = Some(&signature_bytes);
         }
     }
-    // Signing can outlast the release: never send a request under an expired policy.
-    client.session.require_current()?;
 
     let mut inner = Vec::with_capacity(inner_len);
     write_service_request_ref_jcs(&mut inner, &request)?;
-    let wire = seal_request_inner(
+    let wire = seal_request(
         &inner,
-        &policy.quorum_key_id,
-        policy.quorum_key_epoch,
-        &policy.quorum_public_key,
+        &trust.quorum_key_id,
+        trust.quorum_key_epoch,
+        &trust.quorum_public_key,
     )?;
-    if wire.len() as u64 > max_request {
+    if wire.len() as u64 > MAX_ENCRYPTED_REQUEST_BYTES {
         return Err(TvcError::new(ErrorCode::RequestTooLarge).into());
     }
-    let limit = response_http_limit(max_response_bytes)?;
     let url = join(client.session.endpoint(), "/v1/decryption/operations");
-    let body = client
-        .transport
-        .post_with_api_key(&url, client.api_key, &wire, limit)?;
+    let body = match client.api_key {
+        Some(api_key) => {
+            client
+                .transport
+                .post_with_api_key(&url, api_key, &wire, RESPONSE_HTTP_LIMIT)?
+        }
+        None => client.transport.post(&url, &wire, RESPONSE_HTTP_LIMIT)?,
+    };
     let (response, boot) = parse_operation_answer(&body)?;
     if response.version != API_VERSION || response.request_id != request_id {
         return Err(TvcError::new(ErrorCode::ReleaseBindingMismatch).into());
     }
-    if response.encrypted_result.len() as u64 > max_response_bytes {
+    if response.encrypted_result.len() as u64 > MAX_ENCRYPTED_RESPONSE_BYTES {
         return Err(ClientError::ResponseTooLarge);
     }
-    client
+    let verified = client
         .session
-        .verify_reply_boot_cached(&response.tvc_app_proof, &boot, client.transport)?;
+        .verify_reply_boot(&response.tvc_app_proof, &boot)?;
     bind_operation_proof(
         &response.tvc_app_proof,
         &digest,
@@ -292,10 +265,11 @@ fn exchange(
         &request_id,
         op_kind,
     )?;
-    open_service_result(&pair, &response.encrypted_result)
+    let result = open_service_result(&pair, &response.encrypted_result)?;
+    Ok((result, verified.manifest_hash))
 }
 
-pub(crate) fn random_32() -> Result<[u8; SHA256_LEN], ClientError> {
+fn random_32() -> Result<[u8; SHA256_LEN], ClientError> {
     let mut bytes = [0u8; SHA256_LEN];
     getrandom::getrandom(&mut bytes).map_err(|_| ClientError::Entropy)?;
     Ok(bytes)

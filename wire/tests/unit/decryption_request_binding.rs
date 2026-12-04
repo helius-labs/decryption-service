@@ -89,6 +89,12 @@ fn the_request_digest_covers_everything_but_the_signature() {
     let mut other_quorum = request(decrypt([0; 64], 0));
     other_quorum.quorum_key_id = "quorum-2".to_owned();
     assert_ne!(digest, service_request_digest(&other_quorum).unwrap());
+    let mut other_epoch = request(decrypt([0; 64], 0));
+    other_epoch.quorum_key_epoch = 2;
+    assert_ne!(digest, service_request_digest(&other_epoch).unwrap());
+    let mut other_version = request(decrypt([0; 64], 0));
+    other_version.version = 2;
+    assert_ne!(digest, service_request_digest(&other_version).unwrap());
 }
 
 #[test]

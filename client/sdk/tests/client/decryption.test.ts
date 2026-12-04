@@ -1,20 +1,24 @@
-// Covers INV-07 (pre-signing request ceiling), INV-10 (view-grant validation), INV-28 (transport mapping), and INV-29 (deadlines & key wiping).
+// Covers INV-05 (reply sealed to the signed response key), INV-07 (pre-signing request ceiling, plaintext count),
+// INV-10 (view-grant validation), INV-28 (transport mapping, no redirects), and INV-29 (deadlines & key wiping).
 
-import { address, signatureBytes } from "@solana/kit";
+import { readFileSync } from "node:fs";
+import { address, signatureBytes, type SignableMessage } from "@solana/kit";
 import { p256 } from "@noble/curves/p256";
-import { NullifierKey, ViewingKey, initializePoseidon } from "@heliuslabs/spr";
+import { NullifierKey, ShieldedAddress, ViewingKey, initializePoseidon } from "@heliuslabs/spr";
 import type { Bytes16, Bytes31 } from "@heliuslabs/spr/keypair";
 import { expect, it, vi } from "vitest";
 
 import { awaitWithSignal } from "../../src/connection/http.js";
-import type { DecryptionServiceSession, ServiceTarget } from "../../src/connection/session.js";
+import type { DecryptionServiceSession } from "../../src/connection/session.js";
 import { qosDecrypt } from "../../src/crypto/qos.js";
 import { decodeLowerHex, encodeLowerHex } from "../../src/wire/encoding.js";
+import { MAX_ENCRYPTED_REQUEST_BYTES } from "../../src/wire/constants.js";
 import { DecryptionServiceError } from "../../src/wire/error.js";
 import * as exchange from "../../src/client/exchange.js";
 import { decryptionServiceFromSession, signViewGrant } from "../../src/client/decryption.js";
 import type { ServiceRequest, ViewGrant } from "../../src/wire/protocol.js";
-import { MAX_ENCRYPTED_REQUEST_BYTES } from "../support/limits.js";
+import type { NetworkTrust } from "../../src/wire/trust.js";
+import { publicKeysReply } from "../support/enclave.js";
 
 const ownerAddress = address("11111111111111111111111111111111");
 const granteeAddress = address("So11111111111111111111111111111111111111112");
@@ -22,94 +26,88 @@ const granteeAddress = address("So11111111111111111111111111111111111111112");
 function fixture() {
   const quorum = new Uint8Array(32).fill(1);
   const publicKey = encodeLowerHex(p256.getPublicKey(quorum, false));
-  const target: ServiceTarget = {
+  const trust: NetworkTrust = {
     network: "devnet",
+    namespace: "fixture-namespace",
+    manifestSet: { threshold: 1, members: [] },
     quorumKeyId: "quorum",
     quorumKeyEpoch: "1",
     quorumPublicKey: publicKey + publicKey,
-    allowedOperations: ["ServicePublicKeys", "ServiceDecrypt"],
-    maxEncryptedRequestBytes: BigInt(MAX_ENCRYPTED_REQUEST_BYTES),
-    maxEncryptedResponseBytes: BigInt(MAX_ENCRYPTED_REQUEST_BYTES),
   };
   const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) => new Response("", { status: 503 }));
-  let valid = true;
   const session: DecryptionServiceSession = {
     endpoint: new URL("https://example.invalid"),
     apiKey: "test-key",
     transport: { fetch },
-    nowMs: () => 1000n,
-    currentTarget: async (signal) => {
-      signal?.throwIfAborted();
-      return target;
-    },
-    requirePolicyWindow() {
-      if (!valid) throw new DecryptionServiceError("ExpiredRequest");
-    },
+    trust,
     verifyReplyTrust: async () => {},
   };
-  return {
-    session,
-    fetch,
-    quorum,
-    target,
-    expirePolicy() {
-      valid = false;
-    },
-  };
+  return { session, fetch, quorum, trust };
 }
 
 it("asks for an address's keys with the Quorum key from the pin", async () => {
-  const { session, fetch, quorum, target } = fixture();
+  const { session, fetch, quorum, trust } = fixture();
   const service = decryptionServiceFromSession(session);
   const owner = ownerAddress;
 
   await expect(service.address(owner)).rejects.toMatchObject({ code: "OperationUnavailable" });
 
   expect(String(fetch.mock.calls[0]?.[0])).toBe("https://example.invalid/v1/decryption/operations");
+  expect(fetch.mock.calls[0]?.[1]).toMatchObject({ method: "POST", redirect: "error" });
   const body = JSON.parse(fetch.mock.calls[0]?.[1]?.body as string) as { ciphertext: string };
   expect(Object.keys(body).sort()).toEqual(["ciphertext", "quorum_key_epoch", "quorum_key_id", "version"]);
   const request = JSON.parse(
     new TextDecoder().decode(qosDecrypt(quorum, decodeLowerHex(body.ciphertext))),
   ) as ServiceRequest;
   expect(request).toMatchObject({
-    quorum_key_id: target.quorumKeyId,
-    quorum_key_epoch: target.quorumKeyEpoch,
+    quorum_key_id: trust.quorumKeyId,
+    quorum_key_epoch: trust.quorumKeyEpoch,
     operation: { type: "PublicKeys", address: owner },
   });
 });
 
-it("refuses an operation the signed policy no longer allows before sending bytes", async () => {
-  const { session, target, fetch } = fixture();
-  const decryptOnly: DecryptionServiceSession = {
-    ...session,
-    currentTarget: async () => ({ ...target, allowedOperations: ["ServiceDecrypt"] }),
-  };
-  await expect(
-    exchange.executeServiceCall(
-      decryptOnly,
-      { type: "PublicKeys", address: ownerAddress },
-      new AbortController().signal,
-    ),
-  ).rejects.toMatchObject({ code: "ReleaseBindingMismatch" });
-  expect(fetch).not.toHaveBeenCalled();
+it("opens a reply sealed to the request's response key, which no second P-256 key opens", async () => {
+  const { session, fetch, quorum } = fixture();
+  const ephemeralSigningSecret = new Uint8Array(32).fill(2);
+  const ephemeralHalf = encodeLowerHex(p256.getPublicKey(ephemeralSigningSecret, false));
+  const stranger = new Uint8Array(32).fill(3);
+  const sealed: Uint8Array[] = [];
+  let sealTo: Uint8Array | undefined;
+  fetch.mockImplementation(async (_url, init) => {
+    const reply = publicKeysReply(init?.body, {
+      quorumEncryptionSecret: quorum,
+      ephemeralPublicKey: ephemeralHalf + ephemeralHalf,
+      ephemeralSigningSecret,
+      bootProof: {},
+      ...(sealTo ? { sealTo } : {}),
+    });
+    sealed.push(reply.sealed);
+    return reply.response;
+  });
+  const service = decryptionServiceFromSession(session);
+
+  await expect(service.address(ownerAddress)).resolves.toBeInstanceOf(ShieldedAddress);
+  expect(() => qosDecrypt(stranger, sealed[0]!)).toThrow("InvalidEncryptedEnvelope");
+
+  // A replica that seals to the second key instead produces a reply only that key opens.
+  sealTo = p256.getPublicKey(stranger, false);
+  await expect(service.address(ownerAddress)).rejects.toMatchObject({ code: "InvalidEncryptedEnvelope" });
+  expect(() => qosDecrypt(stranger, sealed[1]!)).not.toThrow();
 });
 
 it("checks the serialized request ceiling before asking for a signature or sending bytes", async () => {
-  const { session, target, fetch } = fixture();
-  const signMessages = vi.fn();
-  const smallTargetSession: DecryptionServiceSession = {
-    ...session,
-    currentTarget: async () => ({ ...target, maxEncryptedRequestBytes: 512n }),
-  };
-  await expect(
+  const { session, fetch } = fixture();
+  const signMessages = vi.fn(async () => [{ [ownerAddress]: signatureBytes(new Uint8Array(64).fill(1)) }]);
+  // Each ciphertext byte costs two hex characters in the request and four in its sealed envelope.
+  const decrypt = (ciphertextBytes: number) =>
     exchange.executeServiceCall(
-      smallTargetSession,
+      session,
       {
         type: "Decrypt",
         owner: { address: ownerAddress, signMessages },
         items: [
           {
-            ciphertext: "aa".repeat(512),
+            ciphertext: "aa".repeat(ciphertextBytes),
             ephemeral_viewing_public_key: "04".repeat(33),
             slot_index: "0",
             salt: "00".repeat(16),
@@ -119,10 +117,13 @@ it("checks the serialized request ceiling before asking for a signature or sendi
         ],
       },
       new AbortController().signal,
-    ),
-  ).rejects.toMatchObject({ code: "RequestTooLarge" });
+    );
+  await expect(decrypt(MAX_ENCRYPTED_REQUEST_BYTES / 4)).rejects.toMatchObject({ code: "RequestTooLarge" });
   expect(signMessages).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
+
+  await expect(decrypt(MAX_ENCRYPTED_REQUEST_BYTES / 4 - 1024)).rejects.toMatchObject({ code: "OperationUnavailable" });
+  expect(signMessages).toHaveBeenCalledOnce();
 });
 
 it("stops awaiting a cancelled owner approval and wipes the response key", async () => {
@@ -152,35 +153,13 @@ it("stops awaiting a cancelled owner approval and wipes the response key", async
   }
 });
 
-it("refuses to send a request signed after the release expires", async () => {
-  const { session, fetch, expirePolicy } = fixture();
-  const owner = {
-    address: ownerAddress,
-    signMessages: vi.fn(async () => {
-      expirePolicy();
-      return [{ [ownerAddress]: signatureBytes(new Uint8Array(64).fill(1)) }];
-    }),
-  };
-  await expect(
-    exchange.executeServiceCall(
-      session,
-      { type: "Decrypt", owner, items: [] },
-      new AbortController().signal,
-    ),
-  ).rejects.toMatchObject({ code: "ExpiredRequest" });
-  expect(owner.signMessages).toHaveBeenCalledOnce();
-  expect(fetch).not.toHaveBeenCalled();
-});
-
-it.each([undefined, 25])("bounds stalled policy resolution with client timeout %s", async (timeoutMs) => {
+it.each([undefined, 25])("bounds a stalled transport with client timeout %s", async (timeoutMs) => {
   vi.useFakeTimers();
   try {
     const { session } = fixture();
-    const stalled = vi.fn((signal?: AbortSignal) =>
-      awaitWithSignal(new Promise<ServiceTarget>(() => {}), signal),
-    );
+    const stalled = vi.fn(() => new Promise<Response>(() => {}));
     const service = decryptionServiceFromSession(
-      { ...session, currentTarget: stalled },
+      { ...session, transport: { fetch: stalled } },
       timeoutMs,
     );
     for (const invalid of [0, -1, NaN, Infinity, 0.5, 2_147_483_648]) {
@@ -274,6 +253,86 @@ it.each(["caller", "client"])("uses one %s deadline across all decrypt batches",
   }
 });
 
+it("requires one hex plaintext per item in a decrypt reply", async () => {
+  await initializePoseidon();
+  const { session } = fixture();
+  const secret = new Uint8Array(31).fill(5) as Bytes31;
+  const nullifier = NullifierKey.fromSecret(secret);
+  const viewing = ViewingKey.generate();
+  const viewingPublicKey = viewing.publicKey();
+  const operation = vi.spyOn(exchange, "executeServiceCall").mockResolvedValueOnce({
+    type: "PublicKeys",
+    viewing_public_key: encodeLowerHex(viewingPublicKey.toBytes()),
+    nullifier_public_key: encodeLowerHex(nullifier.publicKey()),
+  });
+  const request = {
+    ciphertext: Uint8Array.of(1),
+    viewingPublicKey,
+    txViewingPublicKey: viewingPublicKey,
+    salt: new Uint8Array(16) as Bytes16,
+    slotIndex: 0,
+    label: "transfer" as const,
+  };
+  try {
+    const keys = await decryptionServiceFromSession(session).keys({ address: ownerAddress, signMessages: vi.fn() });
+    const reply = (plaintexts: unknown) => {
+      operation.mockResolvedValueOnce({
+        type: "Decrypt",
+        plaintexts: plaintexts as string[],
+        nullifier_secret: encodeLowerHex(secret),
+      });
+      return keys.decrypt([request, request]);
+    };
+    try {
+      await expect(reply(["01", "02"])).resolves.toEqual([Uint8Array.of(1), Uint8Array.of(2)]);
+      for (const wrongCount of [[], ["01"], ["01", "02", "03"], "0102"]) {
+        await expect(reply(wrongCount)).rejects.toMatchObject({ code: "ReleaseBindingMismatch" });
+      }
+      await expect(reply(["01", "AB"])).rejects.toMatchObject({ code: "InvalidHex" });
+    } finally {
+      keys.destroy();
+    }
+  } finally {
+    operation.mockRestore();
+    nullifier.destroy();
+    viewing.destroy();
+  }
+});
+
+it("signs the view-grant message the enclave rebuilds, only for a window of at most 30 minutes", async () => {
+  // The vector `wire/tests/fixtures/mod.rs` pins for the Rust clients and the enclave.
+  const vector = (JSON.parse(
+    readFileSync(new URL("../../../../wire/fixtures/digests.json", import.meta.url), "utf8"),
+  ) as { view_grant: { grant: ViewGrant; message: string } }).view_grant;
+  const granter = address(vector.grant.owner);
+  const signMessages = vi.fn(async (_messages: readonly SignableMessage[]) => [
+    { [granter]: signatureBytes(new Uint8Array(64).fill(1)) },
+  ]);
+  const sign = (notBeforeMs: bigint, expiryMs: bigint) =>
+    signViewGrant({ address: granter, signMessages }, {
+      grantee: address(vector.grant.grantee),
+      network: vector.grant.network,
+      quorumKeyId: vector.grant.quorum_key_id,
+      quorumKeyEpoch: BigInt(vector.grant.quorum_key_epoch),
+      notBeforeMs,
+      expiryMs,
+    });
+  const notBefore = BigInt(vector.grant.not_before_ms);
+  const thirtyMinutes = 30n * 60n * 1000n;
+
+  for (const span of [0n, -1n, thirtyMinutes + 1n]) {
+    await expect(sign(notBefore, notBefore + span)).rejects.toMatchObject({ code: "ExpiredRequest" });
+  }
+  expect(signMessages).not.toHaveBeenCalled();
+
+  expect(BigInt(vector.grant.expiry_ms)).toBe(notBefore + thirtyMinutes);
+  await expect(sign(notBefore, notBefore + thirtyMinutes)).resolves.toEqual({
+    ...vector.grant,
+    signature: "01".repeat(64),
+  });
+  expect(encodeLowerHex(signMessages.mock.calls[0]![0][0]!.content)).toBe(vector.message);
+});
+
 it("rejects self-grants and invalid networks before signing a view grant", async () => {
   const signMessages = vi.fn();
   const owner = { address: ownerAddress, signMessages };
@@ -302,6 +361,7 @@ it("rejects self-grants and invalid networks before signing a view grant", async
 
 it("validates grant target fields before fetching keys or prompting for a decrypt signature", async () => {
   const { session, fetch } = fixture();
+  vi.spyOn(Date, "now").mockReturnValue(1000);
   const signMessages = vi.fn();
   const grantee = { address: granteeAddress, signMessages };
   const service = decryptionServiceFromSession(session);
@@ -336,4 +396,5 @@ it("validates grant target fields before fetching keys or prompting for a decryp
   }
   expect(signMessages).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
+  vi.restoreAllMocks();
 });

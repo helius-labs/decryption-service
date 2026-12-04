@@ -5,6 +5,7 @@ pub(crate) mod response;
 
 use std::convert::Infallible;
 use std::error::Error as StdError;
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -136,7 +137,15 @@ fn has_json_content_type(headers: &HeaderMap) -> bool {
 /// Serves HTTP/1 until SIGINT or SIGTERM, refreshing the NSM clock anchor
 /// in the background when running with a live NSM provider.
 pub async fn serve(listener: tokio::net::TcpListener, service: Service) -> io::Result<()> {
-    let service = Arc::new(service);
+    serve_until(listener, Arc::new(service), shutdown_signal()).await
+}
+
+/// [`serve`] with the shutdown trigger as a parameter, so tests can stop it without a signal.
+pub(crate) async fn serve_until(
+    listener: tokio::net::TcpListener,
+    service: Arc<Service>,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
     let refresh_task = service.clock.nsm_clock().map(|clock| {
         tokio::spawn(async move {
             let start = tokio::time::Instant::now() + NSM_REFRESH_INTERVAL;
@@ -160,7 +169,7 @@ pub async fn serve(listener: tokio::net::TcpListener, service: Service) -> io::R
         .keep_alive(false);
     let graceful = GracefulShutdown::new();
 
-    let mut shutdown = std::pin::pin!(shutdown_signal());
+    let mut shutdown = std::pin::pin!(shutdown);
     loop {
         tokio::select! {
             _ = &mut shutdown => break,

@@ -7,7 +7,6 @@ import {
   type DecryptionServiceRequestOptions,
   type DecryptionServiceTransport,
 } from "../connection/http.js";
-import { createPolicyStore, defaultPolicyUrl, requireHttpsPolicyUrl } from "../connection/policy.js";
 import { createAttestedSession, type DecryptionServiceSession } from "../connection/session.js";
 import {
   NULLIFIER_SECRET_LEN,
@@ -26,7 +25,7 @@ import {
   type Network,
   type ViewGrant,
 } from "../wire/protocol.js";
-import { connectionTrust, type ReleaseTrust } from "../wire/releases.js";
+import { trustFor, type NetworkTrust } from "../wire/trust.js";
 import {
   executeServiceCall,
   signOffchainMessage,
@@ -49,24 +48,8 @@ export type DecryptionServiceConfig = {
   readonly endpoint: URL;
   /** Sent as `x-api-key`. */
   readonly apiKey: string;
-  /** Mainnet uses only the policy from an override. The SDK pins its own trust anchors. */
-  readonly release?: ReleaseTrust;
-  /**
-   * Static HTTPS URL serving a `SignedReleasePolicy` JSON document (e.g. CloudFront/R2).
-   * On `mainnet`, defaults to `defaultPolicyUrl("mainnet")` when `release` is omitted; pass
-   * `null` to disable CDN fetching and rely solely on the bundled/supplied release.
-   * On `devnet`, defaults to `undefined` (uses the bundled/supplied release statically)
-   * because `--devnet-sign` mints a one-time authority key per pin; pass
-   * `defaultPolicyUrl("devnet")` explicitly when using a persistent devnet authority.
-   * Never receives `x-api-key`, rejects redirects, and caps responses at 64 KiB.
-   */
-  readonly policyUrl?: URL | null;
-  /** Optional CDN policy cache TTL in milliseconds (default 5 minutes). */
-  readonly policyCacheTtlMs?: number;
-  /** Optional cooldown in milliseconds between reactive refreshes on Boot Proof mismatch (default 10s). */
-  readonly policyRefreshCooldownMs?: number;
-  /** Verifier clock override for development. Mainnet uses the system clock. */
-  readonly nowMs?: () => bigint;
+  /** Replaces the trust this package pins for `network`, for tests and custom deployments. */
+  readonly trust?: NetworkTrust;
   readonly transport?: DecryptionServiceTransport;
   readonly requestTimeoutMs?: number;
 };
@@ -191,8 +174,7 @@ export function decryptionServiceFromSession(
         let owner: Address = signer.address;
         if (grant !== undefined) {
           owner = validateGrantIdentity(grant, signer.address);
-          const target = await session.currentTarget(signal);
-          validateGrantForTarget(grant, signer.address, target, session.nowMs());
+          validateGrantForTarget(grant, signer.address, session.trust);
         }
         const shielded = await address(owner, signal);
         return new ServiceKeys(shielded, (items, context) =>
@@ -203,19 +185,9 @@ export function decryptionServiceFromSession(
   };
 }
 
-export function resolvePolicyUrl(
-  network: Network,
-  release: ReleaseTrust | undefined,
-  policyUrl: URL | null | undefined,
-): URL | undefined {
-  if (policyUrl === null) return undefined;
-  if (policyUrl !== undefined) return requireHttpsPolicyUrl(policyUrl);
-  return network === "mainnet" && release === undefined ? defaultPolicyUrl("mainnet") : undefined;
-}
-
 /**
  * `keys` and `decrypt` against `config.endpoint`. Each request names the Quorum
- * key in the signed pin, posts `POST /v1/decryption/operations`, and checks that
+ * key in the pinned trust, posts `POST /v1/decryption/operations`, and checks that
  * reply's Boot Proof together with its App Proof before opening the result.
  */
 export function createDecryptionService(
@@ -233,31 +205,13 @@ export function createDecryptionService(
   ) {
     throw new DecryptionServiceError("InvalidServiceConfig");
   }
-  const network = requireNetwork(config.network);
-  const { nowMs, transport, requestTimeoutMs } = config;
-  const policyUrl = resolvePolicyUrl(network, config.release, config.policyUrl);
-  const trust = connectionTrust(network, config.release);
-  const effectiveNowMs = network === "devnet" && nowMs !== undefined ? nowMs : undefined;
-  const policyStore = createPolicyStore({
-    network,
-    initialPolicy: trust.initialPolicy,
-    releaseAuthorities: trust.releaseAuthorities,
-    mainnetTrust: trust.mainnetTrust,
-    ...(policyUrl ? { policyUrl } : {}),
-    ...(config.policyCacheTtlMs !== undefined ? { cacheTtlMs: config.policyCacheTtlMs } : {}),
-    ...(config.policyRefreshCooldownMs !== undefined
-      ? { refreshCooldownMs: config.policyRefreshCooldownMs }
-      : {}),
-    ...(transport === undefined ? {} : { transport }),
-    ...(effectiveNowMs === undefined ? {} : { nowMs: effectiveNowMs }),
-  });
   return decryptionServiceFromSession(
     createAttestedSession({
       endpoint,
       apiKey: config.apiKey,
-      policyStore,
-      ...(transport === undefined ? {} : { transport }),
+      trust: trustFor(requireNetwork(config.network), config.trust),
+      ...(config.transport === undefined ? {} : { transport: config.transport }),
     }),
-    requestTimeoutMs,
+    config.requestTimeoutMs,
   );
 }

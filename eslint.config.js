@@ -31,9 +31,9 @@ export default [
         {
           patterns: [
             {
-              group: ["@turnkey/*", "@turnkey/*/**"],
+              group: ["@turnkey/*", "@turnkey/*/**", "!@turnkey/crypto"],
               message:
-                "@turnkey/* imports are banned in client/sdk; only examples/turnkey may import @turnkey/sdk-server.",
+                "client/sdk may import only @turnkey/crypto (the attestation verifier); only examples/turnkey may import @turnkey/sdk-server.",
             },
           ],
         },

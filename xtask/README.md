@@ -1,6 +1,6 @@
 # `cargo xtask` operator CLI
 
-Command reference for enclave releases and release-policy ceremonies. The
+Command reference for enclave releases and the pinned network trust. The
 trust model, app bootstrap, the invariants each command enforces, and disaster
 recovery are in [docs/deployment.md](../docs/deployment.md).
 
@@ -15,6 +15,13 @@ Apps, endpoints, hosted operators, and `quorumThreshold` come from
 [release.json](../decryption-service/deploy/release.json). `--operator-id`
 takes an operator UUID or its `name` from that file. No command writes release
 files to git.
+
+`client/sdk/trust/<network>.json` is the trust both clients compile in: the QOS
+namespace, the manifest set, and the Quorum key. `stage` and `review` report
+whether a deployment matches it; `promote` and `rollback` refuse one that does
+not, because pinned clients would reject its replies. While the file is `null`
+(no deployment pinned yet) the commands print a note and skip the trust gate
+and the live check.
 
 ## Enclave upgrade
 
@@ -37,14 +44,14 @@ cargo xtask stage --network mainnet --commit "$commit" [--reproduce] [--image "$
 ### `review`
 
 ```sh
-cargo xtask review --network mainnet --deploy-id "$id" --commit "$commit" [--reproduce] [--image "$ref"] [--policy "$policy_json"]
+cargo xtask review --network mainnet --deploy-id "$id" --commit "$commit" [--reproduce] [--image "$ref"]
 ```
 
 Each operator runs this independently. It repeats the image, provenance, and
 `ManifestV2` checks of `stage` against the deployment fetched from Turnkey,
-checks the manifest nonce against the live deployment and the active policy,
-prints a diff against the live deployment, and reports whether the active
-policy already accepts the candidate.
+requires a manifest nonce no lower than the live deployment's, prints a diff
+against the live deployment, and reports whether the candidate matches the
+pinned trust.
 
 Add one or both of these with `--operator-id` to act after the diff:
 
@@ -59,36 +66,35 @@ is rejected on mainnet. Provision once approvals reach `quorumThreshold`.
 ### `promote`
 
 ```sh
-cargo xtask promote --network mainnet --deploy-id "$id" [--policy "$policy_json"] [--allow-bootstrap]
+cargo xtask promote --network mainnet --deploy-id "$id"
 ```
 
 Run once `tvc deploy get-status --deploy-id "$id"` reports `READY`.
 
 - Prints the current live deployment ID, which is the rollback target.
-- Requires `READY`, re-verifies the `ManifestV2`, and requires the active
-  signed policy (`--policy`, default `client/sdk/releases/<network>.json`) to
-  accept the deployment. Mainnet fails without a policy unless
-  `--allow-bootstrap` is passed (Day-0, before the first ceremony).
+- Requires `READY`, re-verifies the `ManifestV2`, and requires its namespace,
+  manifest set, and Quorum public key, and the `quorumKeyId` and
+  `quorumKeyEpoch` of `release.json`, to equal the pinned trust.
 - Runs `tvc app set-live-deploy`, unless `$id` is already live.
-- Sends an encrypted `PublicKeys` request to the app endpoint and verifies the
-  App Proof, the decrypted result, the served `ManifestV2`, and the Nitro Boot
-  Proof against `$id`'s manifest digest, retrying for 30 seconds. On failure it
-  prints the `rollback` command.
+- Sends an encrypted `PublicKeys` request to the app endpoint, verifies the
+  reply as a pinned client does (Boot Proof, App Proof, decrypted result), and
+  requires the replica's manifest hash to be `$id`'s, retrying for 30 seconds.
+  On failure it prints the `rollback` command.
 
 ### `rollback`
 
 ```sh
-cargo xtask rollback --network mainnet --deploy-id "$previous_id" [--policy "$policy_json"]
+cargo xtask rollback --network mainnet --deploy-id "$previous_id"
 ```
 
-Requires `$previous_id` to be `READY` and accepted by the active signed policy,
-sets it live, and runs the same live verification as `promote`.
+Requires `$previous_id` to match the pinned trust and be `READY`, sets it
+live, and runs the same live check as `promote`.
 
 ### `devnet`
 
 ```sh
 cargo xtask devnet --commit "$commit" [--operator-id "$op1" --operator-id "$op2"] \
-  [--reproduce] [--image "$ref"] [--deploy-id "$id"] [--policy "$pin_json"] [--endpoint "https://devnet.helius-rpc.com"]
+  [--reproduce] [--image "$ref"] [--deploy-id "$id"] [--endpoint "https://devnet.helius-rpc.com"]
 ```
 
 Stages, approves, provisions, waits up to 5 minutes for `READY`, promotes, and
@@ -97,83 +103,26 @@ verifies live, in one command. Without `--operator-id` it uses the first
 `--deploy-id` to resume.
 
 With `--endpoint` (or `SPR_E2E_ENDPOINT`) it then runs the `hosted_operations`
-`PublicKeys` + `Decrypt` round-trip against that endpoint. This needs
-`SPR_E2E_API_KEY` and a devnet policy pin (`--policy`, default
-`client/sdk/releases/devnet.json`).
+`PublicKeys` + `Decrypt` round-trip against that endpoint, with the API key in
+`SPR_E2E_API_KEY`.
 
-## Release policy ceremony
+A QOS runtime upgrade is the same procedure: update `qosVersion` in
+`release.json`, then `stage`, `review` (approve and provision), and `promote`.
+Clients take the expected PCRs from the approved manifest, so it needs no
+client change.
 
-Needed for Day-0 bootstrap, renewal before `expiresAtMs`, raising
-`minimumManifestNonce`, a QOS PCR transition, or `manifestSet` rotation.
-
-### `policy propose`
-
-```sh
-cargo xtask policy propose --network mainnet \
-  [--minimum-manifest-nonce N] [--revocation-epoch E] [--valid-days D] \
-  [--extra-qos-pcrs next-qos-pcrs.json] [--previous-policy current-mainnet.json] \
-  [--out policy-proposal.json]
-```
-
-Verifies the live enclave as `promote` does, builds a policy from the live
-deployment and `release.json`, checks `MainnetTrust` bounds and monotonicity
-against the previous policy (`--previous-policy`, default the bundled one), and
-writes the policy with its signing digest. Unset floors default to the previous
-policy's; `--valid-days` defaults to the trust root's maximum lifetime
-(`policyValidityDays` from `release.json` on devnet).
-
-On devnet, `--devnet-sign` signs with a one-time authority key and writes a
-release pin to `client/sdk/releases/devnet.json` instead.
-
-### `policy sign`
+## Trust pin
 
 ```sh
-cargo xtask policy sign policy-proposal.json --key-id release-1 \
-  (--secret-key-env RELEASE_AUTHORITY_1_KEY | --secret-key-file key.hex) [--out release-1.sig.json]
+cargo xtask trust mainnet --deploy-id "$id"
 ```
 
-Each Release Authority checks the proposal and signs its digest offline. The
-key is a 32-byte hex P-256 scalar read from an env var or a file, never from
-argv. An HSM or KMS signer can instead produce the fragment directly:
-`{ "keyId": "...", "signature": "<64-byte lower-hex low-S>" }`.
+Verifies the `ManifestV2` of `$id` as `promote` does and writes
+`client/sdk/trust/<network>.json` from its namespace, manifest set, and Quorum
+public key, plus `quorumKeyId` and `quorumKeyEpoch` from `release.json`.
 
-### `policy assemble`
-
-```sh
-cargo xtask policy assemble policy-proposal.json release-1.sig.json release-2.sig.json \
-  [--previous-policy current-mainnet.json] [--verify-live] [--out mainnet-policy.json] [--write-bundled-fallback]
-```
-
-Mainnet only. Verifies the proposal digest, fragment bindings, the signature
-threshold, `MainnetTrust` bounds, and monotonicity. `--verify-live` also checks
-the live enclave against the policy. `--write-bundled-fallback` also writes
-`client/sdk/releases/mainnet.json` for the next SDK release.
-
-It prints the upload command for the policy CDN
-([URLs and headers](../docs/deployment.md#dynamic-signed-release-policy)):
-
-```sh
-aws s3 cp mainnet-policy.json s3://zolana-proving-keys/decryption-policy/mainnet.json \
-  --content-type application/json --cache-control "public, max-age=300"
-```
-
-For an urgent revocation use `--cache-control "no-cache"`.
-
-### `policy verify`
-
-```sh
-cargo xtask policy verify mainnet-policy.json --network mainnet [--previous-policy previous.json] [--verify-live]
-```
-
-Verifies a signed policy (a release pin on devnet) and reports its remaining
-lifetime: warning under 14 days, critical under 7.
-
-## Zero-downtime QOS runtime upgrade
-
-1. `policy propose --network mainnet --extra-qos-pcrs new-qos-pcrs.json`, sign,
-   assemble, and upload the two-PCR transition policy.
-2. Wait at least one client cache TTL (5 minutes).
-3. Update `qosVersion` and `qosIdentityPcrs` in `release.json`, then `stage`,
-   `review`, and `promote` the new deployment.
-4. Once stable, propose, sign, assemble, and upload a policy without
-   `--extra-qos-pcrs`.
+Run it after the first deployment of a network is live, and whenever the
+operator set, its threshold, or the Quorum key changes. Commit the file and
+release both SDKs: clients accept the deployment only once they ship it, and
+clients on the old pin stop accepting the network when the new deployment goes
+live.

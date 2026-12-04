@@ -17,6 +17,12 @@ const keys = await service.keys(owner);
 
 `address` is the destination for an owner who has not registered a wallet; pass it to the SPR transfer builder. `keys` fetches the shielded keys and does not decrypt. `keys.decrypt` opens UTXOs and returns the nullifier secret with the plaintexts. A spend that has not opened UTXOs calls `nullifierSecret()` once and passes that secret to the SPR prover. Call `keys.destroy()` when finished.
 
-Devnet uses the release bundled in [releases/devnet.json](releases/devnet.json); pass `release` to use another. Mainnet trust anchors are compiled in from [trust/mainnet.json](trust/mainnet.json) and a supplied `release` cannot replace them. None ship yet, so `network: "mainnet"` fails with `ReleaseNotPinned`.
+## Trust
+
+The client is built from a network, which selects a pinned `NetworkTrust` compiled into the package: the QOS namespace, the manifest set (operator keys and threshold), and the Quorum key. Devnet is pinned in [trust/devnet.json](trust/devnet.json). Mainnet is not pinned yet ([trust/mainnet.json](trust/mainnet.json) is `null`), so `network: "mainnet"` fails with `ReleaseNotPinned`. Pass `trust` to use another `NetworkTrust` for a test or custom deployment; it must be for the same `network`.
+
+There is no policy URL and nothing is fetched besides the operation itself. Before opening a reply the client checks that a threshold of the pinned operators approved the replica's QOS manifest for the pinned namespace and Quorum key, then has `verifyWithQosPolicy` from `@turnkey/crypto` check the AWS Nitro attestation against that manifest's hash and PCR0-3, then checks that the App Proof binds this request and result. Any Boot Proof failure is `BootProofUnverified`.
+
+Limits: changing the operator set or the Quorum key needs a new SDK release. The client cannot refuse an older approved build that still holds the Quorum key. Certificate-chain checking is Turnkey's: signatures up to the pinned AWS root, without validity, CA, or path-length checks on intermediates and without an attestation freshness check.
 
 [Examples](../../examples/typescript) · [Turnkey flow](../../examples/turnkey)

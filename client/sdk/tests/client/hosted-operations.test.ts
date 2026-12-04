@@ -1,4 +1,5 @@
-// Covers INV-13, INV-18, INV-28 (live hosted operations end-to-end UTXO decryption; gated by SPR_E2E_* env vars).
+// Covers INV-05, INV-13, INV-18 (live hosted operations end-to-end UTXO decryption against the compiled-in
+// devnet trust, or the `NetworkTrust` file named by SPR_E2E_TRUST; gated by SPR_E2E_ENDPOINT and an API key).
 
 import { readFileSync } from "node:fs";
 import { generateKeyPairSigner } from "@solana/kit";
@@ -10,16 +11,15 @@ import { createDecryptionService } from "../../src/client/decryption.js";
 import type { DecryptionServiceTransport } from "../../src/connection/http.js";
 import { qosDecrypt } from "../../src/crypto/qos.js";
 import { decodeLowerHex } from "../../src/wire/encoding.js";
-import type { ReleaseTrust } from "../../src/wire/releases.js";
+import type { NetworkTrust } from "../../src/wire/trust.js";
 
 const endpoint = process.env["SPR_E2E_ENDPOINT"];
 const apiKey = process.env["HELIUS_API_KEY"] ?? process.env["API_KEY"];
-const pinPath = process.env["SPR_E2E_RELEASE_PIN"];
+const trustPath = process.env["SPR_E2E_TRUST"];
 
-it.skipIf(!endpoint || !apiKey || !pinPath)(
+it.skipIf(!endpoint || !apiKey)(
   "opens one UTXO for its owner",
   async () => {
-    const release = JSON.parse(readFileSync(pinPath!, "utf8")) as ReleaseTrust;
     const seen: { body: string; text: string }[] = [];
     const transport: DecryptionServiceTransport = {
       async fetch(url, init) {
@@ -34,7 +34,7 @@ it.skipIf(!endpoint || !apiKey || !pinPath)(
       network: "devnet",
       endpoint: new URL(endpoint!),
       apiKey: apiKey!,
-      release,
+      ...(trustPath ? { trust: JSON.parse(readFileSync(trustPath, "utf8")) as NetworkTrust } : {}),
       transport,
     });
     const owner = await generateKeyPairSigner();

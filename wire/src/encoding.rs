@@ -459,13 +459,6 @@ impl Write for HashWriter {
     }
 }
 
-/// Streams `SHA-256(domain || 0x00 || JCS(value))` with zero intermediate string allocation.
-pub(crate) fn jcs_domain_hash(domain: &[u8], value: &Value) -> Result<[u8; SHA256_LEN], TvcError> {
-    let mut writer = HashWriter::new(domain);
-    write_jcs(&mut writer, value)?;
-    Ok(writer.finalize())
-}
-
 /// RFC 8785 JSON Canonicalization Scheme over a JSON value.
 pub fn canonicalize_json_value(value: &Value) -> Result<String, TvcError> {
     let mut out = Vec::new();

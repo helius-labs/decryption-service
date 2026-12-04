@@ -30,10 +30,7 @@ pub enum ClientError {
 impl Display for ClientError {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
-            Self::Protocol(error) => match error.detail {
-                Some(detail) => write!(f, "{error}: {detail}"),
-                None => Display::fmt(error, f),
-            },
+            Self::Protocol(error) => Display::fmt(error, f),
             Self::Transport => f.write_str("Transport"),
             Self::RateLimited { .. } => f.write_str("RateLimited"),
             Self::ResponseTooLarge => f.write_str("ResponseTooLarge"),

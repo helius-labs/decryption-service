@@ -30,3 +30,7 @@ async fn main() -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(cli.host, cli.port)).await?;
     serve(listener, service).await
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/cli.rs"]
+mod tests;

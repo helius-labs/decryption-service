@@ -9,7 +9,7 @@ import {
 
 import { awaitWithSignal } from "../connection/http.js";
 import { checkSignedRequestByteSize, sealedExchangeJson } from "../connection/operations.js";
-import type { DecryptionServiceSession, ServiceTarget } from "../connection/session.js";
+import type { DecryptionServiceSession } from "../connection/session.js";
 import { API_VERSION, ED25519_SIGNATURE_LEN, SHA256_LEN } from "../wire/constants.js";
 import { decodeDecimalU64, encodeLowerHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
@@ -23,6 +23,7 @@ import {
   type ServiceResult,
   type ViewGrant,
 } from "../wire/protocol.js";
+import type { NetworkTrust } from "../wire/trust.js";
 
 const EMPTY_SIGNATURE = "00".repeat(ED25519_SIGNATURE_LEN);
 const OPERATION_KINDS = { PublicKeys: "ServicePublicKeys", Decrypt: "ServiceDecrypt" } as const;
@@ -72,42 +73,37 @@ export function validateGrantIdentity(grant: ViewGrant, signerAddress: string): 
 export function validateGrantForTarget(
   grant: ViewGrant,
   signerAddress: string,
-  target: ServiceTarget,
-  nowMs: bigint,
+  trust: NetworkTrust,
 ): void {
   validateGrantIdentity(grant, signerAddress);
-  if (grant.network !== target.network) {
+  if (grant.network !== trust.network) {
     throw new DecryptionServiceError("NetworkMismatch");
   }
-  if (grant.quorum_key_id !== target.quorumKeyId) {
+  if (grant.quorum_key_id !== trust.quorumKeyId) {
     throw new DecryptionServiceError("ReleaseBindingMismatch");
   }
-  if (grant.quorum_key_epoch !== target.quorumKeyEpoch) {
+  if (grant.quorum_key_epoch !== trust.quorumKeyEpoch) {
     throw new DecryptionServiceError("QuorumKeyEpochMismatch");
   }
   acceptViewGrantWindow(
     decodeDecimalU64(grant.not_before_ms),
     decodeDecimalU64(grant.expiry_ms),
-    nowMs,
+    BigInt(Date.now()),
   );
 }
 
-/** Check the pin's window and allowed operations, and build the response key, before the owner signs a batch. */
+/** Builds the response key and checks the request ceiling before the owner signs a batch. */
 export async function executeServiceCall<T extends ServiceCall>(
   session: DecryptionServiceSession,
   call: T,
   signal: AbortSignal,
 ): Promise<ServiceCallResult<T>> {
   signal.throwIfAborted();
-  const target = await session.currentTarget(signal);
-  session.requirePolicyWindow();
-  if (!target.allowedOperations.includes(OPERATION_KINDS[call.type])) {
-    throw new DecryptionServiceError("ReleaseBindingMismatch");
-  }
+  const { trust } = session;
   const responseSecret = p256.utils.randomPrivateKey();
   try {
     if (call.type === "Decrypt" && call.grant) {
-      validateGrantForTarget(call.grant, call.owner.address, target, session.nowMs());
+      validateGrantForTarget(call.grant, call.owner.address, trust);
     }
     const { owner, operation } = call.type === "Decrypt"
       ? {
@@ -124,17 +120,17 @@ export async function executeServiceCall<T extends ServiceCall>(
     let request: ServiceRequest = {
       version: API_VERSION,
       request_id: encodeLowerHex(crypto.getRandomValues(new Uint8Array(SHA256_LEN))),
-      quorum_key_id: target.quorumKeyId,
-      quorum_key_epoch: target.quorumKeyEpoch,
+      quorum_key_id: trust.quorumKeyId,
+      quorum_key_epoch: trust.quorumKeyEpoch,
       client_response_public_key: encodeLowerHex(p256.getPublicKey(responseSecret, false)),
       operation,
     };
     const { digest: requestDigest, signedInnerBytes } = serviceRequestDigestAndSignedLen(request);
-    checkSignedRequestByteSize(target, signedInnerBytes);
+    checkSignedRequestByteSize(trust, signedInnerBytes);
     if (owner) {
       const message = decryptMessage(
         new Uint8Array(addressEncoder.encode(operation.signer)),
-        target.network,
+        trust.network,
         requestDigest,
       );
       signal.throwIfAborted();
@@ -142,10 +138,8 @@ export async function executeServiceCall<T extends ServiceCall>(
       request = { ...request, operation: { ...operation, signature: encodeLowerHex(signature) } };
     }
 
-    session.requirePolicyWindow();
     const result = await sealedExchangeJson<ServiceResult>(
       session,
-      target,
       {
         request,
         requestDigest,

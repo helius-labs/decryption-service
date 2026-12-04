@@ -116,7 +116,12 @@ impl Drop for TempDockerImage {
     }
 }
 
-fn measure_pivot_digest(image: &str) -> Result<String> {
+/// Runs a release check to completion; injected so tests can observe which checks a network requires.
+type RunCheck<'a> = &'a dyn Fn(&mut Command) -> Result<()>;
+/// Runs a command and returns its stdout.
+type CaptureOutput<'a> = &'a dyn Fn(&mut Command) -> Result<Vec<u8>>;
+
+fn measure_pivot_digest(image: &str, capture: CaptureOutput<'_>) -> Result<String> {
     let output = capture(Command::new("docker").args([
         "run",
         "--rm",
@@ -189,11 +194,16 @@ fn reproduce_pivot_digest(commit: &str) -> Result<String> {
             ])
             .arg(build_dir.path()),
     )?;
-    measure_pivot_digest(&temp_image.tag)
+    measure_pivot_digest(&temp_image.tag, &capture)
 }
 
 impl ReleaseContext<'_> {
-    fn resolve_image(&self, commit: &str, explicit: Option<&str>) -> Result<String> {
+    fn resolve_image(
+        &self,
+        commit: &str,
+        explicit: Option<&str>,
+        capture: CaptureOutput<'_>,
+    ) -> Result<String> {
         let repository = &self.config.image_repository;
         let label = release_label(commit)?;
         if let Some(image) = explicit {
@@ -219,13 +229,26 @@ impl ReleaseContext<'_> {
         explicit_image: Option<&str>,
         reproduce: bool,
     ) -> Result<(String, String)> {
-        let image = self.resolve_image(commit, explicit_image)?;
+        self.resolve_and_verify_image_with(commit, explicit_image, reproduce, &run, &capture)
+    }
+
+    /// `resolve_and_verify_image` with the provenance check runner and the `docker` output
+    /// runner injected (a local `--reproduce` build still runs the real tools).
+    pub(crate) fn resolve_and_verify_image_with(
+        &self,
+        commit: &str,
+        explicit_image: Option<&str>,
+        reproduce: bool,
+        run: RunCheck<'_>,
+        capture: CaptureOutput<'_>,
+    ) -> Result<(String, String)> {
+        let image = self.resolve_image(commit, explicit_image, capture)?;
         let repository = &self.config.image_repository;
         let digest = image_digest(&image, repository, Some(commit))?;
         if self.network == Network::Mainnet {
             run(&mut provenance_command(repository, digest, commit))?;
         }
-        let pivot_digest = measure_pivot_digest(&image)?;
+        let pivot_digest = measure_pivot_digest(&image, capture)?;
         if reproduce {
             let reproduced = reproduce_pivot_digest(commit)?;
             ensure!(
