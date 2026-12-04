@@ -24,7 +24,7 @@ impl ReleaseContext<'_> {
             approve_hosted_deployment(&deploy_id, operator_id, false)?;
         }
         for operator_id in &operator_ids {
-            provision_hosted_share(&deploy_id, operator_id, deadline)?;
+            provision_hosted_share(&deploy_id, operator_id, false, deadline)?;
         }
         let what = format!("deployment {deploy_id} to become READY");
         wait_for(&what, deadline, || {

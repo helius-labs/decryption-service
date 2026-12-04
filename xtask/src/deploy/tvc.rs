@@ -247,13 +247,23 @@ pub(super) fn approve_hosted_deployment(
     Ok(())
 }
 
-/// Retries until `deadline` while the enclave has no provisioning bundle yet.
+/// Interactively, `tvc` shows the manifest and asks the operator itself. Otherwise this retries
+/// until `deadline` while the enclave has no provisioning bundle yet.
 pub(super) fn provision_hosted_share(
     deploy_id: &str,
     operator_id: &str,
+    interactive: bool,
     deadline: Instant,
 ) -> Result<()> {
     let sh = Shell::new()?;
+    if interactive {
+        cmd!(
+            sh,
+            "tvc deploy provision --deploy-id {deploy_id} --operator-id {operator_id}"
+        )
+        .run()?;
+        return Ok(());
+    }
     let what = format!("operator {operator_id} to provision its share of {deploy_id}");
     wait_for(&what, deadline, || {
         let output = tvc(
@@ -265,6 +275,7 @@ pub(super) fn provision_hosted_share(
                 deploy_id,
                 "--operator-id",
                 operator_id,
+                "--dangerous-skip-interactive",
             ],
         )
         .ignore_status()
@@ -272,8 +283,12 @@ pub(super) fn provision_hosted_share(
         if output.status.success() {
             return Ok(ControlFlow::Break(()));
         }
-        let error = String::from_utf8_lossy(&output.stderr);
-        let error = error.trim().lines().last().unwrap_or_default();
+        // In JSON mode `tvc` reports the error as the last line of stdout.
+        let error = [&output.stdout, &output.stderr].map(|out| String::from_utf8_lossy(out));
+        let error = error
+            .iter()
+            .find_map(|out| out.trim().lines().last())
+            .unwrap_or_default();
         ensure!(
             serde_json::from_str(error).is_ok_and(|error| is_retryable_tvc_error(&error)),
             "tvc deploy provision failed for operator {operator_id}: {error}"

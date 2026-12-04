@@ -6,8 +6,10 @@ recovery are in [docs/deployment.md](../docs/deployment.md).
 
 ## Prerequisites
 
-- `tvc`, logged in (`tvc login`), or `TVC_ORG_ID`, `TVC_API_KEY_PUBLIC`, and
-  `TVC_API_KEY_PRIVATE` set (all three or none).
+- `tvc` 0.21.0 or later (`cargo install tvc --version 0.21.0 --locked`),
+  logged in (`tvc login`), or with `TVC_ORG_ID`, `TVC_API_KEY_PUBLIC`, and
+  `TVC_API_KEY_PRIVATE` set (all three or none). From 0.21.0 it verifies that
+  hosted operator and Quorum key creation ran in Turnkey's Signer enclave.
 - Docker, to measure `/tvc_app` and for `--reproduce`.
 - `gh`, to verify SLSA provenance on mainnet.
 
@@ -61,8 +63,8 @@ cargo xtask review ... --approve --operator-id "$operator"    # tvc deploy appro
 cargo xtask review ... --provision --operator-id "$operator"  # tvc deploy provision
 ```
 
-Both ask you to type `approve <deploy_id>` first, and `tvc deploy approve` then
-shows the manifest and asks again. `--yes` skips both prompts and is rejected
+Both ask you to type `approve <deploy_id>` first, and `tvc` then shows the
+manifest and asks again. `--yes` skips both prompts and is rejected
 on mainnet. Provision once approvals reach `quorumThreshold`.
 
 ### `promote`
