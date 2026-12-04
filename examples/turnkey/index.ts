@@ -24,6 +24,9 @@ async function main(): Promise<void> {
     const send = sendAndConfirmFactory(zolana, sender);
 
     const wallet = new Wallet({ identity: keys.address() });
+    // The local wallet keeps what earlier runs swept into it, so the final check is relative.
+    await syncWallet({ client: zolana, wallet, keys });
+    const before = wallet.balance(SOL_MINT);
     const deposit = await buildDepositTransaction({
       client: zolana,
       feePayer: sender.address,
@@ -70,7 +73,7 @@ async function main(): Promise<void> {
       keys,
       config: { requireSlot: sweepTx.slot },
     });
-    expectBalance("sweep", own.balance(SOL_MINT), AMOUNT, 1);
+    expectBalance("sweep", own.balance(SOL_MINT), before.amount + AMOUNT, before.utxos.length + 1);
     console.log(`sweep recipient=${recipient.address} private_balance=${AMOUNT} tx=${sweepTx.signature}`);
   } finally {
     spendKeys?.destroy();

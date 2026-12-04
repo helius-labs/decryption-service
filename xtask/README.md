@@ -78,7 +78,7 @@ Run once `tvc deploy get-status --deploy-id "$id"` reports `READY`.
 - Runs `tvc app set-live-deploy`, unless `$id` is already live.
 - Sends an encrypted `PublicKeys` request to the app endpoint, verifies the
   reply as a pinned client does (Boot Proof, App Proof, decrypted result), and
-  requires the replica's manifest hash to be `$id`'s, retrying for 30 seconds.
+  requires the replica's manifest hash to be `$id`'s, retrying for 3 minutes while replicas roll over.
   On failure it prints the `rollback` command.
 
 ### `rollback`

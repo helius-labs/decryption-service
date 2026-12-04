@@ -48,7 +48,8 @@ struct TurnkeyCutover<'a, 'c> {
 }
 
 impl CutoverOps for TurnkeyCutover<'_, '_> {
-    const LIVE_CHECK_WINDOW: Duration = Duration::from_secs(30);
+    // Replicas of the previous deployment kept answering for over a minute after a devnet cutover.
+    const LIVE_CHECK_WINDOW: Duration = Duration::from_secs(180);
 
     fn live_deployment_id(&self) -> Result<Option<String>> {
         live_deployment_id(&self.release.app.app_id)
@@ -114,6 +115,7 @@ impl ReleaseContext<'_> {
             return Ok(());
         };
         let deadline = Instant::now() + O::LIVE_CHECK_WINDOW;
+        let mut waiting = false;
         loop {
             let checked = ops.live_manifest_hash(trust).and_then(|hash| {
                 let live = encode_lower_hex(&hash);
@@ -133,7 +135,16 @@ impl ReleaseContext<'_> {
                     return Ok(());
                 }
                 Err(err) if Instant::now() >= deadline => return Err(err),
-                Err(_) => thread::sleep(POLL_INTERVAL),
+                Err(err) => {
+                    if !waiting {
+                        println!(
+                            "live check not passing yet ({err:#}); retrying for up to {}s while replicas roll over",
+                            O::LIVE_CHECK_WINDOW.as_secs()
+                        );
+                        waiting = true;
+                    }
+                    thread::sleep(POLL_INTERVAL);
+                }
             }
         }
     }
