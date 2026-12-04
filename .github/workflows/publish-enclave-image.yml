@@ -120,10 +120,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends pkgconf libpcsclite-dev
           cargo install tvc --version "$TVC_VERSION" --locked
-      - name: Deploy to devnet
+      # `tvc deploy approve` and `provision` look the hosted operators up in a login
+      # profile, which the API key environment variables alone do not give them.
+      - name: Write the tvc profile
         env:
           TVC_ORG_ID: ${{ secrets.TVC_ORG_ID }}
           TVC_API_KEY_PUBLIC: ${{ secrets.TVC_API_KEY_PUBLIC }}
           TVC_API_KEY_PRIVATE: ${{ secrets.TVC_API_KEY_PRIVATE }}
+        run: |
+          umask 077
+          dir="$HOME/.config/turnkey"
+          mkdir -p "$dir"
+          jq -n --arg public "$TVC_API_KEY_PUBLIC" --arg private "$TVC_API_KEY_PRIVATE" \
+            '{public_key: $public, private_key: $private, curve: "p256"}' > "$dir/api_key.json"
+          sed -e "s|@TVC_ORG_ID@|$TVC_ORG_ID|" -e "s|@TVC_API_KEY_PATH@|$dir/api_key.json|" \
+            decryption-service/deploy/devnet/tvc.ci.config.toml > "$dir/tvc.config.toml"
+      - name: Deploy to devnet
+        env:
           HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
         run: cargo xtask devnet --commit "$GITHUB_SHA" --endpoint https://devnet.helius-rpc.com

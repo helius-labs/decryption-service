@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize};
 use tokio::runtime::{Builder, Runtime};
 use turnkey_client::generated::external::data::v1::TvcDeployment;
@@ -21,11 +21,19 @@ pub(crate) fn tvc<'a>(sh: &'a Shell, args: &[&str]) -> Cmd<'a> {
     cmd!(sh, "tvc --non-interactive --message-format json {args...}")
 }
 
-/// Runs `tvc` and decodes the last line it prints.
+/// Runs `tvc` and decodes the last line it prints, which on failure is its error.
 pub(crate) fn tvc_json<T: DeserializeOwned>(args: &[&str]) -> Result<T> {
     let sh = Shell::new()?;
-    let output = tvc(&sh, args).read()?;
-    serde_json::from_str(output.lines().last().unwrap_or_default()).context("decode TVC response")
+    let output = tvc(&sh, args).ignore_status().output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let last = stdout.trim().lines().last().unwrap_or_default();
+    ensure!(
+        output.status.success(),
+        "tvc {} failed: {last}{}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_str(last).context("decode TVC response")
 }
 
 /// The Turnkey login `tvc` uses: its environment variables, or else its `tvc login` profile.
