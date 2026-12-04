@@ -8,11 +8,15 @@ use serde_json::json;
 use spr_decryption_wire::protocol::Network;
 
 use crate::config::{ReleaseConfig, ReleaseContext};
-use crate::deploy::{
-    check_candidate_nonce, confirm_operator_approval, format_review_diff, image_digest,
-    is_retryable_tvc_error, normalize_deployment_image, parse_deployment_ready,
-    parse_manifest_approval_outcome, parse_repo_digest, provenance_command, rollback_hint,
-    DeploymentSummary,
+use crate::deploy::cutover::rollback_hint;
+use crate::deploy::image::{
+    image_digest, normalize_deployment_image, parse_repo_digest, provenance_command,
+};
+use crate::deploy::manifest::DeploymentSummary;
+use crate::deploy::review::{confirm_operator_approval, format_review_diff};
+use crate::deploy::tvc::{
+    check_candidate_nonce, is_retryable_tvc_error, parse_deployment_ready,
+    parse_manifest_approval_outcome,
 };
 
 #[test]

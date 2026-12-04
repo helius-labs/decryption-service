@@ -43,7 +43,7 @@ fn service_with_quorum_seed_and_network(quorum_seed: u8, network: Network) -> Se
     let ephemeral = P256Pair::generate().unwrap();
     let mut release = testing::release();
     release.network = network;
-    Service::new(release, ephemeral, quorum)
+    testing::unattested_service(release, ephemeral, quorum)
 }
 
 fn service_with_quorum_seed(quorum_seed: u8) -> Service {

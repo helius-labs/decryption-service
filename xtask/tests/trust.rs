@@ -9,9 +9,11 @@ use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::NetworkTrust;
 
 use crate::config::{ReleaseConfig, ReleaseContext};
-use crate::deploy::{expected_pivot_args, read_trust, Approved, TurnkeyDeployment};
+use crate::deploy::manifest::{Approved, TurnkeyDeployment};
+use crate::deploy::trust::read_trust;
+use crate::deploy::tvc::expected_pivot_args;
 
-const DEVNET_TRUST_JSON: &str = include_str!("../../client/sdk/trust/devnet.json");
+const DEVNET_TRUST_JSON: &str = include_str!("../../wire/trust/devnet.json");
 const RELEASE_ID: &str = "0123456789ab";
 
 pub(super) fn release_config() -> ReleaseConfig {

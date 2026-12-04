@@ -12,11 +12,13 @@ use spr_decryption_wire::error::{ErrorCode, TvcError};
 use spr_decryption_wire::protocol::{AppProof, Network};
 use spr_decryption_wire::trust::NetworkTrust;
 
-use crate::attestation::{is_from_the_future, now_ms, verify_boot_proof, BootProof, VerifiedBoot};
+use crate::attestation::{
+    aws_root_der, is_from_the_future, now_ms, verify_boot_proof, BootProof, VerifiedBoot,
+};
 use crate::ClientError;
 
-const DEVNET_TRUST_JSON: &str = include_str!("../../../sdk/trust/devnet.json");
-const MAINNET_TRUST_JSON: &str = include_str!("../../../sdk/trust/mainnet.json");
+const DEVNET_TRUST_JSON: &str = include_str!("../../../../wire/trust/devnet.json");
+const MAINNET_TRUST_JSON: &str = include_str!("../../../../wire/trust/mainnet.json");
 const MAX_VERIFIED_BOOTS: usize = 64;
 
 /// The trust compiled in for `network`: its namespace, manifest set, and Quorum key.
@@ -80,7 +82,9 @@ fn verified_boot_key(
 pub(crate) struct Session {
     endpoint: String,
     trust: NetworkTrust,
-    now_ms: fn() -> u64,
+    /// The certificate every attestation must chain to: the AWS Nitro root.
+    pub(crate) root_der: Vec<u8>,
+    pub(crate) now_ms: fn() -> u64,
     verified_boots: Mutex<VerifiedBoots>,
 }
 
@@ -90,15 +94,10 @@ impl Session {
         Ok(Self {
             endpoint,
             trust,
+            root_der: aws_root_der()?,
             now_ms,
             verified_boots: Mutex::default(),
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_clock(mut self, now_ms: fn() -> u64) -> Self {
-        self.now_ms = now_ms;
-        self
     }
 
     pub(crate) fn endpoint(&self) -> &str {
@@ -127,7 +126,7 @@ impl Session {
         {
             return Ok(verified);
         }
-        let verified = verify_boot_proof(&app_proof_key, boot, &self.trust, now)?;
+        let verified = verify_boot_proof(&self.root_der, &app_proof_key, boot, &self.trust, now)?;
         self.verified_boots().insert(key, verified);
         Ok(verified)
     }

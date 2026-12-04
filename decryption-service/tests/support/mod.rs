@@ -1,11 +1,15 @@
 //! What tests of an application here share: a release, HTTP helpers, and a client's half of the envelope.
 
 use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::{BodyExt as _, Full};
-use qos_p256::{encrypt::P256EncryptPair, P256Public};
+use qos_nsm::types::{NsmErrorCode, NsmRequest, NsmResponse};
+use qos_nsm::{nitro, NsmProvider};
+use qos_p256::{encrypt::P256EncryptPair, P256Pair, P256Public};
+use serde_json::value::RawValue;
 use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::crypto::{result_digest, verify_p256_message};
 use spr_decryption_wire::encoding::parse_strict_json;
@@ -14,9 +18,12 @@ use spr_decryption_wire::protocol::{
 };
 use zeroize::Zeroizing;
 
+use crate::enclave::clock::{NsmClock, NSM_MAX_STALENESS};
 use crate::enclave::Service;
 use crate::http::handle_request;
+use crate::http::limits::{ConcurrencyLimits, InFlightLimiter};
 use crate::http::response::ResponseBody;
+use crate::ops::keys;
 use crate::Release;
 
 pub type TestBody = Full<Bytes>;
@@ -41,6 +48,51 @@ pub fn release() -> Release {
         quorum_key_id: "quorum-test".to_owned(),
         quorum_key_epoch: 1,
     }
+}
+
+/// An NSM that answers clock queries with the system time and attests nothing.
+struct SystemNsm;
+
+impl NsmProvider for SystemNsm {
+    fn nsm_process_request(&self, _: NsmRequest) -> NsmResponse {
+        NsmResponse::Error(NsmErrorCode::InternalError)
+    }
+
+    fn timestamp_ms(&self) -> Result<u64, nitro::AttestError> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        Ok(now.as_millis() as u64)
+    }
+}
+
+/// A service with no Boot Proof, whose clock is anchored to the system time.
+pub fn unattested_service(release: Release, ephemeral: P256Pair, quorum: P256Pair) -> Service {
+    let now_ms = SystemNsm.timestamp_ms().unwrap();
+    let clock = NsmClock::new(
+        Arc::new(SystemNsm),
+        now_ms,
+        Instant::now(),
+        NSM_MAX_STALENESS,
+    );
+    Service {
+        master_seed: keys::master_seed(&quorum),
+        release,
+        ephemeral,
+        quorum,
+        boot_proof: None,
+        attestation_timestamp_ms: 0,
+        clock: Arc::new(clock.unwrap()),
+        limits: InFlightLimiter::new(ConcurrencyLimits::default()),
+    }
+}
+
+/// `service` with `null` standing in for the Boot Proof.
+pub fn with_boot_proof(mut service: Service) -> Service {
+    service.boot_proof = Some(Arc::from(RawValue::from_string("null".to_owned()).unwrap()));
+    service
+}
+
+pub fn service(release: Release, ephemeral: P256Pair, quorum: P256Pair) -> Service {
+    with_boot_proof(unattested_service(release, ephemeral, quorum))
 }
 
 /// `plaintext` encrypted to the running Quorum key, as a client sends it.

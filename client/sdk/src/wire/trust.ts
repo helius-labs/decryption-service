@@ -1,5 +1,5 @@
-import devnet from "../../trust/devnet.json";
-import mainnet from "../../trust/mainnet.json";
+import devnet from "../../../../wire/trust/devnet.json";
+import mainnet from "../../../../wire/trust/mainnet.json";
 import { parseQosP256Public } from "../crypto/qos.js";
 import { MAX_IDENTIFIER_LEN, MIN_MAINNET_THRESHOLD } from "./constants.js";
 import { assertExactObjectKeys, decodeDecimalU64, decodeLowerHex } from "./encoding.js";

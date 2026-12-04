@@ -58,3 +58,9 @@ The derivation table and key schedule are in the spec under
 `just regenerate-wire-fixtures` updates the shared byte vectors in
 [`fixtures/`](fixtures) and their [SHA-256 manifest](fixtures/MANIFEST.json).
 Rust and TypeScript check the committed bytes.
+
+## Trust pins
+
+[`trust/<network>.json`](trust) holds each network's `NetworkTrust`. Both clients
+compile these files in, and `cargo xtask trust` writes them. `null` means the
+network is not pinned yet.

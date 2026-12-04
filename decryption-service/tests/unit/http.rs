@@ -15,7 +15,7 @@ use crate::tests::testing;
 fn service() -> Arc<Service> {
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    Arc::new(Service::new(testing::release(), ephemeral, quorum).with_test_boot_proof())
+    Arc::new(testing::service(testing::release(), ephemeral, quorum))
 }
 
 #[tokio::test]
@@ -78,8 +78,7 @@ async fn stalled_body_times_out_after_60_seconds_and_frees_its_in_flight_slot() 
         max_in_flight_per_project: 1,
     };
     let service = Arc::new(
-        Service::new(testing::release(), ephemeral, quorum)
-            .with_test_boot_proof()
+        testing::service(testing::release(), ephemeral, quorum)
             .with_concurrency_limits(limits)
             .unwrap(),
     );

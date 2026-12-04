@@ -153,9 +153,9 @@ struct ApiKey {
 
 pub(crate) struct Credentials {
     pub(crate) organization_id: String,
-    api_base_url: String,
-    public_key: String,
-    private_key: Zeroizing<String>,
+    pub(crate) api_base_url: String,
+    pub(crate) public_key: String,
+    pub(crate) private_key: Zeroizing<String>,
 }
 
 impl Credentials {
@@ -208,21 +208,6 @@ impl Credentials {
             public_key,
             private_key: Zeroizing::new(private_key),
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_endpoint(
-        organization_id: String,
-        api_base_url: String,
-        public_key: String,
-        private_key: String,
-    ) -> Self {
-        Self {
-            organization_id,
-            api_base_url,
-            public_key,
-            private_key: Zeroizing::new(private_key),
-        }
     }
 
     pub(crate) fn get_tvc_deployment<T: DeserializeOwned>(&self, deploy_id: &str) -> Result<T> {

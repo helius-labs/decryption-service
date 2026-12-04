@@ -14,7 +14,7 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::enclave::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS};
+use crate::enclave::clock::{NsmClock, NSM_MAX_STALENESS};
 use crate::enclave::Service;
 use crate::http::limits::ConcurrencyLimits;
 use crate::http::serve_until;
@@ -46,7 +46,7 @@ fn start(service: Arc<Service>) -> Server {
 fn service() -> Service {
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    Service::new(testing::release(), ephemeral, quorum).with_test_boot_proof()
+    testing::service(testing::release(), ephemeral, quorum)
 }
 
 async fn connect(addr: SocketAddr) -> TcpStream {
@@ -131,17 +131,46 @@ async fn a_connection_serves_one_request_and_closes() {
     assert!(reply.ends_with(r#"{"status":"Healthy"}"#), "{reply}");
 }
 
+/// One complete request on a fresh connection. The runtime is single-threaded and polls tasks
+/// in order, so it returns only after every connection accepted earlier has been polled at
+/// the current tokio time.
+async fn health_round_trip(addr: SocketAddr) {
+    let stream = connect(addr).await;
+    write_all(&stream, b"GET /health HTTP/1.1\r\nhost: enclave\r\n\r\n").await;
+    assert!(read_to_close(&stream).await.starts_with(b"HTTP/1.1 200"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn unfinished_headers_close_the_connection_after_30_seconds() {
+    // A pending blocking task stops the paused clock from advancing by itself, which it
+    // otherwise does whenever the runtime is idle, including while a socket event is in flight.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let hold = tokio::task::spawn_blocking(move || held.recv());
+
     let server = start(Arc::new(service()));
     let stream = connect(server.addr).await;
-    let started = tokio::time::Instant::now();
     write_all(&stream, b"GET /health HTTP/1.1\r\nhost: enc").await;
-    // The paused clock jumps to the next timer whenever the runtime is idle,
-    // so the time that passed is the deadline that closed the connection.
-    let reply = read_to_close(&stream).await;
-    assert_eq!(started.elapsed().as_secs(), 30);
-    assert!(!reply.starts_with(b"HTTP/1.1 200"));
+    health_round_trip(server.addr).await;
+
+    tokio::time::advance(Duration::from_secs(30) - Duration::from_millis(1)).await;
+    health_round_trip(server.addr).await;
+    let mut byte = [0u8; 1];
+    let still_open = stream.try_read(&mut byte);
+    assert_eq!(
+        still_open.map_err(|error| error.kind()),
+        Err(io::ErrorKind::WouldBlock)
+    );
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    // The clock no longer moves, so a server that has not closed by now never will: `until`
+    // fails in real time where waiting for the close would hang.
+    until(|| !matches!(stream.try_read(&mut byte), Err(error) if error.kind() == io::ErrorKind::WouldBlock))
+        .await;
+    assert_ne!(byte[0], b'H', "the server answered an unfinished request");
+
+    drop(release);
+    let _ = hold.await;
+    drop(server);
 }
 
 /// Sends a request whose response is far larger than the socket buffers, leaves it unread for
@@ -225,7 +254,10 @@ async fn serving_refreshes_the_clock_every_60_seconds() {
         NSM_MAX_STALENESS,
     )
     .unwrap();
-    let service = Arc::new(service().with_clock(EnclaveClock::Nsm(Arc::new(clock))));
+    let service = Arc::new(Service {
+        clock: Arc::new(clock),
+        ..service()
+    });
     let _server = start(Arc::clone(&service));
     // Let the refresh task start its interval.
     tokio::time::sleep(Duration::from_millis(1)).await;

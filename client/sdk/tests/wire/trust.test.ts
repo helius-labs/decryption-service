@@ -50,7 +50,7 @@ describe("network trust", () => {
 
   it("exports the pinned trust, whose Quorum key a view grant names", () => {
     const devnet = JSON.parse(
-      readFileSync(new URL("../../trust/devnet.json", import.meta.url), "utf8"),
+      readFileSync(new URL("../../../../wire/trust/devnet.json", import.meta.url), "utf8"),
     ) as NetworkTrust;
     expect(pinnedTrust("devnet")).toEqual(devnet);
     expect(() => pinnedTrust("mainnet")).toThrow(expect.objectContaining({ code: "TrustNotPinned" }));

@@ -35,8 +35,10 @@ pub(crate) fn is_from_the_future(attestation_ms: u64, now_ms: u64) -> bool {
     attestation_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS)
 }
 
-/// Every failure is [`ErrorCode::BootProofUnverified`].
+/// `root_der` is the certificate the attestation must chain to. Every failure is
+/// [`ErrorCode::BootProofUnverified`].
 pub(crate) fn verify_boot_proof(
+    root_der: &[u8],
     app_proof_public_key: &[u8],
     boot: &BootProof,
     trust: &NetworkTrust,
@@ -52,7 +54,7 @@ pub(crate) fn verify_boot_proof(
     if is_from_the_future(attestation_ms, now_ms) {
         return Err(unverified());
     }
-    let document = attestation_doc_from_der(&boot.attestation, &root_der()?, attestation_ms / 1000)
+    let document = attestation_doc_from_der(&boot.attestation, root_der, attestation_ms / 1000)
         .map_err(|_| unverified())?;
     let attested = document.public_key.as_ref().map(|key| key.as_slice());
     if attested != Some(app_proof_public_key)
@@ -78,19 +80,8 @@ pub(crate) fn verify_boot_proof(
     })
 }
 
-fn root_der() -> Result<Vec<u8>, TvcError> {
-    #[cfg(test)]
-    if let Some(root) = TEST_ROOT.get() {
-        return Ok(root.to_vec());
-    }
+pub(crate) fn aws_root_der() -> Result<Vec<u8>, TvcError> {
     cert_from_pem(AWS_ROOT_CERT_PEM).map_err(|_| unverified())
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The root a test thread trusts in place of the AWS Nitro root. Not compiled outside tests.
-    pub(crate) static TEST_ROOT: std::cell::Cell<Option<&'static [u8]>> =
-        const { std::cell::Cell::new(None) };
 }
 
 fn unverified() -> TvcError {

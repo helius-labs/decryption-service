@@ -8,8 +8,11 @@ use spr_decryption_wire::encoding::parse_strict_json;
 use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::{ManifestSet, NetworkTrust};
 
-use super::manifest::Approved;
-use crate::config::ReleaseContext;
+use super::manifest::{Approved, TurnkeyDeployment};
+use super::tvc::deployment_status;
+use crate::cli::TrustArgs;
+use crate::config::{write_json, ReleaseContext};
+use crate::tools::Credentials;
 
 /// `None` when `path` is absent or holds `null`: the network is not pinned yet.
 pub(crate) fn read_trust(path: &Path, network: Network) -> Result<Option<NetworkTrust>> {
@@ -122,4 +125,42 @@ fn same_manifest_set(deployed: &ManifestSet, pinned: &ManifestSet) -> bool {
             .members
             .iter()
             .all(|member| pinned.members.contains(member))
+}
+
+impl ReleaseContext<'_> {
+    pub(crate) fn trust(&self, args: &TrustArgs) -> Result<()> {
+        let credentials = Credentials::load()?;
+        self.write_trust(
+            &credentials.get_tvc_deployment(&args.deploy_id)?,
+            &args.deploy_id,
+            &deployment_status(&args.deploy_id)?,
+            &credentials.organization_id,
+            &self.quorum_public_key()?,
+            &self.trust_path(),
+        )?;
+        println!("Release the SDKs: clients accept this deployment only once they ship this file.");
+        Ok(())
+    }
+
+    /// Writes the trust clients must pin to accept `deployment`, once it is READY, its manifest
+    /// invariants hold, and its manifest set is the one `release.json` names.
+    pub(crate) fn write_trust(
+        &self,
+        deployment: &TurnkeyDeployment,
+        deploy_id: &str,
+        (ready, raw_status): &(bool, String),
+        organization_id: &str,
+        quorum_public_key: &[u8],
+        path: &Path,
+    ) -> Result<()> {
+        ensure!(
+            *ready,
+            "deployment {deploy_id} is not READY (status: {raw_status})"
+        );
+        let approved =
+            deployment.approve_live(self, deploy_id, organization_id, quorum_public_key)?;
+        let trust = self.trust_of(&approved)?;
+        self.check_configured_operators(&trust.manifest_set)?;
+        write_json(path, &trust)
+    }
 }

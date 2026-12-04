@@ -9,7 +9,8 @@ use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::NetworkTrust;
 
 use super::trust::{approved_for, devnet_trust, release, release_config};
-use crate::deploy::{Approved, CutoverOps};
+use crate::deploy::cutover::CutoverOps;
+use crate::deploy::manifest::Approved;
 
 /// Records every external effect in call order; `set-live` is the only write.
 struct FakeTurnkey {

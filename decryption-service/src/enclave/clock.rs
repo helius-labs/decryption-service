@@ -8,8 +8,6 @@
 use std::io;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-#[cfg(test)]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use qos_nsm::NsmProvider;
 
@@ -110,38 +108,4 @@ fn sample_nsm_anchor(nsm: &dyn NsmProvider, now: impl Fn() -> Instant) -> Option
         }
     }
     best.map(|(_, anchor)| anchor)
-}
-
-#[derive(Clone)]
-pub(crate) enum EnclaveClock {
-    Nsm(Arc<NsmClock>),
-    /// Non-NSM unit tests only.
-    #[cfg(test)]
-    System,
-}
-
-impl EnclaveClock {
-    pub(crate) fn nsm_clock(&self) -> Option<Arc<NsmClock>> {
-        match self {
-            Self::Nsm(clock) => Some(Arc::clone(clock)),
-            #[cfg(test)]
-            Self::System => None,
-        }
-    }
-
-    pub(crate) fn now_ms(&self) -> Result<u64, OperationError> {
-        match self {
-            Self::Nsm(clock) => clock.now_ms(),
-            #[cfg(test)]
-            Self::System => system_now_ms(),
-        }
-    }
-}
-
-#[cfg(test)]
-fn system_now_ms() -> Result<u64, OperationError> {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| OperationError::Unavailable)?;
-    u64::try_from(elapsed.as_millis()).map_err(|_| OperationError::Unavailable)
 }

@@ -26,7 +26,7 @@ pub(crate) enum Command {
     Rollback(RollbackArgs),
     /// Lightweight devnet promotion (stage -> approve/provision -> promote -> live verification).
     Devnet(DevnetArgs),
-    /// Write `client/sdk/trust/<network>.json` from a verified deployment manifest and `release.json`.
+    /// Write `wire/trust/<network>.json` from a verified deployment manifest and `release.json`.
     Trust(TrustArgs),
 }
 

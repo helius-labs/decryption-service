@@ -4,7 +4,7 @@
 //!
 //! Attestation documents come from `qos_nsm`'s `MockNsm`: genuine COSE_Sign1 documents signed
 //! by its mock PKI, verified here by the same `qos_nsm` code as an AWS one. A test that wants
-//! them trusted calls [`trust_mock_root`]; every other test runs under the AWS root.
+//! them trusted verifies under [`MOCK_ROOT_CERT_DER`], as [`mock_root_session`] does.
 
 use qos_core::protocol::services::boot::manifest::{
     canonical_json_hash, ManifestEnvelopeV2, ManifestV2, VersionedManifestEnvelope,
@@ -25,6 +25,7 @@ use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::{ManifestSet as PinnedSet, ManifestSetMember};
 
 use super::*;
+use crate::connection::Session;
 
 const MANIFEST_ENVELOPE: &[u8] = include_bytes!(
     "../../../../decryption-service/tests/fixtures/qos-0.12.1-manifest-envelope.json"
@@ -34,9 +35,12 @@ const AWS_ROOT_SHA256: &str = "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09
 /// The timestamp `MockNsm` writes into every document.
 pub(crate) const ATTESTED_MS: u64 = MOCK_ATTESTATION_DOC_TIMESTAMP;
 
-/// Makes this test thread trust the mock PKI root in place of the AWS Nitro root.
-pub(crate) fn trust_mock_root() {
-    TEST_ROOT.set(Some(MOCK_ROOT_CERT_DER));
+/// A session that trusts the mock PKI root in place of the AWS Nitro root and reads `now_ms`.
+pub(crate) fn mock_root_session(trust: NetworkTrust, now_ms: fn() -> u64) -> Session {
+    let mut session = Session::new(trust, "https://example.test".into()).unwrap();
+    session.root_der = MOCK_ROOT_CERT_DER.to_vec();
+    session.now_ms = now_ms;
+    session
 }
 
 /// A replica's QOS public key whose signing half belongs to `signing_secret`.
@@ -221,24 +225,24 @@ impl Replica {
         }
     }
 
+    /// Under the mock root.
     fn verify(&self, boot: &BootProof, now_ms: u64) -> Result<VerifiedBoot, TvcError> {
-        verify_boot_proof(&self.key, boot, &self.trust, now_ms)
+        verify_boot_proof(MOCK_ROOT_CERT_DER, &self.key, boot, &self.trust, now_ms)
     }
 }
 
 #[test]
 fn the_production_root_is_the_aws_nitro_root() {
+    let session = Session::new(Replica::new().trust, "https://example.test".into()).unwrap();
+    assert_eq!(session.root_der, aws_root_der().unwrap());
     assert_eq!(
-        encode_lower_hex(&Sha256::digest(root_der().unwrap())),
+        encode_lower_hex(&Sha256::digest(&session.root_der)),
         AWS_ROOT_SHA256
     );
-    trust_mock_root();
-    assert_eq!(root_der().unwrap(), MOCK_ROOT_CERT_DER);
 }
 
 #[test]
 fn an_attestation_under_the_trusted_root_is_accepted_and_each_binding_is_enforced() {
-    trust_mock_root();
     let replica = Replica::new();
     let claims = Claims::of(&replica.manifest, &replica.key);
     let boot = replica.boot(&claims);
@@ -284,8 +288,14 @@ fn an_attestation_under_the_trusted_root_is_accepted_and_each_binding_is_enforce
         replica.verify(&for_other, ATTESTED_MS),
         "the App Proof key is not the attested key",
     );
-    verify_boot_proof(&other_key, &for_other, &replica.trust, ATTESTED_MS)
-        .expect("the same proof verifies for the key it attests");
+    verify_boot_proof(
+        MOCK_ROOT_CERT_DER,
+        &other_key,
+        &for_other,
+        &replica.trust,
+        ATTESTED_MS,
+    )
+    .expect("the same proof verifies for the key it attests");
 
     // The attested manifest is not the approved one in the envelope.
     let mut other_manifest = replica.manifest.clone();
@@ -301,7 +311,6 @@ fn an_attestation_under_the_trusted_root_is_accepted_and_each_binding_is_enforce
 
 #[test]
 fn the_attestation_timestamp_is_at_most_the_clock_skew_in_the_future() {
-    trust_mock_root();
     let replica = Replica::new();
     let boot = replica.boot(&Claims::of(&replica.manifest, &replica.key));
     replica
@@ -321,7 +330,6 @@ fn the_attestation_timestamp_is_at_most_the_clock_skew_in_the_future() {
 
 #[test]
 fn a_document_that_is_not_what_the_leaf_signed_is_refused() {
-    trust_mock_root();
     let replica = Replica::new();
     let boot = replica.boot(&Claims::of(&replica.manifest, &replica.key));
     replica.verify(&boot, ATTESTED_MS).unwrap();
@@ -356,8 +364,16 @@ fn a_document_that_is_not_what_the_leaf_signed_is_refused() {
 fn the_production_root_refuses_a_document_chained_to_another_root() {
     let replica = Replica::new();
     let boot = replica.boot(&Claims::of(&replica.manifest, &replica.key));
-    refused(replica.verify(&boot, ATTESTED_MS), "the AWS root");
-    trust_mock_root();
+    refused(
+        verify_boot_proof(
+            &aws_root_der().unwrap(),
+            &replica.key,
+            &boot,
+            &replica.trust,
+            ATTESTED_MS,
+        ),
+        "the AWS root",
+    );
     replica
         .verify(&boot, ATTESTED_MS)
         .expect("the same proof under the root it chains to");
@@ -372,7 +388,7 @@ fn a_real_aws_attestation_verifies_under_the_production_root_at_its_own_timestam
         .unwrap()
         .timestamp
         / 1000;
-    let aws_root = root_der().unwrap();
+    let aws_root = aws_root_der().unwrap();
     let document =
         attestation_doc_from_der(MOCK_NSM_ATTESTATION_DOCUMENT, &aws_root, attested_secs).unwrap();
     assert_eq!(document.timestamp, MOCK_ATTESTATION_DOC_TIMESTAMP);

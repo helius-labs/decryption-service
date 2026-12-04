@@ -117,7 +117,7 @@ impl ReleaseContext<'_> {
     }
 
     pub(crate) fn trust_path(&self) -> PathBuf {
-        Path::new("client/sdk/trust").join(format!("{}.json", self.network))
+        Path::new("wire/trust").join(format!("{}.json", self.network))
     }
 }
 

@@ -26,7 +26,7 @@ Core invariants:
 1. **CI is untrusted.** GitHub Actions holds no Turnkey write credentials, operator keys, or Quorum shares.
 2. **Operators verify locally before approving.** Each operator runs `cargo xtask review` to check provenance, the `ManifestV2` invariants below, and the diff against the live deployment.
 3. **Turnkey-hosted threshold custody.** Operator identities (`tvc operator create --kind hosted`) and Shamir-split Quorum shares (`tvc keys create-quorum-key --threshold T`) live inside Turnkey HSM/enclave custody. Mainnet enforces `manifestSet.threshold >= 2` and `shareSet.threshold >= 2` across distinct Turnkey wallets with Turnkey consensus policies.
-4. **The edge proxy is untrusted for identity.** It relays encrypted operations and Boot Proofs; wallets verify the manifest approvals, the Nitro attestation, and the App Proof offline against the `NetworkTrust` compiled into the SDK (`client/sdk/trust/<network>.json`).
+4. **The edge proxy is untrusted for identity.** It relays encrypted operations and Boot Proofs; wallets verify the manifest approvals, the Nitro attestation, and the App Proof offline against the `NetworkTrust` compiled into the SDK (`wire/trust/<network>.json`).
 5. **One Turnkey app per network.** Static upstream origins for `devnet` and `mainnet` avoid edge-proxy URL cutovers during routine upgrades.
 
 See [Release tracks](spec.md#release-tracks) for which changes need an SDK release.
@@ -45,7 +45,7 @@ See [Release tracks](spec.md#release-tracks) for which changes need an SDK relea
 2. Create the hosted threshold Quorum key: `tvc keys create-quorum-key --threshold 2 --operator-ids <op1>,<op2>,<op3>`.
 3. Wire those `existingOperatorIds` into `manifestSetParams` and `shareSetParams` (`threshold: 2`, `enableEgress: false`, `dangerousEnableDebugModeDeployments: false`) in `decryption-service/deploy/<network>/decryption-service-<network>.app.json`, and run `tvc app create --config-file ...`.
 4. Record `appId`, `endpoint`, `securityDomainId`, `quorumKeyId`, `quorumKeyEpoch`, `quorumThreshold`, and `hostedOperators` in `decryption-service/deploy/release.json`.
-5. After the first deployment is approved and live, run `cargo xtask trust <network> --deploy-id <id>` to write `client/sdk/trust/<network>.json`, and release the SDKs. The command requires the deployment to be `READY` and its manifest set to match `release.json` (threshold `quorumThreshold`, aliases the `hostedOperators` names). `mainnet.json` is `null` until then, so mainnet clients fail closed with `TrustNotPinned`.
+5. After the first deployment is approved and live, run `cargo xtask trust <network> --deploy-id <id>` to write `wire/trust/<network>.json`, and release the SDKs. The command requires the deployment to be `READY` and its manifest set to match `release.json` (threshold `quorumThreshold`, aliases the `hostedOperators` names). `mainnet.json` is `null` until then, so mainnet clients fail closed with `TrustNotPinned`.
 
 ### Invariants enforced by the release commands
 

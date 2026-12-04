@@ -12,7 +12,7 @@ use spr_decryption_wire::error::ErrorCode;
 use spr_decryption_wire::protocol::MAX_VIEW_GRANT_MS;
 
 use super::*;
-use crate::attestation::{now_ms, TEST_ROOT};
+use crate::attestation::now_ms;
 use crate::client::exchange::parse_operation_answer;
 use crate::client::tests::{ReplyMutation, StubServer};
 
@@ -106,7 +106,7 @@ fn connect_takes_the_compiled_in_trust_and_refuses_a_network_without_one() {
     .expect("devnet is pinned");
     assert_eq!(client.session.trust(), &devnet());
 
-    // `client/sdk/trust/mainnet.json` is `null` until mainnet is pinned.
+    // `wire/trust/mainnet.json` is `null` until mainnet is pinned.
     let (transport, mainnet_urls) = gate();
     assert_eq!(
         code(OperationsClient::connect(
@@ -146,7 +146,8 @@ fn the_first_operation_checks_the_boot_proof() {
         OperationsClient::connect_with_trust(trust, "https://gate.example", "test-key", server)
             .expect("connecting sends nothing")
     };
-    let client = connect();
+    let mut client = connect();
+    client.session.root_der = qos_nsm::mock::MOCK_ROOT_CERT_DER.to_vec();
     assert!(client.transport.posts.borrow().is_empty());
     assert_eq!(
         client.address(&[7u8; 32]).unwrap().nullifier_pubkey,
@@ -160,9 +161,8 @@ fn the_first_operation_checks_the_boot_proof() {
         )]
     );
 
-    // The same replica when its attestation does not chain to the root the client trusts.
+    // The same replica under the AWS root every connected client trusts.
     let client = connect();
-    TEST_ROOT.set(None);
     assert_eq!(
         code(client.address(&[7u8; 32])),
         ErrorCode::BootProofUnverified

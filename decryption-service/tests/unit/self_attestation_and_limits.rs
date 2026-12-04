@@ -24,7 +24,7 @@ use spr_decryption_wire::protocol::{
     EncryptedResponse, ServiceOperation, ServiceRequest, ViewGrant,
 };
 
-use crate::enclave::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS};
+use crate::enclave::clock::{NsmClock, NSM_MAX_STALENESS};
 use crate::enclave::Service;
 use crate::http::handle_request;
 use crate::http::limits::{ConcurrencyLimits, PROJECT_ID_HEADER};
@@ -259,7 +259,7 @@ async fn the_app_proof_carries_the_boot_proof_attestation_timestamp() {
         Arc::new(LaterClockNsm(MockNsm::new())),
         NSM_MAX_STALENESS,
     ));
-    service.clock.nsm_clock().unwrap().refresh_once().unwrap();
+    service.clock.refresh_once().unwrap();
     assert!(service.clock.now_ms().unwrap() >= MOCK_ATTESTATION_DOC_TIMESTAMP + 3_600_000);
     let response_secret = [0x99; 32];
 
@@ -297,7 +297,11 @@ async fn the_app_proof_carries_the_boot_proof_attestation_timestamp() {
 async fn unattested_service_fails_closed_on_decryption_operations() {
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let service = Arc::new(Service::new(testing::release(), ephemeral, quorum));
+    let service = Arc::new(testing::unattested_service(
+        testing::release(),
+        ephemeral,
+        quorum,
+    ));
     let body = public_keys_body(&service, &[0x77; 32]);
 
     let hosted = testing::send(
@@ -357,11 +361,10 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
 
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let service = Arc::new(
-        Service::new(testing::release(), ephemeral, quorum)
-            .with_test_boot_proof()
-            .with_clock(EnclaveClock::Nsm(Arc::clone(&clock))),
-    );
+    let service = Arc::new(Service {
+        clock: Arc::clone(&clock),
+        ..testing::service(testing::release(), ephemeral, quorum)
+    });
     let owner = SigningKey::from_bytes(&[5; 32]);
     let grantee = SigningKey::from_bytes(&[9; 32]);
     let grant = signed_grant(
@@ -418,11 +421,10 @@ async fn nsm_clock_enforces_view_grant_windows_and_fails_closed_when_stale() {
 
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let stale_service = Arc::new(
-        Service::new(testing::release(), ephemeral, quorum)
-            .with_test_boot_proof()
-            .with_clock(EnclaveClock::Nsm(stale_clock)),
-    );
+    let stale_service = Arc::new(Service {
+        clock: stale_clock,
+        ..testing::service(testing::release(), ephemeral, quorum)
+    });
     let stale_grant = signed_grant(
         &stale_service,
         &owner,
@@ -471,11 +473,10 @@ async fn forged_grantee_status(captured_at: Instant) -> StatusCode {
     .unwrap();
     let quorum = P256Pair::generate().unwrap();
     let ephemeral = P256Pair::generate().unwrap();
-    let service = Arc::new(
-        Service::new(testing::release(), ephemeral, quorum)
-            .with_test_boot_proof()
-            .with_clock(EnclaveClock::Nsm(Arc::new(clock))),
-    );
+    let service = Arc::new(Service {
+        clock: Arc::new(clock),
+        ..testing::service(testing::release(), ephemeral, quorum)
+    });
     let owner = SigningKey::from_bytes(&[5; 32]);
     let grantee = SigningKey::from_bytes(&[9; 32]);
     let grant = signed_grant(
@@ -770,8 +771,7 @@ fn an_in_flight_slot_outlives_its_caller_until_the_operation_ends() {
             max_in_flight_per_project: 1,
         };
         let service = Arc::new(
-            Service::new(testing::release(), ephemeral, quorum)
-                .with_test_boot_proof()
+            testing::service(testing::release(), ephemeral, quorum)
                 .with_concurrency_limits(limits)
                 .unwrap(),
         );

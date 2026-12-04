@@ -25,9 +25,18 @@ pub fn verify_live_replica(
     transport: &dyn Transport,
 ) -> Result<[u8; SHA256_LEN], ClientError> {
     require_https_origin(endpoint)?;
-    let session = Session::new(trust.clone(), endpoint.to_owned())?;
+    probe(
+        &Session::new(trust.clone(), endpoint.to_owned())?,
+        transport,
+    )
+}
+
+pub(crate) fn probe(
+    session: &Session,
+    transport: &dyn Transport,
+) -> Result<[u8; SHA256_LEN], ClientError> {
     let client = ExchangeClient {
-        session: &session,
+        session,
         transport,
         api_key: None,
     };

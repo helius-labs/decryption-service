@@ -118,12 +118,12 @@ fn turnkey_deployment_query_stamps_p256_der_signature_and_rejects_bad_keys_or_re
         .unwrap();
     });
 
-    let creds = Credentials::with_endpoint(
-        "org-1".into(),
-        format!("http://{addr}"),
-        pub_hex.clone(),
-        priv_hex.clone(),
-    );
+    let creds = Credentials {
+        organization_id: "org-1".into(),
+        api_base_url: format!("http://{addr}"),
+        public_key: pub_hex,
+        private_key: priv_hex.into(),
+    };
     let deployment: Value = creds.get_tvc_deployment("dep-123").unwrap();
     assert_eq!(deployment["id"], "dep-123");
 
@@ -132,12 +132,10 @@ fn turnkey_deployment_query_stamps_p256_der_signature_and_rejects_bad_keys_or_re
     server.join().unwrap();
 
     // Mismatched public/private key rejected before any network call
-    let bad_creds = Credentials::with_endpoint(
-        "org-1".into(),
-        format!("http://{addr}"),
-        "02".to_owned() + &"ff".repeat(32),
-        priv_hex,
-    );
+    let bad_creds = Credentials {
+        public_key: "02".to_owned() + &"ff".repeat(32),
+        ..creds
+    };
     assert!(bad_creds
         .get_tvc_deployment::<Value>("dep-123")
         .unwrap_err()

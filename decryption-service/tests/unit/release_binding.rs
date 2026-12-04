@@ -58,7 +58,7 @@ fn a_request_is_bound_to_the_quorum_key() {
 
 #[tokio::test]
 async fn the_router_serves_operations() {
-    let service = std::sync::Arc::new(service().with_test_boot_proof());
+    let service = std::sync::Arc::new(testing::with_boot_proof(service()));
     let request = public_keys(&service, &recipient_signer());
     let body = jcs_serialize(&envelope(&service, &request)).unwrap();
     let response = testing::send(

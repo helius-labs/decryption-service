@@ -22,7 +22,7 @@ use spr_decryption_wire::constants::SHA256_LEN;
 use zeroize::Zeroizing;
 
 use crate::enclave::attestation::build_boot_proof;
-use crate::enclave::clock::{EnclaveClock, NsmClock, NSM_MAX_STALENESS};
+use crate::enclave::clock::{NsmClock, NSM_MAX_STALENESS};
 use crate::enclave::release::Release;
 use crate::http::limits::{ConcurrencyLimits, InFlightLimiter};
 use crate::ops::keys;
@@ -37,33 +37,11 @@ pub struct Service {
     pub(crate) boot_proof: Option<Arc<RawValue>>,
     /// The Boot Proof's attestation timestamp, which every App Proof repeats.
     pub(crate) attestation_timestamp_ms: u64,
-    pub(crate) clock: EnclaveClock,
+    pub(crate) clock: Arc<NsmClock>,
     pub(crate) limits: InFlightLimiter,
 }
 
 impl Service {
-    #[cfg(test)]
-    pub(crate) fn new(release: Release, ephemeral: P256Pair, quorum: P256Pair) -> Self {
-        let master_seed = keys::master_seed(&quorum);
-        Self {
-            release,
-            ephemeral,
-            quorum,
-            master_seed,
-            boot_proof: None,
-            attestation_timestamp_ms: 0,
-            clock: EnclaveClock::System,
-            limits: InFlightLimiter::new(ConcurrencyLimits::default()),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_test_boot_proof(mut self) -> Self {
-        let null = RawValue::from_string("null".to_owned()).expect("valid JSON");
-        self.boot_proof = Some(Arc::from(null));
-        self
-    }
-
     /// Configures global and per-project in-flight admission limits.
     pub fn with_concurrency_limits(mut self, limits: ConcurrencyLimits) -> io::Result<Self> {
         if limits.max_in_flight == 0 || limits.max_in_flight_per_project == 0 {
@@ -74,12 +52,6 @@ impl Service {
         }
         self.limits = InFlightLimiter::new(limits);
         Ok(self)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_clock(mut self, clock: EnclaveClock) -> Self {
-        self.clock = clock;
-        self
     }
 
     /// Loads the QOS keys from canonical paths, verifies the approved manifest,
@@ -155,7 +127,7 @@ impl Service {
             master_seed,
             boot_proof: Some(Arc::from(boot_proof.json)),
             attestation_timestamp_ms: boot_proof.attestation_timestamp_ms,
-            clock: EnclaveClock::Nsm(clock),
+            clock,
             limits: InFlightLimiter::new(ConcurrencyLimits::default()),
         })
     }

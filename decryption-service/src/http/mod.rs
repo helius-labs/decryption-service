@@ -134,8 +134,7 @@ fn has_json_content_type(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
 }
 
-/// Serves HTTP/1 until SIGINT or SIGTERM, refreshing the NSM clock anchor
-/// in the background when running with a live NSM provider.
+/// Serves HTTP/1 until SIGINT or SIGTERM, refreshing the NSM clock anchor in the background.
 pub async fn serve(listener: tokio::net::TcpListener, service: Service) -> io::Result<()> {
     serve_until(listener, Arc::new(service), shutdown_signal()).await
 }
@@ -146,17 +145,16 @@ pub(crate) async fn serve_until(
     service: Arc<Service>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    let refresh_task = service.clock.nsm_clock().map(|clock| {
-        tokio::spawn(async move {
-            let start = tokio::time::Instant::now() + NSM_REFRESH_INTERVAL;
-            let mut ticker = tokio::time::interval_at(start, NSM_REFRESH_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                let clock = Arc::clone(&clock);
-                let _ = tokio::task::spawn_blocking(move || clock.refresh_once()).await;
-            }
-        })
+    let clock = Arc::clone(&service.clock);
+    let refresh_task = tokio::spawn(async move {
+        let start = tokio::time::Instant::now() + NSM_REFRESH_INTERVAL;
+        let mut ticker = tokio::time::interval_at(start, NSM_REFRESH_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let clock = Arc::clone(&clock);
+            let _ = tokio::task::spawn_blocking(move || clock.refresh_once()).await;
+        }
     });
 
     let mut http1 = http1::Builder::new();
@@ -199,9 +197,7 @@ pub(crate) async fn serve_until(
         }
     }
 
-    if let Some(handle) = refresh_task {
-        handle.abort();
-    }
+    refresh_task.abort();
     let _ = tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, graceful.shutdown()).await;
     Ok(())
 }

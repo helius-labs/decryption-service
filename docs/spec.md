@@ -346,7 +346,7 @@ pub struct NetworkTrust {                    // JSON field names are camelCase
 }
 ```
 
-A trust pin is valid when `namespace`, `quorum_key_id`, and every member alias are 1 to 128 bytes, `quorum_key_epoch` is positive, every public key is a valid 130-byte QOS key, member aliases and keys are distinct, and `1 <= threshold <= members`. On mainnet the threshold is at least 2. The pins live in `client/sdk/trust/<network>.json`. A network without a pin fails closed with `TrustNotPinned`.
+A trust pin is valid when `namespace`, `quorum_key_id`, and every member alias are 1 to 128 bytes, `quorum_key_epoch` is positive, every public key is a valid 130-byte QOS key, member aliases and keys are distinct, and `1 <= threshold <= members`. On mainnet the threshold is at least 2. The pins live in `wire/trust/<network>.json`. A network without a pin fails closed with `TrustNotPinned`.
 
 ```json
 {

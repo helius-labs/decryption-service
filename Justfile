@@ -20,6 +20,18 @@ lint:
 test:
     cargo test --workspace --all-targets --all-features --locked
 
+# Fails if a production `src/` directory holds test code. The only `#[cfg(test)]` allowed there
+# is the hook that mounts a file from the crate's `tests/` directory.
+test-isolation:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    src=(wire/src decryption-service/src client/rust/src xtask/src client/sdk/src)
+    bad="$(git grep --untracked -n -E '#\[(tokio::)?test|\b(describe|it|test)\(' -- "${src[@]}" || true)"
+    bad+="$(git ls-files -co --exclude-standard -- "${src[@]}" | grep -E '\.(test|spec)\.ts$' || true)"
+    bad+="$(git grep --untracked -n -A1 -E 'cfg\((any\()?test' -- "${src[@]}" \
+      | grep -v -E 'cfg\(test\)\]$|#\[path = "(\.\./)+tests/|^--$' || true)"
+    if [ -n "$bad" ]; then echo "test code in src/:"; echo "$bad"; exit 1; fi
+
 # Times one transfer, one indexer page, and one max-size Quorum envelope. Not part of `just ci`.
 bench:
     cargo bench -p spr-decryption-service --bench decrypt --features bench
@@ -33,7 +45,7 @@ setup:
 build-ts:
     {{pnpm}} build:ts
 
-ci: fmt-check lint test setup
+ci: fmt-check test-isolation lint test setup
     {{pnpm}} ci:ts
 
 image *args:

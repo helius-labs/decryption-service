@@ -16,7 +16,7 @@ Apps, endpoints, hosted operators, and `quorumThreshold` come from
 takes an operator UUID or its `name` from that file. No command writes release
 files to git.
 
-`client/sdk/trust/<network>.json` is the trust both clients compile in: the QOS
+`wire/trust/<network>.json` is the trust both clients compile in: the QOS
 namespace, the manifest set, and the Quorum key. `stage` and `review` report
 whether a deployment matches it; `promote` and `rollback` refuse one that does
 not, because pinned clients would reject its replies. While the file is `null`
@@ -121,7 +121,7 @@ cargo xtask trust mainnet --deploy-id "$id"
 Requires `$id` to be `READY`, verifies its `ManifestV2` as `promote` does, and
 requires its manifest set to be the one `release.json` names: the threshold is
 `quorumThreshold` and the member aliases are the `hostedOperators` names. It
-then writes `client/sdk/trust/<network>.json` from the manifest's namespace,
+then writes `wire/trust/<network>.json` from the manifest's namespace,
 manifest set, and Quorum public key, plus `quorumKeyId` and `quorumKeyEpoch`
 from `release.json`.
 

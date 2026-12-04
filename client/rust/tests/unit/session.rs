@@ -10,10 +10,9 @@ use spr_decryption_wire::crypto::sign_p256_message;
 
 use super::*;
 use crate::attestation::tests::{
-    approved, manifest_under, operator, replica_key, trust_mock_root, trust_pinning, Claims,
+    approved, manifest_under, mock_root_session, operator, replica_key, trust_pinning, Claims,
     ATTESTED_MS,
 };
-use crate::attestation::TEST_ROOT;
 
 fn code(error: ClientError) -> ErrorCode {
     match error {
@@ -70,12 +69,9 @@ thread_local! {
 
 #[test]
 fn a_verified_boot_proof_is_reused_only_where_verifying_again_would_accept_it() {
-    trust_mock_root();
     let approver = operator(1);
     let manifest = manifest_under(1, &[&approver]);
-    let session = Session::new(trust_pinning(&manifest), "https://enclave.example".into())
-        .unwrap()
-        .with_clock(|| CLOCK_MS.get());
+    let mut session = mock_root_session(trust_pinning(&manifest), || CLOCK_MS.get());
 
     let app_proof = |secret: &[u8; 32]| AppProof {
         scheme: TVC_APP_PROOF_SCHEME.into(),
@@ -95,7 +91,7 @@ fn a_verified_boot_proof_is_reused_only_where_verifying_again_would_accept_it() 
     assert_eq!(session.verified_boots().entries.len(), 1);
 
     // From here a full verification fails, so an accepted reply is the cache answering.
-    TEST_ROOT.set(None);
+    session.root_der = aws_root_der().unwrap();
     assert_eq!(session.verify_reply_boot(&proof, &boot).unwrap(), verified);
 
     // The App Proof signature is checked on every reply.

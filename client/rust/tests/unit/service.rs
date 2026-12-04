@@ -36,10 +36,10 @@ use spr_keypair::x25519::X25519Pubkey;
 use super::exchange::{decrypt_items_with, exchange, fetch_address, ExchangeClient};
 use super::keys::{grant_owner, ServiceKeys, SignViewGrant, Utxo};
 use crate::attestation::tests::{
-    approved, manifest_under, operator, replica_key, trust_mock_root, trust_pinning, Claims,
+    approved, manifest_under, mock_root_session, operator, replica_key, trust_pinning, Claims,
     ATTESTED_MS,
 };
-use crate::attestation::{BootProof, TEST_ROOT};
+use crate::attestation::{aws_root_der, BootProof};
 use crate::connection::{Session, Transport};
 use crate::{ClientError, OwnerSigner};
 use spr_decryption_wire::trust::NetworkTrust;
@@ -252,10 +252,8 @@ pub(super) struct StubServer {
 }
 
 impl StubServer {
-    /// A replica whose manifest one operator approved, and the trust that pins it. Makes this
-    /// thread trust the mock root its attestation chains to.
+    /// A replica whose manifest one operator approved, and the trust that pins it.
     pub(super) fn new(mutation: ReplyMutation) -> Self {
-        trust_mock_root();
         let quorum = P256EncryptPair::generate();
         let quorum_sign = SigningKey::from_slice(&[7u8; 32])
             .unwrap()
@@ -290,9 +288,7 @@ impl StubServer {
     }
 
     fn session(&self) -> Session {
-        Session::new(self.trust.clone(), "https://example.test".into())
-            .expect("stub session")
-            .with_clock(|| NOW_MS)
+        mock_root_session(self.trust.clone(), || NOW_MS)
     }
 
     fn client<'a>(&'a self, session: &'a Session) -> ExchangeClient<'a> {
@@ -792,16 +788,14 @@ fn a_reply_is_opened_only_when_its_boot_proof_verifies_under_the_session_trust()
     let stranger = operator(2);
     let mut other_set = server.trust.clone();
     other_set.manifest_set.members[0].public_key = stranger.1.pub_key.clone();
-    let other_session = Session::new(other_set, "https://example.test".into())
-        .unwrap()
-        .with_clock(|| NOW_MS);
+    let other_session = mock_root_session(other_set, || NOW_MS);
     refused(
         &server,
         &other_session,
         "a trust that pins another operator",
     );
 
-    let early = server.session().with_clock(|| NOW_MS - 60_001);
+    let early = mock_root_session(server.trust.clone(), || NOW_MS - 60_001);
     refused(&server, &early, "an attestation from the future");
 
     let mut other_replica = StubServer::new(ReplyMutation::None);
@@ -811,8 +805,9 @@ fn a_reply_is_opened_only_when_its_boot_proof_verifies_under_the_session_trust()
 
     // Under the AWS root the mock chain is not trusted, and nothing verified earlier on
     // another session carries over.
-    TEST_ROOT.set(None);
-    refused(&server, &server.session(), "the production root");
+    let mut production = server.session();
+    production.root_der = aws_root_der().unwrap();
+    refused(&server, &production, "the production root");
     // The session that verified this replica's proof under the mock root still has it.
     assert_eq!(server.posts(), 4);
 }
@@ -822,12 +817,14 @@ fn a_reply_is_opened_only_when_its_boot_proof_verifies_under_the_session_trust()
 fn the_operator_probe_verifies_the_endpoint_and_returns_the_manifest_it_runs() {
     use qos_core::protocol::services::boot::manifest::canonical_json_hash;
 
-    use crate::operator::verify_live_replica;
+    use crate::attestation::now_ms;
+    use crate::operator::{probe, verify_live_replica};
 
     // The probe reads the system clock, which is after the mock attestation timestamp.
     let server = StubServer::new(ReplyMutation::None);
+    let session = mock_root_session(server.trust.clone(), now_ms);
     assert_eq!(
-        verify_live_replica("https://example.test", &server.trust, &server).unwrap(),
+        probe(&session, &server).unwrap(),
         canonical_json_hash(&server.manifest)
     );
     // The enclave takes no API key.
@@ -841,17 +838,21 @@ fn the_operator_probe_verifies_the_endpoint_and_returns_the_manifest_it_runs() {
 
     let mut other_set = server.trust.clone();
     other_set.manifest_set.members[0].public_key = operator(2).1.pub_key;
-    let error = verify_live_replica("https://example.test", &other_set, &server).unwrap_err();
+    let error = probe(&mock_root_session(other_set, now_ms), &server).unwrap_err();
     assert_eq!(code(error), ErrorCode::BootProofUnverified);
 
     let wrong_result = StubServer::new(ReplyMutation::PlaintextWrongResultVariant);
-    let error = verify_live_replica("https://example.test", &wrong_result.trust, &wrong_result)
-        .unwrap_err();
+    let session = mock_root_session(wrong_result.trust.clone(), now_ms);
+    let error = probe(&session, &wrong_result).unwrap_err();
     assert_eq!(code(error), ErrorCode::ReplyBindingMismatch);
+
+    // The public entry point trusts the AWS root, which the mock chain does not reach.
+    let error = verify_live_replica("https://example.test", &server.trust, &server).unwrap_err();
+    assert_eq!(code(error), ErrorCode::BootProofUnverified);
 
     assert!(matches!(
         verify_live_replica("http://example.test", &server.trust, &server),
         Err(ClientError::InvalidServiceConfig)
     ));
-    assert_eq!(server.posts(), 2);
+    assert_eq!(server.posts(), 3);
 }
