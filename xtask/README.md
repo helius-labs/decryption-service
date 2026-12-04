@@ -7,9 +7,11 @@ recovery are in [docs/deployment.md](../docs/deployment.md).
 ## Prerequisites
 
 - `tvc` 0.21.0 or later (`cargo install tvc --version 0.21.0 --locked`),
-  logged in (`tvc login`), or with `TVC_ORG_ID`, `TVC_API_KEY_PUBLIC`, and
-  `TVC_API_KEY_PRIVATE` set (all three or none). From 0.21.0 it verifies that
-  hosted operator and Quorum key creation ran in Turnkey's Signer enclave.
+  logged in (`tvc login`). From 0.21.0 it verifies that hosted operator and
+  Quorum key creation ran in Turnkey's Signer enclave. `TVC_ORG_ID`,
+  `TVC_API_KEY_PUBLIC`, and `TVC_API_KEY_PRIVATE` (all three or none) replace
+  the login for `stage`, `promote`, and `trust` only: to approve or provision,
+  `tvc` needs a profile that lists the hosted operators.
 - Docker, to measure `/tvc_app` and for `--reproduce`.
 - `gh`, to verify SLSA provenance on mainnet.
 
@@ -113,7 +115,10 @@ With `--endpoint` (or `SPR_E2E_ENDPOINT`) it then runs the `hosted_operations`
 CI runs this command for every push to `main` that changes the enclave: the
 `deploy-devnet` job of `publish-enclave-image.yml` follows the image build and
 takes `TVC_ORG_ID`, `TVC_API_KEY_PUBLIC`, `TVC_API_KEY_PRIVATE`, and
-`HELIUS_API_KEY` from the `devnet-deploy` environment. Devnet is unavailable
+`HELIUS_API_KEY` from the `devnet-deploy` environment. It writes a `tvc`
+profile from
+[tvc.ci.config.toml](../decryption-service/deploy/devnet/tvc.ci.config.toml),
+which lists the devnet hosted operators and must follow `release.json`. Devnet is unavailable
 for a moment at each cutover while it runs one replica. Mainnet is never
 deployed from CI.
 

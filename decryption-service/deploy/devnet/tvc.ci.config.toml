@@ -1,0 +1,39 @@
+# The `tvc` profile CI uses to deploy devnet. `tvc deploy approve` and `provision` look the
+# hosted operators up here; nothing in this file is secret. The workflow fills in the
+# organization ID and the path of the API key file it writes from secrets.
+# Keep the operators in step with `release.json` and `wire/trust/devnet.json`.
+version = 1
+active_org = "ci"
+
+[orgs.ci]
+id = "@TVC_ORG_ID@"
+api_key_path = "@TVC_API_KEY_PATH@"
+api_base_url = "https://api.turnkey.com"
+default_operator_kind = "hosted"
+
+[[orgs.ci.operators]]
+name = "decryption-service-devnet-operator-1"
+kind = "hosted"
+operator_id = "f79ffc79-9727-4b16-9a36-f66586aabc9f"
+wallet_id = "c4865ada-82f7-52a2-90c5-0387e5624eec"
+path = "m/5527107'/0'/0'"
+encrypt_public_key = "042ee3af215403546943e4d74b2f990341de37870df7a04da1416d1124cd5065f3d5018dc2bb644ce892f6fe3211297e84fefb70d03a8fa6b4fb3ecacbaf9289cb"
+sign_public_key = "045aa9d3d1480bb3bd97f5f02245859c6c077840969a903b133de57d40f7c24810d59385d77daada8a3b71b5f27b9b9c66ed409b7c5ada9b499c80ebf3f27588e7"
+
+[[orgs.ci.operators]]
+name = "decryption-service-devnet-operator-2"
+kind = "hosted"
+operator_id = "ecf2447f-ec53-438e-b9ea-c8ad0f1dca3e"
+wallet_id = "5ce8b3a5-8046-5525-b0c5-14f8ad9c9eb9"
+path = "m/5527107'/0'/0'"
+encrypt_public_key = "04b4846e184ea71778ea2616bea3f83ac4e2bf6ab037eff06a1e9bfb9712bf7dc9752b8a633070450da8c05adabfceb967916dcb6eef52aee841d69f9acdc4bf5c"
+sign_public_key = "0463ef8e6e3a792fbbfdc70bbe3d8aa6b235b9b8734cd00863b1862f28262e05e9c8ff971dc7a49f8b5293e231bb759af841d4307bcf914a243f5abda89c4f62ae"
+
+[[orgs.ci.operators]]
+name = "decryption-service-devnet-operator-3"
+kind = "hosted"
+operator_id = "e2ec5f9d-d4ee-444f-8b99-48ae3a0cdf99"
+wallet_id = "c1dd7ea5-f3f1-5e82-94e1-fe460c873913"
+path = "m/5527107'/0'/0'"
+encrypt_public_key = "041a21d866c5989188f5b6827053774d47ca07e989ff263ab78704624a3d97db34686c797a143a92062b7ca4f6fe6dec3dcc75fb4ca976928d32e4b07d33601747"
+sign_public_key = "048b03b216c4d4a91fd56ca9828a51d70ed031ac0fdc18a7089a1a27bd336d694a88ed4b2b09db7a791a573b0545859aa22c2715c4d82a5d304cec3f432e0ee9f7"
