@@ -110,6 +110,13 @@ With `--endpoint` (or `SPR_E2E_ENDPOINT`) it then runs the `hosted_operations`
 `PublicKeys` + `Decrypt` round-trip against that endpoint, with the API key in
 `HELIUS_API_KEY`.
 
+CI runs this command for every push to `main` that changes the enclave: the
+`deploy-devnet` job of `publish-enclave-image.yml` follows the image build and
+takes `TVC_ORG_ID`, `TVC_API_KEY_PUBLIC`, `TVC_API_KEY_PRIVATE`, and
+`HELIUS_API_KEY` from the `devnet-deploy` environment. Devnet is unavailable
+for a moment at each cutover while it runs one replica. Mainnet is never
+deployed from CI.
+
 A QOS runtime upgrade is the same procedure: update `qosVersion` in
 `release.json`, then `stage`, `review` (approve and provision), and `promote`.
 Clients take the expected PCRs from the approved manifest, so it needs no

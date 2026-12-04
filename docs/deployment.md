@@ -60,7 +60,7 @@ See [Release tracks](spec.md#release-tracks) for which changes need an SDK relea
 
 `stage` and `review` also require the image tag to name the reviewed commit and `manifest.pivot.hash` to equal the `/tvc_app` SHA-256 measured from the published image (SLSA-verified on mainnet, optionally rebuilt with `--reproduce`). `review` requires `manifest.namespace.nonce >= current_live_nonce`. `promote` also requires the manifest's namespace, `manifestSet`, and Quorum key to equal the network's `NetworkTrust`, so a deployment that shipped clients would refuse never goes live; `stage` and `review` only warn, because a rotation must stage the new deployment before `trust` can pin it. After cutover they verify the live enclave against `NetworkTrust` and require its manifest hash to be the target's. Both checks are skipped with a note while the network has no trust file.
 
-Neither devnet nor mainnet upgrades open PRs or commit release files. The commands are in [xtask/README.md](../xtask/README.md).
+A push to `main` that changes the enclave deploys it to devnet from CI; mainnet upgrades are always run by operators. Neither devnet nor mainnet upgrades open PRs or commit release files. The commands are in [xtask/README.md](../xtask/README.md).
 
 ## Enclave HTTP server and ingress
 
