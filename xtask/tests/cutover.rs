@@ -1,4 +1,4 @@
-//! `promote` and `rollback` gating and ordering against recorded Turnkey effects (INV-21).
+//! `promote` gating, ordering, and removal of replaced deployments against recorded Turnkey effects (INV-21).
 
 use std::cell::RefCell;
 use std::time::Duration;
@@ -70,6 +70,18 @@ impl CutoverOps for FakeTurnkey {
             .ok_or_else(|| anyhow::anyhow!("live replica did not verify"))?;
         Ok(decode_lower_hex_array(hash)?)
     }
+
+    fn deployment_ids(&self) -> Result<Vec<String>> {
+        self.log("deployments".into());
+        Ok(["dep-live", "dep-new", "dep-older"]
+            .map(str::to_owned)
+            .into())
+    }
+
+    fn delete_deployment(&self, deploy_id: &str) -> Result<()> {
+        self.log(format!("delete {deploy_id}"));
+        Ok(())
+    }
 }
 
 /// A READY, non-live target that matches the pinned trust and is what the replica runs.
@@ -105,96 +117,6 @@ fn wrote_live(turnkey: &FakeTurnkey) -> bool {
 }
 
 #[test]
-fn rollback_checks_trust_then_ready_before_set_live_and_verifies_after() {
-    let config = release_config();
-    let turnkey = accepted_target();
-    release(&config, Network::Devnet)
-        .rollback_with(&turnkey, "dep-old")
-        .unwrap();
-    assert_eq!(
-        turnkey.calls(),
-        [
-            "live-id",
-            "approved dep-old",
-            "trust",
-            "status dep-old",
-            "set-live dep-old",
-            "live-check",
-        ]
-    );
-}
-
-#[test]
-fn rollback_to_a_target_that_is_not_ready_never_sets_live() {
-    let config = release_config();
-    let turnkey = FakeTurnkey {
-        ready: false,
-        ..accepted_target()
-    };
-    let error = release(&config, Network::Devnet)
-        .rollback_with(&turnkey, "dep-old")
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("rollback target dep-old is not READY (status: 1/3 replicas ready)"));
-    assert_eq!(turnkey.calls().last().unwrap(), "status dep-old");
-    assert!(!wrote_live(&turnkey));
-}
-
-#[test]
-fn rollback_to_the_already_live_target_skips_set_live_but_still_gates_and_verifies() {
-    let config = release_config();
-    let turnkey = FakeTurnkey {
-        // Not READY: re-verifying the live deployment must not depend on a status read.
-        ready: false,
-        ..accepted_target()
-    };
-    release(&config, Network::Devnet)
-        .rollback_with(&turnkey, "dep-live")
-        .unwrap();
-    assert_eq!(
-        turnkey.calls(),
-        ["live-id", "approved dep-live", "trust", "live-check"]
-    );
-
-    let unpinned = unpinned_target();
-    assert!(release(&config, Network::Devnet)
-        .rollback_with(&unpinned, "dep-live")
-        .is_err());
-    assert!(!unpinned.calls().contains(&"live-check".to_owned()));
-}
-
-#[test]
-fn rollback_to_a_target_the_pinned_trust_rejects_aborts_before_cutover() {
-    let config = release_config();
-    let turnkey = unpinned_target();
-    let error = release(&config, Network::Devnet)
-        .rollback_with(&turnkey, "dep-old")
-        .unwrap_err();
-    assert!(error.to_string().contains("deployment manifestSet differs"));
-    assert_eq!(turnkey.calls(), ["live-id", "approved dep-old", "trust"]);
-}
-
-#[test]
-fn rollback_fails_when_the_live_replica_does_not_verify_or_runs_another_manifest() {
-    let config = release_config();
-    for (replica_manifest, expected) in [
-        (None, "live replica did not verify"),
-        (Some("33".repeat(32)), "live replica runs manifest 3333"),
-    ] {
-        let turnkey = FakeTurnkey {
-            replica_manifest,
-            ..accepted_target()
-        };
-        let error = release(&config, Network::Devnet)
-            .rollback_with(&turnkey, "dep-old")
-            .unwrap_err();
-        assert!(error.to_string().contains(expected), "{error}");
-        assert_eq!(turnkey.calls().last().unwrap(), "live-check");
-    }
-}
-
-#[test]
 fn promote_checks_ready_then_trust_before_set_live_and_verifies_after() {
     let config = release_config();
     let turnkey = accepted_target();
@@ -210,6 +132,9 @@ fn promote_checks_ready_then_trust_before_set_live_and_verifies_after() {
             "trust",
             "set-live dep-new",
             "live-check",
+            "deployments",
+            "delete dep-live",
+            "delete dep-older",
         ]
     );
 }
@@ -256,16 +181,8 @@ fn without_a_pinned_trust_the_gate_and_live_check_are_skipped_and_cutover_procee
         release(&config, network)
             .promote_with(&promoted, "dep-new")
             .unwrap();
+        // Nothing verified the new deployment, so nothing is deleted.
         assert_eq!(promoted.calls()[3..], ["trust", "set-live dep-new"]);
-
-        let rolled_back = unpinned_network();
-        release(&config, network)
-            .rollback_with(&rolled_back, "dep-old")
-            .unwrap();
-        assert_eq!(
-            rolled_back.calls()[2..],
-            ["trust", "status dep-old", "set-live dep-old"]
-        );
     }
 }
 
@@ -281,7 +198,8 @@ fn promote_of_the_already_live_deployment_skips_set_live_but_still_gates_and_ver
         .unwrap();
     assert_eq!(
         turnkey.calls(),
-        ["live-id", "approved dep-live", "trust", "live-check"]
+        ["live-id", "approved dep-live", "trust", "live-check"],
+        "nothing was replaced, so a staged candidate is not deleted"
     );
 
     let unpinned = unpinned_target();
@@ -292,7 +210,8 @@ fn promote_of_the_already_live_deployment_skips_set_live_but_still_gates_and_ver
 }
 
 #[test]
-fn promote_reports_the_rollback_target_when_the_live_replica_runs_another_manifest() {
+fn promote_deletes_nothing_and_names_the_previous_deployment_when_the_live_replica_runs_another_manifest(
+) {
     let config = release_config();
     let turnkey = FakeTurnkey {
         replica_manifest: Some("33".repeat(32)),
@@ -303,6 +222,7 @@ fn promote_reports_the_rollback_target_when_the_live_replica_runs_another_manife
         .unwrap_err()
         .to_string();
     assert!(error.contains("post-cutover verification failed: live replica runs manifest 3333"));
-    assert!(error.contains("cargo xtask rollback --network devnet --deploy-id dep-live"));
+    assert!(error.contains("tvc app set-live-deploy --deploy-id dep-live"));
     assert!(wrote_live(&turnkey));
+    assert!(!turnkey.calls().iter().any(|c| c.starts_with("delete")));
 }

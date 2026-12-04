@@ -18,7 +18,7 @@ files to git.
 
 `wire/trust/<network>.json` is the trust both clients compile in: the QOS
 namespace, the manifest set, and the Quorum key. `stage` and `review` report
-whether a deployment matches it; `promote` and `rollback` refuse one that does
+whether a deployment matches it; `promote` refuses one that does
 not, because pinned clients would reject its replies. While the file is `null`
 (no deployment pinned yet) the commands print a note and skip the trust gate
 and the live check.
@@ -71,7 +71,7 @@ cargo xtask promote --network mainnet --deploy-id "$id"
 
 Run once `tvc deploy get-status --deploy-id "$id"` reports `READY`.
 
-- Prints the current live deployment ID, which is the rollback target.
+- Prints the current live deployment ID.
 - Requires `READY`, re-verifies the `ManifestV2`, and requires its namespace,
   manifest set, and Quorum public key to equal the pinned trust. Manifest-set
   members are compared as a set, so their order does not matter.
@@ -79,16 +79,15 @@ Run once `tvc deploy get-status --deploy-id "$id"` reports `READY`.
 - Sends an encrypted `PublicKeys` request to the app endpoint, verifies the
   reply as a pinned client does (Boot Proof, App Proof, decrypted result), and
   requires the replica's manifest hash to be `$id`'s, retrying for 3 minutes while replicas roll over.
-  On failure it prints the `rollback` command.
+  On failure it deletes nothing and prints the `tvc app set-live-deploy`
+  command for the previous deployment.
+- Once the live check passes, deletes every other deployment of the app with
+  `tvc deploy delete`, so the next deployment has room under Turnkey's limit of
+  three per app. It skips this when `$id` was already live, or when the network
+  has no pinned trust and nothing verified the new deployment.
 
-### `rollback`
-
-```sh
-cargo xtask rollback --network mainnet --deploy-id "$previous_id"
-```
-
-Requires `$previous_id` to match the pinned trust and be `READY`, sets it
-live, and runs the same live check as `promote`.
+There is no `rollback` command. A bad release is replaced by deploying a good
+one; `tvc deploy restore` brings back a deployment marked for deletion.
 
 ### `devnet`
 

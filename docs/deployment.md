@@ -49,7 +49,7 @@ See [Release tracks](spec.md#release-tracks) for which changes need an SDK relea
 
 ### Invariants enforced by the release commands
 
-`stage`, `review`, `promote`, and `rollback` each verify the deployment's `ManifestV2` as fetched from Turnkey:
+`stage`, `review`, and `promote` each verify the deployment's `ManifestV2` as fetched from Turnkey:
 
 - `app_id` and `qos_version` match `decryption-service/deploy/release.json`, and `organization_id` is the operator's Turnkey organization,
 - `debug_mode == false`, `delete == false`, and `manifest.pivot.env.is_empty()`,
@@ -58,7 +58,7 @@ See [Release tracks](spec.md#release-tracks) for which changes need an SDK relea
 - `manifest.namespace.quorum_key` equals the Quorum public key in the network's `.app.json`,
 - on mainnet, `manifest.manifest_set.threshold >= 2` and `manifest.share_set.threshold >= 2`.
 
-`stage` and `review` also require the image tag to name the reviewed commit and `manifest.pivot.hash` to equal the `/tvc_app` SHA-256 measured from the published image (SLSA-verified on mainnet, optionally rebuilt with `--reproduce`). `review` requires `manifest.namespace.nonce >= current_live_nonce`. `promote` and `rollback` also require the manifest's namespace, `manifestSet`, and Quorum key to equal the network's `NetworkTrust`, so a deployment that shipped clients would refuse never goes live; `stage` and `review` only warn, because a rotation must stage the new deployment before `trust` can pin it. After cutover they verify the live enclave against `NetworkTrust` and require its manifest hash to be the target's. Both checks are skipped with a note while the network has no trust file.
+`stage` and `review` also require the image tag to name the reviewed commit and `manifest.pivot.hash` to equal the `/tvc_app` SHA-256 measured from the published image (SLSA-verified on mainnet, optionally rebuilt with `--reproduce`). `review` requires `manifest.namespace.nonce >= current_live_nonce`. `promote` also requires the manifest's namespace, `manifestSet`, and Quorum key to equal the network's `NetworkTrust`, so a deployment that shipped clients would refuse never goes live; `stage` and `review` only warn, because a rotation must stage the new deployment before `trust` can pin it. After cutover they verify the live enclave against `NetworkTrust` and require its manifest hash to be the target's. Both checks are skipped with a note while the network has no trust file.
 
 Neither devnet nor mainnet upgrades open PRs or commit release files. The commands are in [xtask/README.md](../xtask/README.md).
 

@@ -20,7 +20,6 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Stage(args) => with_release_context(args.network, |ctx| ctx.stage(&args)),
         Command::Review(args) => with_release_context(args.network, |ctx| ctx.review(&args)),
         Command::Promote(args) => with_release_context(args.network, |ctx| ctx.promote(&args)),
-        Command::Rollback(args) => with_release_context(args.network, |ctx| ctx.rollback(&args)),
         Command::Devnet(args) => {
             with_release_context(Network::Devnet, |ctx| ctx.devnet_promote(&args))
         }

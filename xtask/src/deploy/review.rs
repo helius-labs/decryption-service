@@ -184,7 +184,7 @@ impl ReleaseContext<'_> {
         Ok(deploy_id)
     }
 
-    /// `stage` and `review` report a trust mismatch; `promote` and `rollback` refuse it.
+    /// `stage` and `review` report a trust mismatch; `promote` refuses it.
     fn report_trust(&self, approved: &Approved) -> Result<()> {
         match read_trust(&self.trust_path(), self.network)? {
             Some(trust) => match self.check_trust(&trust, approved) {

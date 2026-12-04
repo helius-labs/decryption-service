@@ -195,6 +195,38 @@ pub(crate) fn live_deployment_id(app_id: &str) -> Result<Option<String>> {
         .filter(|id| !id.is_empty()))
 }
 
+/// The deployments of `app_id` that Turnkey still runs; one marked for deletion is not listed.
+pub(super) fn deployment_ids(app_id: &str) -> Result<Vec<String>> {
+    let status: Value = tvc_json(
+        &mut tvc_non_interactive_json(&["app", "status", "--app-id", app_id]),
+        capture_check,
+    )?;
+    parse_deployment_ids(&status)
+}
+
+pub(crate) fn parse_deployment_ids(status: &Value) -> Result<Vec<String>> {
+    status["deployments"]
+        .as_array()
+        .context("app status has no deployments list")?
+        .iter()
+        .map(|deployment| {
+            deployment["deploymentId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .context("app status lists a deployment without an ID")
+        })
+        .collect()
+}
+
+pub(super) fn delete_deployment(deploy_id: &str) -> Result<()> {
+    let _: Value = tvc_json(
+        &mut tvc_non_interactive_json(&["deploy", "delete", "--deploy-id", deploy_id]),
+        capture,
+    )?;
+    Ok(())
+}
+
 pub(super) fn deployment_status(deploy_id: &str) -> Result<(bool, String)> {
     let status: Value = tvc_json(
         &mut tvc_non_interactive_json(&["deploy", "get-status", "--deploy-id", deploy_id]),

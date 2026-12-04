@@ -20,10 +20,9 @@ pub(crate) enum Command {
     Stage(StageArgs),
     /// Independently verify a staged deployment's provenance, ManifestV2, and diff before approving.
     Review(ReviewArgs),
-    /// Promote a READY deployment to live and verify live attestation over `/v1/decryption/operations`.
+    /// Promote a READY deployment to live, verify live attestation over `/v1/decryption/operations`,
+    /// then delete the deployments it replaces.
     Promote(PromoteArgs),
-    /// Roll back live traffic to a previous deployment and re-run live verification.
-    Rollback(RollbackArgs),
     /// Lightweight devnet promotion (stage -> approve/provision -> promote -> live verification).
     Devnet(DevnetArgs),
     /// Write `wire/trust/<network>.json` from a verified deployment manifest and `release.json`.
@@ -83,15 +82,6 @@ pub(crate) struct PromoteArgs {
     #[arg(long)]
     pub(crate) network: Network,
     /// READY candidate deployment ID to promote to live.
-    #[arg(long)]
-    pub(crate) deploy_id: String,
-}
-
-#[derive(Args)]
-pub(crate) struct RollbackArgs {
-    #[arg(long)]
-    pub(crate) network: Network,
-    /// Previously verified deployment ID to switch live traffic back to.
     #[arg(long)]
     pub(crate) deploy_id: String,
 }
@@ -162,7 +152,6 @@ impl Command {
                 );
             }
             Self::Promote(PromoteArgs { deploy_id, .. })
-            | Self::Rollback(RollbackArgs { deploy_id, .. })
             | Self::Trust(TrustArgs { deploy_id, .. }) => validate_deploy_id(deploy_id)?,
             Self::Devnet(args) => {
                 validate_commit(&args.commit)?;

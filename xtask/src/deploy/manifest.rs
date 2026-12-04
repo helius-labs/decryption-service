@@ -138,7 +138,7 @@ impl TurnkeyDeployment {
     }
 
     /// Verification of an existing Turnkey deployment against declarative app config without
-    /// rebuilding a Docker descriptor (used by `promote`, `rollback`, and `trust`).
+    /// rebuilding a Docker descriptor (used by `promote` and `trust`).
     pub(crate) fn approve_live(
         &self,
         release: &ReleaseContext<'_>,

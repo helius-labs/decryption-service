@@ -8,14 +8,14 @@ use serde_json::json;
 use spr_decryption_wire::protocol::Network;
 
 use crate::config::{ReleaseConfig, ReleaseContext};
-use crate::deploy::cutover::rollback_hint;
+use crate::deploy::cutover::failed_cutover_hint;
 use crate::deploy::image::{
     image_digest, normalize_deployment_image, parse_repo_digest, provenance_command,
 };
 use crate::deploy::manifest::DeploymentSummary;
 use crate::deploy::review::{confirm_operator_approval, format_review_diff};
 use crate::deploy::tvc::{
-    check_candidate_nonce, is_retryable_tvc_error, parse_deployment_ready,
+    check_candidate_nonce, is_retryable_tvc_error, parse_deployment_ids, parse_deployment_ready,
     parse_manifest_approval_outcome,
 };
 
@@ -198,6 +198,29 @@ fn parse_repo_digest_requires_one_exact_repository_digest() {
 }
 
 #[test]
+fn parse_deployment_ids_reads_the_app_status_list_and_fails_closed_without_one() {
+    let status = json!({
+        "reason": "app_status",
+        "targetedDeploymentId": "dep-2",
+        "deployments": [
+            {"deploymentId": "dep-1", "replicas": {"ready": 3, "desired": 3}},
+            {"deploymentId": "dep-2", "replicas": {"ready": 3, "desired": 3}},
+        ],
+    });
+    assert_eq!(parse_deployment_ids(&status).unwrap(), ["dep-1", "dep-2"]);
+    assert!(parse_deployment_ids(&json!({"deployments": []}))
+        .unwrap()
+        .is_empty());
+    for malformed in [
+        json!({"reason": "app_status"}),
+        json!({"deployments": [{"replicas": {}}]}),
+        json!({"deployments": [{"deploymentId": ""}]}),
+    ] {
+        assert!(parse_deployment_ids(&malformed).is_err(), "{malformed}");
+    }
+}
+
+#[test]
 fn parse_deployment_ready_fails_closed_on_non_ready_statuses() {
     for ready_json in [
         json!({
@@ -297,7 +320,7 @@ fn parse_deployment_ready_fails_closed_on_non_ready_statuses() {
 }
 
 #[test]
-fn candidate_nonce_floor_typed_confirmation_review_diff_and_rollback_hint_helpers() {
+fn candidate_nonce_floor_typed_confirmation_review_diff_and_failed_cutover_hint_helpers() {
     check_candidate_nonce(5, Some(5)).unwrap();
     check_candidate_nonce(6, Some(5)).unwrap();
     check_candidate_nonce(0, None).unwrap();
@@ -333,7 +356,7 @@ fn candidate_nonce_floor_typed_confirmation_review_diff_and_rollback_hint_helper
     assert!(initial_diff.contains("initial deployment"));
     assert!(initial_diff.contains("dep-new"));
 
-    let hint = rollback_hint(Network::Mainnet, Some("dep-old"));
-    assert!(hint.contains("cargo xtask rollback --network mainnet --deploy-id dep-old"));
-    assert!(rollback_hint(Network::Mainnet, None).contains("initial bootstrap"));
+    let hint = failed_cutover_hint(Some("dep-old"));
+    assert!(hint.contains("tvc app set-live-deploy --deploy-id dep-old"));
+    assert!(failed_cutover_hint(None).contains("initial bootstrap"));
 }

@@ -1,4 +1,5 @@
-//! `promote` and `rollback`: the gates before `set-live-deploy` and the live check after it.
+//! `promote`: the gates before `set-live-deploy`, the live check after it, and the removal of the
+//! deployments it replaces.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,27 +9,30 @@ use spr_decryption_client::operator::verify_live_replica;
 use spr_decryption_client::ReqwestTransport;
 use spr_decryption_wire::constants::SHA256_LEN;
 use spr_decryption_wire::encoding::encode_lower_hex;
-use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::NetworkTrust;
 
 use super::manifest::Approved;
 use super::trust::{no_trust_note, read_trust};
-use super::tvc::{deployment_status, live_deployment_id, set_live_deployment, POLL_INTERVAL};
-use crate::cli::{PromoteArgs, RollbackArgs};
+use super::tvc::{
+    delete_deployment, deployment_ids, deployment_status, live_deployment_id, set_live_deployment,
+    POLL_INTERVAL,
+};
+use crate::cli::PromoteArgs;
 use crate::config::ReleaseContext;
 use crate::tools::Credentials;
 
-pub(crate) fn rollback_hint(network: Network, previous_live: Option<&str>) -> String {
+/// What to do when the deployment just set live does not verify. Nothing has been deleted yet.
+pub(crate) fn failed_cutover_hint(previous_live: Option<&str>) -> String {
     match previous_live {
         Some(prev) => format!(
-            "Rollback immediately with:\n  cargo xtask rollback --network {network} --deploy-id {prev}"
+            "The previous live deployment {prev} was kept. Switch back with:\n  tvc app set-live-deploy --deploy-id {prev}"
         ),
         None => "No previous live deployment was recorded on this app (initial bootstrap).".into(),
     }
 }
 
-/// The external reads and writes behind a live cutover, so `promote_with` and `rollback_with`
-/// hold only the gating and ordering.
+/// The external reads and writes behind a live cutover, so `promote_with` holds only the gating
+/// and ordering.
 pub(crate) trait CutoverOps {
     /// How long the post-cutover live check retries while replicas roll over.
     const LIVE_CHECK_WINDOW: Duration;
@@ -40,6 +44,9 @@ pub(crate) trait CutoverOps {
     fn set_live_deployment(&self, deploy_id: &str) -> Result<()>;
     /// The manifest hash of a live replica whose reply verifies against `trust`.
     fn live_manifest_hash(&self, trust: &NetworkTrust) -> Result<[u8; SHA256_LEN]>;
+    /// Every deployment of the app that Turnkey still runs.
+    fn deployment_ids(&self) -> Result<Vec<String>>;
+    fn delete_deployment(&self, deploy_id: &str) -> Result<()>;
 }
 
 struct TurnkeyCutover<'a, 'c> {
@@ -76,6 +83,14 @@ impl CutoverOps for TurnkeyCutover<'_, '_> {
         let transport = ReqwestTransport::new().context("build live check HTTP client")?;
         verify_live_replica(&self.release.app.endpoint, trust, &transport)
             .context("live replica did not verify against the pinned trust")
+    }
+
+    fn deployment_ids(&self) -> Result<Vec<String>> {
+        deployment_ids(&self.release.app.app_id)
+    }
+
+    fn delete_deployment(&self, deploy_id: &str) -> Result<()> {
+        delete_deployment(deploy_id)
     }
 }
 impl ReleaseContext<'_> {
@@ -152,7 +167,7 @@ impl ReleaseContext<'_> {
     pub(crate) fn promote_with(&self, ops: &impl CutoverOps, deploy_id: &str) -> Result<()> {
         let previous_live = ops.live_deployment_id()?;
         match &previous_live {
-            Some(prev) => println!("previous live deployment (rollback target): {prev}"),
+            Some(prev) => println!("previous live deployment: {prev}"),
             None => println!("previous live deployment: <none>"),
         }
 
@@ -173,45 +188,35 @@ impl ReleaseContext<'_> {
         }
 
         if let Err(err) = self.verify_live_cutover(ops, trust.as_ref(), &approved) {
-            let hint = rollback_hint(self.network, previous_live.as_deref());
+            let hint = failed_cutover_hint(previous_live.as_deref());
             anyhow::bail!("post-cutover verification failed: {err:#}\n{hint}");
         }
         println!(
             "live cutover done for {deploy_id} (manifest {})",
             approved.manifest_digest
         );
-        Ok(())
+        if previous_live.as_deref() == Some(deploy_id) {
+            // Nothing was replaced in this run, and a staged candidate may be waiting for review.
+            Ok(())
+        } else if trust.is_some() {
+            self.delete_replaced_deployments(ops, deploy_id)
+        } else {
+            println!("older deployments kept: the live deployment was not verified");
+            Ok(())
+        }
     }
 
-    pub(crate) fn rollback(&self, args: &RollbackArgs) -> Result<()> {
-        self.rollback_with(&self.cutover()?, &args.deploy_id)
-    }
-
-    pub(crate) fn rollback_with(&self, ops: &impl CutoverOps, deploy_id: &str) -> Result<()> {
-        let current_live = ops.live_deployment_id()?;
-        if let Some(current) = &current_live {
-            println!(
-                "rolling back {} from {current} to {deploy_id}",
-                self.network
-            );
+    /// Deletes every other deployment of the app once `live` has verified, so the next deployment
+    /// has room under Turnkey's per-app limit. There is no rollback: a bad release is replaced by
+    /// deploying a good one.
+    fn delete_replaced_deployments(&self, ops: &impl CutoverOps, live: &str) -> Result<()> {
+        for old in ops.deployment_ids()? {
+            if old != live {
+                ops.delete_deployment(&old)
+                    .with_context(|| format!("{live} is live, but deleting {old} failed"))?;
+                println!("deleted replaced deployment {old}");
+            }
         }
-
-        let approved = ops.approved_deployment(deploy_id)?;
-        let trust = self.trust_gate(ops, &approved)?;
-
-        if current_live.as_deref() != Some(deploy_id) {
-            let (ready, raw_status) = ops.deployment_status(deploy_id)?;
-            ensure!(
-                ready,
-                "rollback target {deploy_id} is not READY (status: {raw_status})"
-            );
-            ops.set_live_deployment(deploy_id)?;
-        }
-        self.verify_live_cutover(ops, trust.as_ref(), &approved)?;
-        println!(
-            "rollback done for {deploy_id} (manifest {})",
-            approved.manifest_digest
-        );
         Ok(())
     }
 }

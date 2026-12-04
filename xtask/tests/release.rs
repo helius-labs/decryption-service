@@ -140,14 +140,6 @@ fn cli_validates_inputs_for_every_command() {
             "--deploy-id",
             "",
         ],
-        vec![
-            "xtask",
-            "rollback",
-            "--network",
-            "mainnet",
-            "--deploy-id",
-            "   ",
-        ],
         vec!["xtask", "devnet", "--commit", &short_sha],
         vec!["xtask", "trust", "mainnet", "--deploy-id", " "],
     ] {
@@ -218,14 +210,6 @@ fn cli_validates_inputs_for_every_command() {
             "mainnet",
             "--deploy-id",
             "dep-1",
-        ],
-        vec![
-            "xtask",
-            "rollback",
-            "--network",
-            "mainnet",
-            "--deploy-id",
-            "dep-0",
         ],
         vec!["xtask", "devnet", "--commit", &sha],
         vec![
