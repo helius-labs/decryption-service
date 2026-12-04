@@ -78,10 +78,6 @@ pub fn write_view_grant_jcs(
     write_decimal_u64_to(out, grant.not_before_ms)?;
     write_raw(out, br#"","owner":"#)?;
     write_json_str_to(out, &grant.owner)?;
-    write_raw(out, br#","quorum_key_epoch":""#)?;
-    write_decimal_u64_to(out, grant.quorum_key_epoch)?;
-    write_raw(out, br#"","quorum_key_id":"#)?;
-    write_json_str_to(out, &grant.quorum_key_id)?;
     if include_signature {
         write_raw(out, br#","signature":""#)?;
         write_lower_hex_to(out, &grant.signature)?;

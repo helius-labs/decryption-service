@@ -30,8 +30,6 @@ function fixture() {
     network: "devnet",
     namespace: "fixture-namespace",
     manifestSet: { threshold: 1, members: [] },
-    quorumKeyId: "quorum",
-    quorumKeyEpoch: "1",
     quorumPublicKey: publicKey + publicKey,
   };
   const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) => new Response("", { status: 503 }));
@@ -308,8 +306,6 @@ it("signs the view-grant message the enclave rebuilds, only for a window of at m
     signViewGrant({ address: granter, signMessages }, {
       grantee: address(vector.grant.grantee),
       network: vector.grant.network,
-      quorumKeyId: vector.grant.quorum_key_id,
-      quorumKeyEpoch: BigInt(vector.grant.quorum_key_epoch),
       notBeforeMs,
       expiryMs,
     });
@@ -336,8 +332,6 @@ it("rejects self-grants and invalid networks before signing a view grant", async
     signViewGrant(owner, {
       grantee: ownerAddress,
       network: "devnet",
-      quorumKeyId: "quorum",
-      quorumKeyEpoch: 1n,
       notBeforeMs: 1000n,
       expiryMs: 2000n,
     }),
@@ -346,8 +340,6 @@ it("rejects self-grants and invalid networks before signing a view grant", async
     signViewGrant(owner, {
       grantee: granteeAddress,
       network: "testnet" as unknown as "devnet",
-      quorumKeyId: "quorum",
-      quorumKeyEpoch: 1n,
       notBeforeMs: 1000n,
       expiryMs: 2000n,
     }),
@@ -365,8 +357,6 @@ it("validates grant target fields before fetching keys or prompting for a decryp
     owner: ownerAddress,
     grantee: granteeAddress,
     network: "devnet",
-    quorum_key_id: "quorum",
-    quorum_key_epoch: "1",
     not_before_ms: "500",
     expiry_ms: "5000",
     signature: "00".repeat(64),
@@ -376,8 +366,8 @@ it("validates grant target fields before fetching keys or prompting for a decryp
     [{ owner: granteeAddress }, "InvalidSignature"],
     [{ grantee: ownerAddress }, "InvalidSignature"],
     [{ network: "mainnet" as const }, "NetworkMismatch"],
-    [{ quorum_key_id: "other" }, "ReplyBindingMismatch"],
-    [{ quorum_key_epoch: "2" }, "QuorumKeyEpochMismatch"],
+    [{ quorum_key_id: "quorum" }, "UnknownJsonField"],
+    [{ quorum_key_epoch: "1" }, "UnknownJsonField"],
     [{ expiry_ms: "999" }, "ExpiredRequest"],
   ] as const) {
     const grant = { ...baseGrant, ...patch };

@@ -44,8 +44,6 @@ export function deployment(name: string) {
       threshold: 2,
       members: operators.map(({ alias, pubKey }) => ({ alias, publicKey: pubKey })),
     },
-    quorumKeyId: `${name}-quorum`,
-    quorumKeyEpoch: "1",
     quorumPublicKey: qosPublic(quorumEncryptionSecret, secret(`${name}-quorum-sign`)),
   };
   const manifest = () => ({

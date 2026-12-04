@@ -76,12 +76,7 @@ impl DecryptAuthorization<'_> {
         let grantee = address_key(&grant.grantee)?.to_bytes();
         let owner_key = address_key(&grant.owner)?;
         let owner = owner_key.to_bytes();
-        if grantee != signer
-            || owner == grantee
-            || grant.network != release.network
-            || grant.quorum_key_id != release.quorum_key_id
-            || grant.quorum_key_epoch != release.quorum_key_epoch
-        {
+        if grantee != signer || owner == grantee || grant.network != release.network {
             return Err(OperationError::Invalid);
         }
         accept_view_grant_window(grant.not_before_ms, grant.expiry_ms, self.now_ms)

@@ -252,21 +252,6 @@ fn trust_gate_accepts_a_matching_deployment_and_names_each_field_that_differs() 
             "{field}: {error}"
         );
     }
-
-    // What `release.json` provides.
-    let mut other_id = trust.clone();
-    other_id.quorum_key_id.push('x');
-    let mut other_epoch = trust.clone();
-    other_epoch.quorum_key_epoch += 1;
-    for (field, pinned) in [("quorumKeyId", other_id), ("quorumKeyEpoch", other_epoch)] {
-        let error = devnet.check_trust(&pinned, &approved).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("deployment {field} differs")),
-            "{field}: {error}"
-        );
-    }
 }
 
 #[test]

@@ -49,8 +49,6 @@ describe("the decryption service's request", () => {
       owner: "owner",
       grantee: "grantee",
       network: "devnet" as const,
-      quorum_key_id: "quorum",
-      quorum_key_epoch: "1",
       not_before_ms: "1000",
       expiry_ms: "2000",
       signature: "ab".repeat(64),

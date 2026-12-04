@@ -50,8 +50,6 @@ impl ReleaseContext<'_> {
             network: self.network,
             namespace: approved.namespace.clone(),
             manifest_set: approved.manifest_set.clone(),
-            quorum_key_id: self.app.quorum_key_id.clone(),
-            quorum_key_epoch: self.app.quorum_key_epoch,
             quorum_public_key: approved.quorum_public_key.clone(),
         };
         trust
@@ -71,14 +69,6 @@ impl ReleaseContext<'_> {
             (
                 "quorumPublicKey",
                 deployed.quorum_public_key == pinned.quorum_public_key,
-            ),
-            (
-                "quorumKeyId",
-                deployed.quorum_key_id == pinned.quorum_key_id,
-            ),
-            (
-                "quorumKeyEpoch",
-                deployed.quorum_key_epoch == pinned.quorum_key_epoch,
             ),
         ] {
             ensure!(

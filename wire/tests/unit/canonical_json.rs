@@ -107,8 +107,6 @@ fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
         owner: "owner".into(),
         grantee: "grantee".into(),
         network: Network::Mainnet,
-        quorum_key_id: "q".into(),
-        quorum_key_epoch: 2,
         not_before_ms: 100,
         expiry_ms: 200,
         signature: [0xaa; 64],

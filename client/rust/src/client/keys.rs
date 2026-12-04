@@ -134,16 +134,14 @@ impl ServiceKeys<'_> {
 }
 
 /// The owner signs this for `grantee`. The window is at most 30 minutes.
-pub struct SignViewGrant<'a> {
+pub struct SignViewGrant {
     pub grantee: [u8; ADDRESS_LEN],
     pub network: Network,
-    pub quorum_key_id: &'a str,
-    pub quorum_key_epoch: u64,
     pub not_before_ms: u64,
     pub expiry_ms: u64,
 }
 
-impl SignViewGrant<'_> {
+impl SignViewGrant {
     pub fn sign(self, owner: &dyn OwnerSigner) -> Result<ViewGrant, ClientError> {
         accept_view_grant_window(self.not_before_ms, self.expiry_ms, self.not_before_ms)?;
         if self.grantee == owner.pubkey() {
@@ -153,8 +151,6 @@ impl SignViewGrant<'_> {
             owner: bs58::encode(owner.pubkey()).into_string(),
             grantee: bs58::encode(self.grantee).into_string(),
             network: self.network,
-            quorum_key_id: self.quorum_key_id.to_owned(),
-            quorum_key_epoch: self.quorum_key_epoch,
             not_before_ms: self.not_before_ms,
             expiry_ms: self.expiry_ms,
             signature: [0; ED25519_SIGNATURE_LEN],
@@ -177,10 +173,6 @@ pub(super) fn grant_owner(
         Some(ErrorCode::InvalidSignature)
     } else if grant.network != trust.network {
         Some(ErrorCode::NetworkMismatch)
-    } else if grant.quorum_key_id != trust.quorum_key_id {
-        Some(ErrorCode::ReplyBindingMismatch)
-    } else if grant.quorum_key_epoch != trust.quorum_key_epoch {
-        Some(ErrorCode::QuorumKeyEpochMismatch)
     } else {
         None
     };

@@ -43,8 +43,6 @@ function trustFor(envelope: Envelope): NetworkTrust {
       threshold: Number(manifestSet.threshold),
       members: manifestSet.members.map((member) => ({ alias: member.alias, publicKey: member.pubKey })),
     },
-    quorumKeyId: "quorum",
-    quorumKeyEpoch: "1",
     quorumPublicKey: namespace.quorumKey,
   };
 }

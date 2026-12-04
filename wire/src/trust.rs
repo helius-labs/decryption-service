@@ -9,7 +9,7 @@ use crate::constants::{
     MAX_IDENTIFIER_LEN, MIN_MAINNET_THRESHOLD, QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN,
 };
 use crate::crypto::parse_uncompressed_sec1;
-use crate::encoding::{decimal_u64, hex};
+use crate::encoding::hex;
 use crate::error::{ErrorCode, TvcError};
 use crate::protocol::Network;
 
@@ -37,9 +37,6 @@ pub struct NetworkTrust {
     /// QOS namespace name. A manifest for any other namespace is rejected.
     pub namespace: String,
     pub manifest_set: ManifestSet,
-    pub quorum_key_id: String,
-    #[serde(with = "decimal_u64")]
-    pub quorum_key_epoch: u64,
     #[serde(with = "hex")]
     pub quorum_public_key: Vec<u8>,
 }
@@ -55,8 +52,6 @@ impl NetworkTrust {
         let mut aliases = HashSet::new();
         let mut keys = HashSet::new();
         let valid = is_identifier(&self.namespace)
-            && is_identifier(&self.quorum_key_id)
-            && self.quorum_key_epoch > 0
             && is_qos_public_key(&self.quorum_public_key)
             && set.threshold >= minimum
             && set.threshold as usize <= set.members.len()

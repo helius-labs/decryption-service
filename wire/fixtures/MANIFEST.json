@@ -2,7 +2,7 @@
   "algorithm": "sha256",
   "files": {
     "canonical-u64.json": "adf29d66e4dd4509698b0eb48d17da07130cbbb9249779cd85bf245291fa10ec",
-    "digests.json": "5815960e0b837560a97399ac5a2518ce04316c0b5f5b7fb29de01a3d496f74a0",
+    "digests.json": "cb5893ac1f72e73f901b3ec8dbbf9872fd5c1c8b02849cbc0f343aacd501e514",
     "jcs-object-sort.json": "58d5e81815ffd1c39ec0cd3a3fda05ca50901875a13821ff05756f8f92a5783e",
     "json-reject.json": "3108301e4d4e0f648add6e0e9bc1b835b7ea1921ac24ff0b7f7e2a1cd5f79640",
     "p256-signatures.json": "dd4ca4b508d49f6e3e5b8b4c85a1eb84d4dc9a1314c354e489031750636fd502",
@@ -11,6 +11,6 @@
     "qos-borsh-envelope.json": "85ac11014446f6c16c22f02e81b5fdcd234718a7e30ac9349da5f3a7d484bf7e",
     "qos-negative.json": "19bf5dcfe70b708c166fb2ae5246ca8f2d9e0f5361d95b7f2809ddc0de4e59de",
     "qos-p256-public.json": "d484dd0f7552bba714064cf8c5ebeb936300d62ab46abc533286fac4b5cc4a1b",
-    "trust.json": "edf6cacf296dede8fbc3a677e1e502bf94be30334f4ffe6dfe8871c04e541c8a"
+    "trust.json": "6ff1c9a1adfa25a2e8cf6879819263c8948928257e4cba5661513165c803d8dd"
   }
 }

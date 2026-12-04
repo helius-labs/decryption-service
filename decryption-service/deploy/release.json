@@ -6,8 +6,6 @@
       "appId": "c138b8e2-fc69-4f58-901e-bbed3ac17463",
       "endpoint": "https://app-c138b8e2-fc69-4f58-901e-bbed3ac17463.app.turnkey.cloud",
       "securityDomainId": "25764d8705d75005fb294eb3a5c85c20f73fb9af5eebda1b17e21f2e284c41cf",
-      "quorumKeyId": "a39cac1e-3c9b-4bd2-970c-edb207e5d211",
-      "quorumKeyEpoch": "1",
       "quorumThreshold": 2,
       "hostedOperators": [
         {

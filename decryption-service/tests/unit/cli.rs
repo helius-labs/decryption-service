@@ -5,7 +5,7 @@ use clap::Parser as _;
 
 use super::Cli;
 
-const ARGS: [(&str, &str); 7] = [
+const ARGS: [(&str, &str); 5] = [
     ("--host", "0.0.0.0"),
     ("--port", "3000"),
     ("--network", "devnet"),
@@ -14,8 +14,6 @@ const ARGS: [(&str, &str); 7] = [
         "1111111111111111111111111111111111111111111111111111111111111111",
     ),
     ("--release-id", "0123456789ab"),
-    ("--quorum-key-id", "quorum-test"),
-    ("--quorum-key-epoch", "1"),
 ];
 
 fn parse(args: &[(&str, &str)]) -> Result<Cli, clap::Error> {
@@ -41,5 +39,14 @@ fn launch_arguments_require_a_host_and_a_port() {
         let args = ARGS.map(|arg| if arg.0 == invalid.0 { invalid } else { arg });
         let error = parse(&args).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ValueValidation, "{invalid:?}");
+    }
+
+    // The arguments a release no longer takes are refused, so an old manifest cannot start it.
+    for removed in [
+        ("--quorum-key-id", "quorum-test"),
+        ("--quorum-key-epoch", "1"),
+    ] {
+        let args: Vec<_> = ARGS.into_iter().chain([removed]).collect();
+        assert_eq!(parse(&args).unwrap_err().kind(), ErrorKind::UnknownArgument);
     }
 }

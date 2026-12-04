@@ -44,8 +44,6 @@ pub fn release() -> Release {
         network: Network::Devnet,
         security_domain_id: [0x11; 32],
         release_id: "release-test".to_owned(),
-        quorum_key_id: "quorum-test".to_owned(),
-        quorum_key_epoch: 1,
     }
 }
 

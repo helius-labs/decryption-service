@@ -144,8 +144,6 @@ pub struct ViewGrant {
     pub owner: String,
     pub grantee: String,
     pub network: Network,            // "devnet" | "mainnet"
-    pub quorum_key_id: String,
-    pub quorum_key_epoch: u64,
     pub not_before_ms: u64,
     pub expiry_ms: u64,
     pub signature: [u8; 64],
@@ -266,7 +264,7 @@ The enclave runs these in order. The status in parentheses is returned on failur
 5. With a grant:
    1. `now` is the enclave clock's reading from check 1.
    2. `grant.owner` and `grant.grantee` are valid on-curve, non-small-order Ed25519 keys, `grant.grantee` is `signer`, and `grant.owner` differs from `grant.grantee` (`400`).
-   3. `grant.network`, `grant.quorum_key_id`, and `grant.quorum_key_epoch` are this replica's (`400`).
+   3. `grant.network` is this replica's (`400`).
    4. `0 < expiry_ms - not_before_ms <= 30 minutes` and `not_before_ms <= now < expiry_ms` (`400`).
    5. `grant.signature` verifies strictly under `grant.owner` over the View grant message (`400`).
    6. The owner is `grant.owner`.
@@ -333,13 +331,11 @@ pub struct NetworkTrust {                    // JSON field names are camelCase
     pub network: Network,
     pub namespace: String,                   // QOS namespace of the app
     pub manifest_set: ManifestSet,           // threshold, members (alias, public_key)
-    pub quorum_key_id: String,
-    pub quorum_key_epoch: u64,
     pub quorum_public_key: Vec<u8>,          // 130 bytes
 }
 ```
 
-A trust pin is valid when `namespace`, `quorum_key_id`, and every member alias are 1 to 128 bytes, `quorum_key_epoch` is positive, every public key is a valid 130-byte QOS key, member aliases and keys are distinct, and `1 <= threshold <= members`. On mainnet the threshold is at least 2. The pins live in `wire/trust/<network>.json`. A network without a pin fails closed with `TrustNotPinned`.
+A trust pin is valid when `namespace` and every member alias are 1 to 128 bytes, every public key is a valid 130-byte QOS key, member aliases and keys are distinct, and `1 <= threshold <= members`. On mainnet the threshold is at least 2. The pins live in `wire/trust/<network>.json`. A network without a pin fails closed with `TrustNotPinned`.
 
 ```json
 {
@@ -412,7 +408,7 @@ At startup the service refuses to run unless:
 1. `/qos.manifest` decodes as `ManifestV2` and carries its manifest set's threshold of approvals.
 2. `namespace.quorum_key` is the public half of the Quorum key it loaded.
 3. `pivot.debug_mode` is false and `pivot.env` is empty.
-4. Its command line equals `pivot.args` exactly: `--host`, `--port`, `--network`, `--security-domain-id`, `--release-id`, `--quorum-key-id`, and `--quorum-key-epoch`.
+4. Its command line equals `pivot.args` exactly: `--host`, `--port`, `--network`, `--security-domain-id`, and `--release-id`.
 5. The Nitro Secure Module returns an attestation document whose `user_data` is the manifest hash, whose `public_key` is the ephemeral public key, with no `nonce` and a positive `timestamp`.
 
 The service then serializes its Boot Proof once and derives `service_seed` once. Both last for the life of the replica.
@@ -477,7 +473,7 @@ Turnkey ingress speaks HTTP/1 only. The service handles one request per connecti
 ## Limitations
 
 1. **Quorum seed custody.** Whoever obtains the Quorum seed, or gets a malicious image approved by a threshold of operators, can open every UTXO ever encrypted under that Quorum key. Losing the seed locks every unswept UTXO for good.
-2. **Quorum key rotation.** A new Quorum key changes every address's viewing key and nullifier secret. The old enclave must stay available until recipients sweep.
+2. **Quorum key rotation.** A new Quorum key changes every address's viewing key and nullifier secret. The old enclave must stay available until recipients sweep. A view grant names its network but not a Quorum key, so a grant signed before a rotation stays usable against the new key until it expires, at most 30 minutes later.
 3. **No grant revocation.** The enclave stores no grants. A grant ends only when its window ends.
 4. **Grantees keep the nullifier secret.** After a grant expires, the grantee can still link spends of the owner's UTXOs it knows. Spending still needs the owner's Solana signature.
 5. **Prover sees the nullifier secret.** Sweeping a UTXO puts the nullifier secret in the transaction witness.

@@ -181,8 +181,6 @@ fn network_trust_accepts_the_fixture_and_refuses_each_one_change_variant() {
             "bad_member_key",
             "bad_quorum_key",
             "empty_namespace",
-            "empty_quorum_key_id",
-            "zero_quorum_key_epoch",
             "empty_alias",
             "mainnet_threshold_1",
             "unknown_field",
@@ -227,9 +225,8 @@ fn network_trust_bounds_are_exact() {
     trust.manifest_set.threshold = 2;
     trust.validate().unwrap();
 
-    let fields: [fn(&mut NetworkTrust) -> &mut String; 3] = [
+    let fields: [fn(&mut NetworkTrust) -> &mut String; 2] = [
         |t| &mut t.namespace,
-        |t| &mut t.quorum_key_id,
         |t| &mut t.manifest_set.members[0].alias,
     ];
     for field in fields {
@@ -260,12 +257,12 @@ fn network_trust_bounds_are_exact() {
 fn the_view_grant_digest_and_message_are_pinned() {
     use sha2::{Digest, Sha256};
 
-    const DIGEST: &str = "b2570bceab141c2d8b0ba8702a26d42fd6d371017a50027c7f7ca5464afe823c";
+    const DIGEST: &str = "0419634fc96a2612e0dce8445c59c081c2b95f675f040561b421b73c857531db";
     const MESSAGE: &str = concat!(
         "ff736f6c616e61206f6666636861696e00633f364747049cf5b201551ec5172cbcd6517ff59ad0b38ee572f6fe1b7f8e",
         "15000107070707070707070707070707070707070707070707070707070707070707076600545350502f646563727970",
-        "74696f6e2d736572766963652f766965772d6772616e742f76312f623235373062636561623134316332643862306261",
-        "38373032613236643432666436643337313031376135303032376337663763613534363461666538323363"
+        "74696f6e2d736572766963652f766965772d6772616e742f76312f303431393633346663393661323631326530646365",
+        "38343435633539633038316332623935663637356630343035363162343231623733633835373533316462",
     );
 
     verify_committed_fixtures();
@@ -285,8 +282,7 @@ fn the_view_grant_digest_and_message_are_pinned() {
     let unsigned = concat!(
         r#"{"expiry_ms":"1700001800000","grantee":"cGfHiC6Kgg3FpFZvgwGcswsCRtp4aBP2fzuXRQPizuN","#,
         r#""network":"mainnet","not_before_ms":"1700000000000","#,
-        r#""owner":"US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx","#,
-        r#""quorum_key_epoch":"1","quorum_key_id":"quorum-dev-1"}"#,
+        r#""owner":"US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx"}"#,
     );
     let mut preimage = b"SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1\0".to_vec();
     preimage.extend_from_slice(unsigned.as_bytes());

@@ -66,10 +66,6 @@ pub(crate) fn expected_pivot_args(release: &ReleaseContext<'_>, release_id: &str
         &spr_decryption_wire::encoding::encode_lower_hex(&release.app.security_domain_id),
         "--release-id",
         release_id,
-        "--quorum-key-id",
-        &release.app.quorum_key_id,
-        "--quorum-key-epoch",
-        &release.app.quorum_key_epoch.to_string(),
     ]
     .map(str::to_owned)
     .into()

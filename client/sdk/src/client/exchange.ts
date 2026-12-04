@@ -11,7 +11,7 @@ import { awaitWithSignal } from "../connection/http.js";
 import { checkSignedRequestByteSize, sealedExchangeJson } from "../connection/operations.js";
 import type { DecryptionServiceSession } from "../connection/session.js";
 import { API_VERSION, ED25519_SIGNATURE_LEN } from "../wire/constants.js";
-import { decodeDecimalU64, encodeLowerHex } from "../wire/encoding.js";
+import { assertExactObjectKeys, decodeDecimalU64, encodeLowerHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
 import {
   acceptViewGrantWindow,
@@ -69,21 +69,18 @@ export function validateGrantIdentity(grant: ViewGrant, signerAddress: string): 
   return solanaAddress(grant.owner);
 }
 
+const VIEW_GRANT_KEYS = ["owner", "grantee", "network", "not_before_ms", "expiry_ms", "signature"] as const;
+
 /** Validates a caller-supplied grant before fetching keys or signing a `Decrypt`. */
 export function validateGrant(
   grant: ViewGrant,
   signerAddress: string,
   trust: NetworkTrust,
 ): void {
+  assertExactObjectKeys(grant, VIEW_GRANT_KEYS, "InvalidCanonicalJson");
   validateGrantIdentity(grant, signerAddress);
   if (grant.network !== trust.network) {
     throw new DecryptionServiceError("NetworkMismatch");
-  }
-  if (grant.quorum_key_id !== trust.quorumKeyId) {
-    throw new DecryptionServiceError("ReplyBindingMismatch");
-  }
-  if (grant.quorum_key_epoch !== trust.quorumKeyEpoch) {
-    throw new DecryptionServiceError("QuorumKeyEpochMismatch");
   }
   acceptViewGrantWindow(
     decodeDecimalU64(grant.not_before_ms),

@@ -194,15 +194,13 @@ fn keys_for_refuses_an_invalid_grant_before_any_request() {
         owner: bs58::encode([1u8; 32]).into_string(),
         grantee: bs58::encode(Grantee.pubkey()).into_string(),
         network: Network::Devnet,
-        quorum_key_id: trust.quorum_key_id,
-        quorum_key_epoch: trust.quorum_key_epoch,
         not_before_ms: opened_ms,
         expiry_ms: opened_ms + MAX_VIEW_GRANT_MS,
         signature: [0; 64],
     };
 
     type Edit = fn(&mut ViewGrant);
-    let cases: [(&str, ErrorCode, Edit); 8] = [
+    let cases: [(&str, ErrorCode, Edit); 6] = [
         (
             "the grantee as owner",
             ErrorCode::InvalidSignature,
@@ -221,16 +219,6 @@ fn keys_for_refuses_an_invalid_grant_before_any_request() {
         ("another network", ErrorCode::NetworkMismatch, |grant| {
             grant.network = Network::Mainnet
         }),
-        (
-            "another Quorum key",
-            ErrorCode::ReplyBindingMismatch,
-            |grant| grant.quorum_key_id.push('x'),
-        ),
-        (
-            "another Quorum key epoch",
-            ErrorCode::QuorumKeyEpochMismatch,
-            |grant| grant.quorum_key_epoch += 1,
-        ),
         (
             "a window that has closed",
             ErrorCode::ExpiredRequest,

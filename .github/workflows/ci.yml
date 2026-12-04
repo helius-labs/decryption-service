@@ -54,14 +54,14 @@ jobs:
           domain="$(printf '11%.0s' {1..32})"
           if docker run --rm --platform linux/amd64 --entrypoint /tvc_app decryption-service:ci \
             --security-domain-id "$domain" \
-            --release-id test --quorum-key-id q --quorum-key-epoch 1 >/dev/null 2>&1; then
+            --release-id test >/dev/null 2>&1; then
             echo "binary accepted missing --network" >&2
             exit 1
           fi
           if docker run --rm --platform linux/amd64 --entrypoint /tvc_app decryption-service:ci \
             --network testnet \
             --security-domain-id "$domain" \
-            --release-id test --quorum-key-id q --quorum-key-epoch 1 >/dev/null 2>&1; then
+            --release-id test >/dev/null 2>&1; then
             echo "binary accepted invalid --network" >&2
             exit 1
           fi

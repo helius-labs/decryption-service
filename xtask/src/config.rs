@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use spr_decryption_wire::constants::{MIN_MAINNET_THRESHOLD, SHA256_LEN};
-use spr_decryption_wire::encoding::{decimal_u64, hex as wire_hex};
+use spr_decryption_wire::encoding::hex as wire_hex;
 use spr_decryption_wire::protocol::Network;
 
 const DEPLOY_DIR: &str = "decryption-service/deploy";
@@ -44,9 +44,6 @@ pub(crate) struct NetworkConfig {
     pub(crate) qos_version: Option<String>,
     #[serde(with = "wire_hex")]
     pub(crate) security_domain_id: [u8; SHA256_LEN],
-    pub(crate) quorum_key_id: String,
-    #[serde(with = "decimal_u64")]
-    pub(crate) quorum_key_epoch: u64,
     pub(crate) quorum_threshold: u32,
     pub(crate) hosted_operators: Vec<HostedOperator>,
 }
@@ -146,10 +143,7 @@ pub(crate) fn network_config(config: &ReleaseConfig, network: Network) -> Result
             .context("no mainnet app in release.json")?,
     };
     ensure!(
-        !app.app_id.is_empty()
-            && !app.endpoint.is_empty()
-            && !app.quorum_key_id.is_empty()
-            && app.quorum_key_epoch > 0,
+        !app.app_id.is_empty() && !app.endpoint.is_empty(),
         "incomplete {network} app config"
     );
     let min_threshold = match network {

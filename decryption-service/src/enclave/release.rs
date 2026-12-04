@@ -1,6 +1,6 @@
 //! Measured QOS launch arguments identifying a release.
 
-use spr_decryption_wire::encoding::{decode_decimal_u64, decode_lower_hex_array};
+use spr_decryption_wire::encoding::decode_lower_hex_array;
 use spr_decryption_wire::protocol::Network;
 
 // The arguments a QOS manifest starts a release with. Not a doc comment: clap would print it.
@@ -14,12 +14,6 @@ pub struct Release {
 
     #[arg(long, value_parser = nonempty)]
     pub release_id: String,
-
-    #[arg(long, value_parser = nonempty)]
-    pub quorum_key_id: String,
-
-    #[arg(long, value_parser = positive_epoch)]
-    pub quorum_key_epoch: u64,
 }
 
 fn security_domain_id(value: &str) -> Result<[u8; 32], String> {
@@ -33,11 +27,4 @@ fn nonempty(value: &str) -> Result<String, String> {
     } else {
         Ok(value.to_owned())
     }
-}
-
-fn positive_epoch(value: &str) -> Result<u64, String> {
-    decode_decimal_u64(value)
-        .ok()
-        .filter(|&epoch| epoch > 0)
-        .ok_or_else(|| "must be a canonical positive u64".to_owned())
 }

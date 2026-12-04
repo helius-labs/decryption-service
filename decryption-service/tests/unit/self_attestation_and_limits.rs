@@ -144,8 +144,6 @@ fn signed_grant(
         owner: base58(owner),
         grantee: base58(grantee),
         network: service.release.network,
-        quorum_key_id: service.release.quorum_key_id.clone(),
-        quorum_key_epoch: service.release.quorum_key_epoch,
         not_before_ms,
         expiry_ms,
         signature: [0; 64],

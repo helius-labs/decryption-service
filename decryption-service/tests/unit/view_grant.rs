@@ -35,8 +35,6 @@ fn grant(
         owner: base58(owner),
         grantee: base58(grantee),
         network: service.release.network,
-        quorum_key_id: service.release.quorum_key_id.clone(),
-        quorum_key_epoch: service.release.quorum_key_epoch,
         not_before_ms,
         expiry_ms,
         signature: [0; 64],
@@ -159,14 +157,6 @@ fn a_grant_is_refused_outside_its_rules() {
         &signed(&service, &grantee, items.clone(), Some(flipped)),
     );
 
-    let mut other_epoch = valid.clone();
-    other_epoch.quorum_key_epoch = other_epoch.quorum_key_epoch.wrapping_add(1);
-    other_epoch.signature = sign(&owner, &other_epoch);
-    refused(
-        &service,
-        &signed(&service, &grantee, items.clone(), Some(other_epoch)),
-    );
-
     // Not-yet-valid grant (future not_before_ms).
     refused(
         &service,
@@ -202,15 +192,6 @@ fn a_grant_is_refused_outside_its_rules() {
     refused(
         &service,
         &signed(&service, &grantee, items.clone(), Some(wrong_network)),
-    );
-
-    // Wrong quorum_key_id bound inside the grant.
-    let mut wrong_quorum = valid.clone();
-    wrong_quorum.quorum_key_id.push_str("-other");
-    wrong_quorum.signature = sign(&owner, &wrong_quorum);
-    refused(
-        &service,
-        &signed(&service, &grantee, items.clone(), Some(wrong_quorum)),
     );
 
     // A stranger signing a decrypt request carrying grantee's valid grant.

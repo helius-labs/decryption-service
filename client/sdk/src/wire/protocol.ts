@@ -63,8 +63,6 @@ export type ViewGrant = {
   readonly owner: string;
   readonly grantee: string;
   readonly network: Network;
-  readonly quorum_key_id: string;
-  readonly quorum_key_epoch: string;
   readonly not_before_ms: string;
   readonly expiry_ms: string;
   readonly signature: string;
@@ -161,8 +159,6 @@ export function viewGrantWire(input: {
   readonly owner: string;
   readonly grantee: string;
   readonly network: Network;
-  readonly quorumKeyId: string;
-  readonly quorumKeyEpoch: bigint;
   readonly notBeforeMs: bigint;
   readonly expiryMs: bigint;
 }): ViewGrant {
@@ -170,8 +166,6 @@ export function viewGrantWire(input: {
     owner: input.owner,
     grantee: input.grantee,
     network: input.network,
-    quorum_key_id: input.quorumKeyId,
-    quorum_key_epoch: encodeDecimalU64(input.quorumKeyEpoch),
     not_before_ms: encodeDecimalU64(input.notBeforeMs),
     expiry_ms: encodeDecimalU64(input.expiryMs),
     signature: encodeLowerHex(new Uint8Array(ED25519_SIGNATURE_LEN)),

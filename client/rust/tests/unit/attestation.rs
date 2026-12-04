@@ -113,8 +113,6 @@ pub(crate) fn trust_pinning(manifest: &ManifestV2) -> NetworkTrust {
                 })
                 .collect(),
         },
-        quorum_key_id: "quorum".into(),
-        quorum_key_epoch: 1,
         quorum_public_key: manifest.namespace.quorum_key.clone(),
     };
     trust.validate().unwrap();

@@ -69,12 +69,10 @@ fn target() -> NetworkTrust {
     trust_pinning(&manifest_under(1, &[&operator(1)]))
 }
 
-fn grant_for(grantee: &Key, not_before_ms: u64, expiry_ms: u64) -> SignViewGrant<'static> {
+fn grant_for(grantee: &Key, not_before_ms: u64, expiry_ms: u64) -> SignViewGrant {
     SignViewGrant {
         grantee: grantee.pubkey(),
         network: Network::Devnet,
-        quorum_key_id: "quorum",
-        quorum_key_epoch: 1,
         not_before_ms,
         expiry_ms,
     }
@@ -133,23 +131,6 @@ fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
     assert_eq!(
         code(grant_owner(&grantee, &grant, &target(), NOW_MS - 1).expect_err("not yet valid")),
         ErrorCode::ExpiredRequest
-    );
-
-    // Mismatched quorum_key_id and quorum_key_epoch.
-    let mut wrong_quorum_id = grant.clone();
-    wrong_quorum_id.quorum_key_id = "other-quorum".into();
-    assert_eq!(
-        code(grant_owner(&grantee, &wrong_quorum_id, &target(), NOW_MS).expect_err("quorum id")),
-        ErrorCode::ReplyBindingMismatch
-    );
-    let mut wrong_quorum_epoch = grant.clone();
-    wrong_quorum_epoch.quorum_key_epoch = 2;
-    assert_eq!(
-        code(
-            grant_owner(&grantee, &wrong_quorum_epoch, &target(), NOW_MS)
-                .expect_err("quorum epoch")
-        ),
-        ErrorCode::QuorumKeyEpochMismatch
     );
 }
 

@@ -33,7 +33,7 @@ See [Release tracks](spec.md#release-tracks) for which changes need an SDK relea
 
 ## Single reproducible enclave artifact
 
-- **Network-agnostic binary.** `--network devnet|mainnet` is a measured `ManifestV2` launch argument (`pivot.args`) alongside `--security-domain-id`, `--release-id`, `--quorum-key-id`, and `--quorum-key-epoch`. Every commit on `main` builds one `linux/amd64` static musl OCI image (`@sha256:...`) and one `/tvc_app` SHA-256; the exact binary verified live on devnet is promoted to mainnet.
+- **Network-agnostic binary.** `--network devnet|mainnet` is a measured `ManifestV2` launch argument (`pivot.args`) alongside `--security-domain-id` and `--release-id`. Every commit on `main` builds one `linux/amd64` static musl OCI image (`@sha256:...`) and one `/tvc_app` SHA-256; the exact binary verified live on devnet is promoted to mainnet.
 - **Deterministic build.** `decryption-service/Dockerfile` pins base-image digests, Rust toolchain, `--locked`, `SOURCE_DATE_EPOCH`, and `--remap-path-prefix` so local rebuilds (`--reproduce`) produce the identical `/tvc_app` SHA-256.
 - **Zero-cache SLSA provenance.** `.github/workflows/publish-enclave-image.yml` builds without GitHub build cache or embedded OCI attestations (required by Turnkey's puller), pushes to `ghcr.io/helius-labs/decryption-service:<12-char-sha>@sha256:<digest>`, and publishes a GitHub SLSA v1 provenance attestation (`actions/attest`) bound to `refs/heads/main` and the 40-hex commit SHA.
 
@@ -44,7 +44,7 @@ See [Release tracks](spec.md#release-tracks) for which changes need an SDK relea
 1. Create `N` hosted operators (2-of-3 recommended): `tvc operator create --kind hosted --name decryption-service-<network>-operator-<i> --wallet-name decryption-service-<network>-operator-<i>`. On mainnet, attach separate Turnkey organization consensus policies to each operator wallet.
 2. Create the hosted threshold Quorum key: `tvc keys create-quorum-key --threshold 2 --operator-ids <op1>,<op2>,<op3>`.
 3. Wire those `existingOperatorIds` into `manifestSetParams` and `shareSetParams` (`threshold: 2`, `enableEgress: false`, `dangerousEnableDebugModeDeployments: false`) in `decryption-service/deploy/<network>/decryption-service-<network>.app.json`, and run `tvc app create --config-file ...`.
-4. Record `appId`, `endpoint`, `securityDomainId`, `quorumKeyId`, `quorumKeyEpoch`, `quorumThreshold`, and `hostedOperators` in `decryption-service/deploy/release.json`.
+4. Record `appId`, `endpoint`, `securityDomainId`, `quorumThreshold`, and `hostedOperators` in `decryption-service/deploy/release.json`.
 5. After the first deployment is approved and live, run `cargo xtask trust <network> --deploy-id <id>` to write `wire/trust/<network>.json`, and release the SDKs. The command requires the deployment to be `READY` and its manifest set to match `release.json` (threshold `quorumThreshold`, aliases the `hostedOperators` names). `mainnet.json` is `null` until then, so mainnet clients fail closed with `TrustNotPinned`.
 
 ### Invariants enforced by the release commands

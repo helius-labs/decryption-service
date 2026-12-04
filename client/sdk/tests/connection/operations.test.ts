@@ -67,8 +67,6 @@ function fixture() {
       network: "devnet",
       namespace: "fixture-namespace",
       manifestSet: { threshold: 1, members: [] },
-      quorumKeyId: "quorum",
-      quorumKeyEpoch: "1",
       quorumPublicKey: quorum,
     },
     verifyReplyTrust,

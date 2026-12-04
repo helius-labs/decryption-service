@@ -2,7 +2,7 @@ import devnet from "../../../../wire/trust/devnet.json";
 import mainnet from "../../../../wire/trust/mainnet.json";
 import { parseQosP256Public } from "../crypto/qos.js";
 import { MAX_IDENTIFIER_LEN, MIN_MAINNET_THRESHOLD } from "./constants.js";
-import { assertExactObjectKeys, decodeDecimalU64, decodeLowerHex } from "./encoding.js";
+import { assertExactObjectKeys, decodeLowerHex } from "./encoding.js";
 import { DecryptionServiceError } from "./error.js";
 import type { Network } from "./protocol.js";
 
@@ -24,8 +24,6 @@ export type NetworkTrust = {
     readonly threshold: number;
     readonly members: readonly ManifestSetMember[];
   };
-  readonly quorumKeyId: string;
-  readonly quorumKeyEpoch: string;
   readonly quorumPublicKey: string;
 };
 
@@ -63,8 +61,6 @@ export function validateNetworkTrust(value: unknown): NetworkTrust {
     "network",
     "namespace",
     "manifestSet",
-    "quorumKeyId",
-    "quorumKeyEpoch",
     "quorumPublicKey",
   ]);
   requireShape(trust.manifestSet, ["threshold", "members"]);
@@ -73,7 +69,6 @@ export function validateNetworkTrust(value: unknown): NetworkTrust {
   for (const member of members) requireShape(member, ["alias", "publicKey"]);
   const minimum = trust.network === "mainnet" ? MIN_MAINNET_THRESHOLD : 1;
   try {
-    if (decodeDecimalU64(trust.quorumKeyEpoch) === 0n) throw new DecryptionServiceError("TrustInvalid");
     parseQosP256Public(decodeLowerHex(trust.quorumPublicKey));
     for (const member of members) parseQosP256Public(decodeLowerHex(member.publicKey));
   } catch {
@@ -82,7 +77,6 @@ export function validateNetworkTrust(value: unknown): NetworkTrust {
   if (
     (trust.network !== "devnet" && trust.network !== "mainnet") ||
     !isIdentifier(trust.namespace) ||
-    !isIdentifier(trust.quorumKeyId) ||
     !Number.isSafeInteger(threshold) ||
     threshold < minimum ||
     threshold > members.length ||
@@ -104,7 +98,7 @@ export function trustFor(network: Network, supplied?: NetworkTrust): NetworkTrus
   return valid;
 }
 
-/** The trust this package pins for `network`, whose `quorumKeyId` and `quorumKeyEpoch` a view grant names. */
+/** The trust this package pins for `network`. */
 export function pinnedTrust(network: Network): NetworkTrust {
   return trustFor(network);
 }

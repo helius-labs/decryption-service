@@ -68,14 +68,12 @@ export type DecryptionService = {
   ): Promise<DecryptionServiceKeys>;
 };
 
-/** The owner signs a 30-minute view grant for `grantee` on this Quorum key. */
+/** The owner signs a view grant of at most 30 minutes for `grantee` on `network`. */
 export async function signViewGrant(
   owner: MessagePartialSigner,
   input: {
     readonly grantee: Address;
     readonly network: Network;
-    readonly quorumKeyId: string;
-    readonly quorumKeyEpoch: bigint;
     readonly notBeforeMs: bigint;
     readonly expiryMs: bigint;
   },

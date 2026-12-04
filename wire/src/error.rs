@@ -24,7 +24,6 @@ macro_rules! error_codes {
 error_codes! {
     RequestTooLarge,
     ReplyBindingMismatch,
-    QuorumKeyEpochMismatch,
     ExpiredRequest,
     TurnkeyEvidenceInvalid,
     InvalidCanonicalJson,

@@ -33,7 +33,6 @@ describe("network trust", () => {
   it.each<[string, (trust: Record<string, unknown>) => void]>([
     ["a missing field", (t) => { delete t.namespace; }],
     ["an unknown network", (t) => { t.network = "testnet"; }],
-    ["a non-canonical Quorum key epoch", (t) => { t.quorumKeyEpoch = "01"; }],
     ["an uppercase Quorum key", (t) => { t.quorumPublicKey = String(t.quorumPublicKey).toUpperCase(); }],
     ["a namespace longer than 128 bytes", (t) => { t.namespace = "n".repeat(129); }],
     ["a fractional threshold", (t) => { (t.manifestSet as { threshold: number }).threshold = 1.5; }],
@@ -48,7 +47,15 @@ describe("network trust", () => {
     expect(() => trustFor("mainnet")).toThrow(expect.objectContaining({ code: "TrustNotPinned" }));
   });
 
-  it("exports the pinned trust, whose Quorum key a view grant names", () => {
+  it("refuses a trust that still carries the Quorum key ID or epoch", () => {
+    for (const removed of [{ quorumKeyId: "quorum" }, { quorumKeyEpoch: "1" }]) {
+      expect(() => validateNetworkTrust({ ...fixture.valid, ...removed })).toThrow(
+        expect.objectContaining({ code: "UnknownJsonField" }),
+      );
+    }
+  });
+
+  it("exports the pinned trust", () => {
     const devnet = JSON.parse(
       readFileSync(new URL("../../../../wire/trust/devnet.json", import.meta.url), "utf8"),
     ) as NetworkTrust;
@@ -59,7 +66,7 @@ describe("network trust", () => {
   it("uses a supplied trust only for its own network and only when valid", () => {
     expect(trustFor("devnet", fixture.valid)).toEqual(fixture.valid);
     expect(() => trustFor("mainnet", fixture.valid)).toThrow(expect.objectContaining({ code: "NetworkMismatch" }));
-    const invalid = { ...fixture.valid, quorumKeyId: "" };
+    const invalid = { ...fixture.valid, namespace: "" };
     expect(() => trustFor("devnet", invalid)).toThrow(expect.objectContaining({ code: "TrustInvalid" }));
   });
 });

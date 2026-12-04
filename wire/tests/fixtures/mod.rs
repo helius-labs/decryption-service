@@ -97,8 +97,6 @@ fn trust_fixture(quorum_public_key: Vec<u8>) -> Value {
                 })
                 .collect(),
         },
-        quorum_key_id: "quorum-dev-1".into(),
-        quorum_key_epoch: 1,
         quorum_public_key,
     };
     valid.validate().expect("the fixture trust is valid");
@@ -127,8 +125,6 @@ fn trust_fixture(quorum_public_key: Vec<u8>) -> Value {
         }),
         variant("bad_quorum_key", &|t| off_curve(&mut t.quorum_public_key)),
         variant("empty_namespace", &|t| t.namespace.clear()),
-        variant("empty_quorum_key_id", &|t| t.quorum_key_id.clear()),
-        variant("zero_quorum_key_epoch", &|t| t.quorum_key_epoch = 0),
         variant("empty_alias", &|t| t.manifest_set.members[0].alias.clear()),
         variant("mainnet_threshold_1", &|t| {
             t.network = Network::Mainnet;
@@ -303,8 +299,6 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
         owner: "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx".to_owned(),
         grantee: "cGfHiC6Kgg3FpFZvgwGcswsCRtp4aBP2fzuXRQPizuN".to_owned(),
         network: Network::Mainnet,
-        quorum_key_id: "quorum-dev-1".to_owned(),
-        quorum_key_epoch: 1,
         not_before_ms: 1_700_000_000_000,
         expiry_ms: 1_700_001_800_000,
         signature: [0; 64],

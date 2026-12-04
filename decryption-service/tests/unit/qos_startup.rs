@@ -191,10 +191,6 @@ fn launch_arguments_require_valid_network() {
             &domain,
             "--release-id",
             "0123456789ab",
-            "--quorum-key-id",
-            "quorum-test",
-            "--quorum-key-epoch",
-            "1",
         ])
         .unwrap();
         assert_eq!(parsed.release.network, expected);
@@ -207,10 +203,6 @@ fn launch_arguments_require_valid_network() {
         &domain,
         "--release-id",
         "0123456789ab",
-        "--quorum-key-id",
-        "quorum-test",
-        "--quorum-key-epoch",
-        "1",
     ])
     .is_err());
 
@@ -224,10 +216,6 @@ fn launch_arguments_require_valid_network() {
             &domain,
             "--release-id",
             "0123456789ab",
-            "--quorum-key-id",
-            "quorum-test",
-            "--quorum-key-epoch",
-            "1",
         ])
         .is_err());
     }

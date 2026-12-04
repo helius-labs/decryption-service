@@ -191,9 +191,6 @@ pub struct ViewGrant {
     pub owner: String,
     pub grantee: String,
     pub network: Network,
-    pub quorum_key_id: String,
-    #[serde(with = "decimal_u64")]
-    pub quorum_key_epoch: u64,
     #[serde(with = "decimal_u64")]
     pub not_before_ms: u64,
     #[serde(with = "decimal_u64")]
