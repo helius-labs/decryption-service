@@ -140,9 +140,15 @@ describe("operation transport", () => {
     await expect(send(answer)).rejects.toMatchObject({ code: "BootProofUnverified" });
   });
 
-  it.each(Object.keys(bootProof))("rejects a bootProof without %s as BootProofUnverified", async (field) => {
+  it.each(Object.keys(bootProof))("rejects a bootProof without a string %s as InvalidCanonicalJson", async (field) => {
     const { [field as keyof typeof bootProof]: _removed, ...partial } = bootProof;
-    await expect(send({ response, bootProof: partial })).rejects.toMatchObject({ code: "BootProofUnverified" });
+    for (const malformed of [partial, { ...bootProof, [field]: 1 }, { ...bootProof, [field]: null }]) {
+      await expect(send({ response, bootProof: malformed })).rejects.toMatchObject({ code: "InvalidCanonicalJson" });
+    }
+  });
+
+  it("rejects a bootProof that is not an object as InvalidCanonicalJson", async () => {
+    await expect(send({ response, bootProof: "AA==" })).rejects.toMatchObject({ code: "InvalidCanonicalJson" });
   });
 
   it.each([

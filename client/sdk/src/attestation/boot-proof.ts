@@ -20,16 +20,21 @@ export type AppProofWire = {
 };
 
 /**
- * A reply's `bootProof`. An unknown field is `UnknownJsonField`; an absent or null proof, a missing
- * field, or base64 that is not canonical is `BootProofUnverified`.
+ * A reply's `bootProof`, with the Rust client's codes: an absent or null proof is
+ * `BootProofUnverified`, an unknown field `UnknownJsonField`, any other shape error
+ * `InvalidCanonicalJson`, and base64 that is not canonical `BootProofUnverified`.
  */
 export function parseBootProof(value: unknown): BootProofWire {
+  if (value === undefined || value === null) throw new DecryptionServiceError("BootProofUnverified");
   assertExactObjectKeys(
     value,
     ["awsAttestationDocB64", "ephemeralPublicKeyHex", "qosManifestEnvelopeB64"],
-    "BootProofUnverified",
+    "InvalidCanonicalJson",
   );
   const proof = value as BootProofWire;
+  if (Object.values(proof).some((field) => typeof field !== "string")) {
+    throw new DecryptionServiceError("InvalidCanonicalJson");
+  }
   if (!isCanonicalBase64(proof.awsAttestationDocB64) || !isCanonicalBase64(proof.qosManifestEnvelopeB64)) {
     throw new DecryptionServiceError("BootProofUnverified");
   }

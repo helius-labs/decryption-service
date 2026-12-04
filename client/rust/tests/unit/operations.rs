@@ -323,10 +323,14 @@ fn a_boot_proof_with_an_unknown_or_missing_field_is_not_parsed() {
         .as_object_mut()
         .unwrap()
         .remove("qosManifestEnvelopeB64");
-    assert_eq!(
-        code(parse_operation_answer(&answer(partial))),
-        ErrorCode::InvalidCanonicalJson
-    );
+    let mut numeric = partial.clone();
+    numeric["qosManifestEnvelopeB64"] = 1.into();
+    for malformed in [partial, numeric, "bm8=".into()] {
+        assert_eq!(
+            code(parse_operation_answer(&answer(malformed))),
+            ErrorCode::InvalidCanonicalJson
+        );
+    }
 }
 
 #[cfg(feature = "operator")]

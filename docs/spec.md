@@ -230,7 +230,7 @@ An unknown path returns `404`. A known path with another method returns `405`.
 {"response": <EncryptedResponse>, "bootProof": <BootProof>}
 ```
 
-sent with `Cache-Control: no-store`. `BootProof` is defined under [Client Verification](#client-verification). It is a strict object: an unknown field is refused, and its two base64 fields are canonical standard base64 with padding.
+sent with `Cache-Control: no-store`. `BootProof` is defined under [Client Verification](#client-verification). It is a strict object with three string fields, whose two base64 fields are canonical standard base64 with padding. Both clients refuse an absent or null `bootProof` and non-canonical base64 as `BootProofUnverified`, an unknown field as `UnknownJsonField`, and a missing or non-string field as `InvalidCanonicalJson`.
 
 **Checks**
 
@@ -301,6 +301,8 @@ Error bodies are `{"error": "<code>"}`. They are deliberately generic and never 
 | `413` | `RequestTooLarge` | Body over the limit. |
 | `429` | `RateLimited` | No in-flight slot. |
 | `503` | `Unavailable` | No Boot Proof, stale clock, oversized result, or an internal failure. |
+
+Both clients report a non-2xx status under the same names: `OperationRateLimited` for `429`, `OperationUnavailable` for `5xx`, and `OperationRejected` for any other status.
 
 ### Key derivation
 

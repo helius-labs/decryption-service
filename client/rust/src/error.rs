@@ -13,7 +13,12 @@ pub trait OwnerSigner {
 #[derive(Debug)]
 pub enum ClientError {
     Protocol(TvcError),
+    /// No HTTP response was received.
     Transport,
+    /// The server answered `HTTP 5xx`.
+    Unavailable,
+    /// The server answered another non-2xx status.
+    Rejected,
     /// The server rate-limited the request (`HTTP 429`).
     RateLimited {
         /// Parsed numeric `Retry-After` delay in seconds, when present and valid.
@@ -32,7 +37,9 @@ impl Display for ClientError {
         match self {
             Self::Protocol(error) => Display::fmt(error, f),
             Self::Transport => f.write_str("Transport"),
-            Self::RateLimited { .. } => f.write_str("RateLimited"),
+            Self::Unavailable => f.write_str("OperationUnavailable"),
+            Self::Rejected => f.write_str("OperationRejected"),
+            Self::RateLimited { .. } => f.write_str("OperationRateLimited"),
             Self::ResponseTooLarge => f.write_str("ResponseTooLarge"),
             Self::Entropy => f.write_str("Entropy"),
             Self::InvalidEnvelope => f.write_str("InvalidEncryptedEnvelope"),

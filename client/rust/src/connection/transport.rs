@@ -1,8 +1,6 @@
 use std::io::Read;
 use std::time::Duration;
 
-use spr_decryption_wire::error::{ErrorCode, TvcError};
-
 use crate::ClientError;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -85,9 +83,9 @@ fn read(response: reqwest::blocking::Response, max_bytes: usize) -> Result<Vec<u
             return Err(ClientError::RateLimited { retry_after_secs });
         }
         if response.status().is_server_error() {
-            return Err(ClientError::Transport);
+            return Err(ClientError::Unavailable);
         }
-        return Err(TvcError::new(ErrorCode::TurnkeyEvidenceInvalid).into());
+        return Err(ClientError::Rejected);
     }
     let mut bytes = Vec::new();
     response

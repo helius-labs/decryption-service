@@ -6,7 +6,7 @@ The signed release policy is gone. Each network has a pinned `NetworkTrust` (nam
 
 The Nitro attestation is verified by `verifyWithQosPolicy` from `@turnkey/crypto` against the hash and PCR0-3 of the manifest the pinned set approved; the hand-written CBOR, COSE, and X.509 code and the `cborg` and `@peculiar/x509` dependencies are removed. The App Proof payload must carry `timestampMs`. The body caps are fixed at 10 MiB. Error code `ReleasePolicyInvalid` is now `TrustInvalid`, `ReleaseBindingMismatch` is now `ReplyBindingMismatch`, `DiscoveryUntrusted` no longer occurs, and errors carry no `detail`.
 
-A reply or `bootProof` with an unknown field is `UnknownJsonField`. A reply without a complete `bootProof` in canonical base64 is `BootProofUnverified`. An App Proof payload that is not a canonical operation proof payload is `TurnkeyEvidenceInvalid`. A pinned trust needs a `quorumKeyEpoch` above zero.
+A reply or `bootProof` with an unknown field is `UnknownJsonField`. A reply whose `bootProof` is absent, null, or not canonical base64 is `BootProofUnverified`; one that is missing a field or has a non-string field is `InvalidCanonicalJson`. An App Proof payload that is not a canonical operation proof payload is `TurnkeyEvidenceInvalid`. A pinned trust needs a `quorumKeyEpoch` above zero.
 
 ## 0.2.0-alpha.0
 
