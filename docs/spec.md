@@ -302,6 +302,8 @@ Error bodies are `{"error": "<code>"}`. They are deliberately generic and never 
 | `429` | `RateLimited` | No in-flight slot. |
 | `503` | `Unavailable` | No Boot Proof, stale clock, oversized result, or an internal failure. |
 
+This table is the enclave's. On the public hosts the edge proxy answers some requests itself, with its own plain-text bodies: `401` without a valid API key, `404` for any path other than `/v1/decryption/operations` (so `/health` is not reachable there), `405` for another method, `400` for a body over 10 MiB, and `429` when the caller's rate budget is spent. Clients rely on the status only, never on the body.
+
 Both clients report a non-2xx status under the same names: `OperationRateLimited` for `429`, `OperationUnavailable` for `5xx`, and `OperationRejected` for any other status.
 
 ### Key derivation

@@ -78,10 +78,12 @@ function fixture() {
     },
     verifyReplyTrust,
   };
+  function signText(payloadText: string) {
+    proof.proof_payload = payloadText;
+    proof.signature = encodeLowerHex(signP256Message(signing, text.encode(payloadText)));
+  }
   function sign(nextPayload: object) {
-    const canonical = canonicalizeJsonValue(nextPayload);
-    proof.proof_payload = canonical;
-    proof.signature = encodeLowerHex(signP256Message(signing, text.encode(canonical)));
+    signText(canonicalizeJsonValue(nextPayload));
   }
   function replyWith(key: Uint8Array, plaintext: string) {
     const encrypted = qosEncrypt(key, text.encode(plaintext));
@@ -97,6 +99,7 @@ function fixture() {
     proof,
     payload,
     sign,
+    signText,
     receiver,
     replyWith,
     verifyReplyTrust,
@@ -215,9 +218,15 @@ describe("operation replies", () => {
     });
 
     const malformed = fixture();
-    malformed.proof.proof_payload = " " + malformed.proof.proof_payload;
+    malformed.signText(" " + malformed.proof.proof_payload);
     await expect(
       sealedExchange(malformed.session, malformed.exchange),
+    ).rejects.toMatchObject({ code: "TurnkeyEvidenceInvalid" });
+
+    const fractional = fixture();
+    fractional.signText(fractional.proof.proof_payload.replace('"version":1', '"version":1.0'));
+    await expect(
+      sealedExchange(fractional.session, fractional.exchange),
     ).rejects.toMatchObject({ code: "TurnkeyEvidenceInvalid" });
 
     const wrong = fixture();
@@ -231,6 +240,24 @@ describe("operation replies", () => {
     await expect(sealedExchange(extra.session, extra.exchange)).rejects.toMatchObject({
       code: "UnknownJsonField",
     });
+  });
+
+  it("checks the App Proof signature over the payload bytes before reading the payload", async () => {
+    const respaced = fixture();
+    respaced.proof.proof_payload = " " + respaced.proof.proof_payload;
+    await expect(sealedExchange(respaced.session, respaced.exchange)).rejects.toMatchObject({
+      code: "InvalidSignature",
+    });
+
+    const der = fixture();
+    der.proof.signature = "30" + der.proof.signature;
+    await expect(sealedExchange(der.session, der.exchange)).rejects.toMatchObject({
+      code: "DerSignatureRejected",
+    });
+
+    const upper = fixture();
+    upper.proof.signature = upper.proof.signature.toUpperCase();
+    await expect(sealedExchange(upper.session, upper.exchange)).rejects.toMatchObject({ code: "InvalidHex" });
   });
 
   it("refuses a payload that is not an OperationProofPayload with a canonical decimal timestampMs, before Boot Proof verification", async () => {

@@ -7,7 +7,6 @@ import {
   MAX_ENCRYPTED_RESPONSE_BYTES,
   QOS_ENVELOPE_OVERHEAD,
   QOS_P256_PUBLIC_LEN,
-  RAW_P256_SIGNATURE_LEN,
   TVC_APP_PROOF_KEYS,
   TVC_APP_PROOF_SCHEME,
 } from "../wire/constants.js";
@@ -15,6 +14,7 @@ import {
   assertExactObjectKeys,
   canonicalizeJsonValue,
   decodeDecimalU64,
+  decodeLowerHex,
   encodeLowerHex,
   parseCanonicalJson,
   parseStrictJson,
@@ -174,6 +174,8 @@ async function verifyOperationProof(
   if (proof.scheme !== TVC_APP_PROOF_SCHEME) {
     throw new DecryptionServiceError("TurnkeyEvidenceInvalid");
   }
+  const proofPublic = parseQosP256Public(requireHex(proof.public_key, QOS_P256_PUBLIC_LEN));
+  verifyP256Message(proofPublic.signing, te.encode(proof.proof_payload), decodeLowerHex(proof.signature));
   let payload: OperationProofPayload;
   try {
     payload = parseCanonicalJson<OperationProofPayload>(proof.proof_payload);
@@ -183,12 +185,6 @@ async function verifyOperationProof(
     }
     throw error;
   }
-  const proofPublic = parseQosP256Public(requireHex(proof.public_key, QOS_P256_PUBLIC_LEN));
-  verifyP256Message(
-    proofPublic.signing,
-    te.encode(proof.proof_payload),
-    requireHex(proof.signature, RAW_P256_SIGNATURE_LEN),
-  );
   assertExactObjectKeys(payload, OPERATION_PROOF_KEYS, "TurnkeyEvidenceInvalid");
   try {
     decodeDecimalU64(payload.timestampMs);

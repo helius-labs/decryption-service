@@ -204,6 +204,10 @@ describe("JSON reject", () => {
   it("reports malformed primitives and wrong top-level types as protocol errors", () => {
     expect(() => parseStrictJson("[truee]")).toThrowError("InvalidCanonicalJson");
     expect(() => parseStrictJson("[]", HEALTH_KEYS)).toThrowError("InvalidCanonicalJson");
+    for (const number of ["1.0", "1e0", "1E2", "-0.0", "10.5"]) {
+      expect(() => parseStrictJson(`{"version":${number}}`)).toThrowError("InvalidCanonicalJson");
+    }
+    expect(() => parseStrictJson('{"a":[0,-1,10],"b":"1.0"}')).not.toThrow();
     // Same nesting ceiling as serde_json, and no raw RangeError past the parser's stack.
     const nested = (depth: number) => "[".repeat(depth) + "]".repeat(depth);
     expect(() => parseStrictJson(nested(127))).not.toThrow();

@@ -63,6 +63,16 @@ function object(value: unknown): Json {
   return value as Json;
 }
 
+/** An object with every `required` key and no key outside `required` and `optional`. */
+function fields(value: unknown, required: readonly string[], optional: readonly string[] = []): Json {
+  const record = object(value);
+  const known = Object.keys(record).every((key) => required.includes(key) || optional.includes(key));
+  if (!known || !required.every((key) => key in record)) {
+    throw new DecryptionServiceError("BootProofUnverified");
+  }
+  return record;
+}
+
 /**
  * Accepts the QOS ManifestV2 envelope only when it is for the pinned namespace, manifest set, and
  * Quorum key, runs without debug mode or a pivot environment, and carries approvals from a
@@ -77,10 +87,15 @@ export function approvedManifest(
     throw new DecryptionServiceError("BootProofUnverified");
   }
   const text = td.decode(Uint8Array.from(atob(qosManifestEnvelopeB64), (char) => char.charCodeAt(0)));
-  const envelope = object(parseStrictJson<unknown>(text));
-  const manifest = object(envelope.manifest);
+  // The key sets `qos_core` accepts for a V2 envelope, its manifest, and its pivot.
+  const envelope = fields(parseStrictJson<unknown>(text), ["manifest", "manifestSetApprovals", "shareSetApprovals"]);
+  const manifest = fields(
+    envelope.manifest,
+    ["version", "namespace", "pivot", "manifestSet", "shareSet", "enclave"],
+    ["dns"],
+  );
   const digest = qosJsonHash(manifest);
-  const pivot = object(manifest.pivot);
+  const pivot = fields(manifest.pivot, ["hash", "restart", "bridgeConfig", "debugMode", "args"], ["env"]);
   const namespace = object(manifest.namespace);
   const enclave = object(manifest.enclave);
   if (

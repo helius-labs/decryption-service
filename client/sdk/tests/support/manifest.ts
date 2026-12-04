@@ -30,7 +30,7 @@ export function signedManifestEnvelopeB64(manifest: unknown, approvers: readonly
 }
 
 export function envelopeB64(manifest: unknown, manifestSetApprovals: readonly unknown[]): string {
-  return Buffer.from(JSON.stringify({ manifest, manifestSetApprovals })).toString("base64");
+  return Buffer.from(JSON.stringify({ manifest, manifestSetApprovals, shareSetApprovals: [] })).toString("base64");
 }
 
 /** A two-of-two devnet deployment whose operators the test holds: its trust and the manifest they approve. */
@@ -55,8 +55,16 @@ export function deployment(name: string) {
       threshold: "2",
       members: operators.map(({ alias, pubKey }) => ({ alias, pubKey })),
     },
+    shareSet: { threshold: "1", members: [] as unknown[] },
     enclave: { pcr0: "44".repeat(48), pcr1: "55".repeat(48), pcr2: "66".repeat(48), pcr3: "77".repeat(48) },
-    pivot: { debugMode: false, env: {} as Record<string, string> },
+    pivot: {
+      hash: "11".repeat(32),
+      restart: "Never",
+      bridgeConfig: [] as unknown[],
+      debugMode: false,
+      args: [] as string[],
+      env: {} as Record<string, string>,
+    },
   });
   return { operators, trust, manifest, quorumEncryptionSecret };
 }

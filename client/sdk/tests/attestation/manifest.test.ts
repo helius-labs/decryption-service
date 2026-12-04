@@ -143,7 +143,7 @@ describe("manifest re-signed by its operators", () => {
   });
 
   it("rejects invalid UTF-8 that a lenient decoder would read as the approved manifest", () => {
-    const body = { ...manifest(), pivot: { debugMode: false, env: {}, args: ["\ufffd"] } };
+    const body = { ...manifest(), pivot: { ...manifest().pivot, args: ["\ufffd"] } };
     const approved = Buffer.from(signedManifestEnvelopeB64(body, [op1, op2]), "base64");
     expect(() => approvedManifest(approved.toString("base64"), trust)).not.toThrow();
 
@@ -151,6 +151,26 @@ describe("manifest re-signed by its operators", () => {
     const invalid = Buffer.concat([approved.subarray(0, at), Buffer.from([0xff]), approved.subarray(at + 3)]);
     expect(new TextDecoder().decode(invalid)).toBe(approved.toString());
     expect(() => approvedManifest(invalid.toString("base64"), trust)).toThrow();
+  });
+
+  it("rejects an envelope, manifest, or pivot with a field QOS does not define, or without one it requires", () => {
+    const approvals = (body: object) =>
+      JSON.parse(Buffer.from(signedManifestEnvelopeB64(body as Envelope["manifest"], [op1, op2]), "base64").toString()) as Record<string, unknown>;
+    const encode = (envelope: object) => Buffer.from(JSON.stringify(envelope)).toString("base64");
+    const good = approvals(manifest());
+    expect(() => approvedManifest(encode(good), trust)).not.toThrow();
+
+    expect(() => approvedManifest(encode({ ...good, extra: 1 }), trust)).toThrow(/BootProofUnverified/);
+    const { shareSetApprovals: _shareSetApprovals, ...withoutShareSetApprovals } = good;
+    expect(() => approvedManifest(encode(withoutShareSetApprovals), trust)).toThrow(/BootProofUnverified/);
+    // A null field is left out of the manifest hash, so the approvals still cover these.
+    const nullField = { ...good, manifest: { ...(good.manifest as object), extra: null } };
+    expect(() => approvedManifest(encode(nullField), trust)).toThrow(/BootProofUnverified/);
+    const nullPivotField = {
+      ...good,
+      manifest: { ...(good.manifest as object), pivot: { ...manifest().pivot, extra: null } },
+    };
+    expect(() => approvedManifest(encode(nullPivotField), trust)).toThrow(/BootProofUnverified/);
   });
 
   it.each<[string, (manifest: Envelope["manifest"]) => void]>([
@@ -197,7 +217,7 @@ describe("manifest re-signed by its operators", () => {
     // The approvals cover the digest a verifier without the surrogate check would compute,
     // so nothing else in the envelope can be what refuses it.
     const approved = (text: string, escaped: string) => {
-      const body = { ...manifest(), pivot: { debugMode: false, env: {}, ...extra(text) } };
+      const body = { ...manifest(), pivot: { ...manifest().pivot, ...extra(text) } };
       const lenient = sha256(
         new TextEncoder().encode(
           canonicalizeJsonValue({ ...body, pivot: { ...body.pivot, ...extra("PLACEHOLDER") } })

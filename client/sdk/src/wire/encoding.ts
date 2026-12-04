@@ -88,6 +88,11 @@ function assertNoDuplicateJsonKeysOrDeepNesting(text: string): void {
   let depth = 0;
   traverse(ast, {
     enter(node) {
+      // Every number on the wire is an integer; `1.0` and `1e0` would otherwise parse as `1`.
+      if (node.type === "Number") {
+        const literal = text.slice(node.loc.start.offset, node.loc.end.offset);
+        if (!/^-?(0|[1-9]\d*)$/.test(literal)) throw new DecryptionServiceError("InvalidCanonicalJson");
+      }
       if (node.type !== "Object" && node.type !== "Array") return;
       depth += 1;
       if (depth >= MAX_JSON_DEPTH) throw new DecryptionServiceError("InvalidCanonicalJson");
