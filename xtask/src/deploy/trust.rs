@@ -121,7 +121,7 @@ impl ReleaseContext<'_> {
     pub(crate) fn trust(&self, args: &TrustArgs) -> Result<()> {
         let credentials = Credentials::load()?;
         self.write_trust(
-            &credentials.get_tvc_deployment(&args.deploy_id)?,
+            &TurnkeyDeployment(credentials.deployment(&args.deploy_id)?),
             &args.deploy_id,
             &deployment_status(&args.deploy_id)?,
             &credentials.organization_id,

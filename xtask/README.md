@@ -61,8 +61,9 @@ cargo xtask review ... --approve --operator-id "$operator"    # tvc deploy appro
 cargo xtask review ... --provision --operator-id "$operator"  # tvc deploy provision
 ```
 
-Both ask you to type `approve <deploy_id>` first. `--yes` skips the prompt and
-is rejected on mainnet. Provision once approvals reach `quorumThreshold`.
+Both ask you to type `approve <deploy_id>` first, and `tvc deploy approve` then
+shows the manifest and asks again. `--yes` skips both prompts and is rejected
+on mainnet. Provision once approvals reach `quorumThreshold`.
 
 ### `promote`
 
@@ -79,13 +80,14 @@ Run once `tvc deploy get-status --deploy-id "$id"` reports `READY`.
 - Runs `tvc app set-live-deploy`, unless `$id` is already live.
 - Sends an encrypted `PublicKeys` request to the app endpoint, verifies the
   reply as a pinned client does (Boot Proof, App Proof, decrypted result), and
-  requires the replica's manifest hash to be `$id`'s, retrying for 3 minutes while replicas roll over.
+  requires the replica's manifest hash to be `$id`'s, retrying for 3 minutes
+  while replicas roll over.
   On failure it deletes nothing and prints the `tvc app set-live-deploy`
   command for the previous deployment.
-- Once the live check passes, deletes every other deployment of the app with
-  `tvc deploy delete`, so the next deployment has room under Turnkey's limit of
-  three per app. It skips this when `$id` was already live, or when the network
-  has no pinned trust and nothing verified the new deployment.
+- Once the live check passes, runs `tvc deploy delete` on every other
+  deployment of the app, because Turnkey allows three per app. It deletes
+  nothing when `$id` was already live (a staged candidate may be waiting for
+  review) or when the network has no pinned trust (the live check did not run).
 
 There is no `rollback` command. A bad release is replaced by deploying a good
 one; `tvc deploy restore` brings back a deployment marked for deletion.

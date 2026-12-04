@@ -1,7 +1,7 @@
 //! `promote`: the gates before `set-live-deploy`, the live check after it, and the removal of the
 //! deployments it replaces.
 
-use std::thread;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
@@ -14,8 +14,7 @@ use spr_decryption_wire::trust::NetworkTrust;
 use super::manifest::Approved;
 use super::trust::{no_trust_note, read_trust};
 use super::tvc::{
-    delete_deployment, deployment_ids, deployment_status, live_deployment_id, set_live_deployment,
-    POLL_INTERVAL,
+    delete_deployment, deployment_ids, deployment_status, set_live_deployment, wait_for,
 };
 use crate::cli::PromoteArgs;
 use crate::config::ReleaseContext;
@@ -59,7 +58,8 @@ impl CutoverOps for TurnkeyCutover<'_, '_> {
     const LIVE_CHECK_WINDOW: Duration = Duration::from_secs(180);
 
     fn live_deployment_id(&self) -> Result<Option<String>> {
-        live_deployment_id(&self.release.app.app_id)
+        self.credentials
+            .live_deployment_id(&self.release.app.app_id)
     }
 
     fn deployment_status(&self, deploy_id: &str) -> Result<(bool, String)> {
@@ -95,28 +95,11 @@ impl CutoverOps for TurnkeyCutover<'_, '_> {
 }
 impl ReleaseContext<'_> {
     pub(crate) fn promote(&self, args: &PromoteArgs) -> Result<()> {
-        self.promote_with(&self.cutover()?, &args.deploy_id)
-    }
-
-    fn cutover(&self) -> Result<TurnkeyCutover<'_, '_>> {
-        Ok(TurnkeyCutover {
+        let ops = TurnkeyCutover {
             release: self,
             credentials: Credentials::load()?,
-        })
-    }
-
-    /// Refuses a deployment that clients pinned to the network's trust would reject.
-    fn trust_gate(
-        &self,
-        ops: &impl CutoverOps,
-        approved: &Approved,
-    ) -> Result<Option<NetworkTrust>> {
-        let trust = ops.trust()?;
-        match &trust {
-            Some(trust) => self.check_trust(trust, approved)?,
-            None => println!("{}", no_trust_note(self.network)),
-        }
-        Ok(trust)
+        };
+        self.promote_with(&ops, &args.deploy_id)
     }
 
     /// Skipped when the network has no pinned trust.
@@ -130,48 +113,35 @@ impl ReleaseContext<'_> {
             return Ok(());
         };
         let deadline = Instant::now() + O::LIVE_CHECK_WINDOW;
-        let mut waiting = false;
-        loop {
-            let checked = ops.live_manifest_hash(trust).and_then(|hash| {
-                let live = encode_lower_hex(&hash);
-                ensure!(
-                    live == approved.manifest_digest,
-                    "live replica runs manifest {live}, not {}",
+        wait_for("live replicas to roll over", deadline, || {
+            Ok(match ops.live_manifest_hash(trust) {
+                Ok(hash) if encode_lower_hex(&hash) == approved.manifest_digest => {
+                    ControlFlow::Break(())
+                }
+                Ok(hash) => ControlFlow::Continue(format!(
+                    "live replica runs manifest {}, not {}",
+                    encode_lower_hex(&hash),
                     approved.manifest_digest
-                );
-                Ok(())
-            });
-            match checked {
-                Ok(()) => {
-                    println!(
-                        "verified live manifest {} at {}",
-                        approved.manifest_digest, self.app.endpoint
-                    );
-                    return Ok(());
-                }
-                Err(err) if Instant::now() >= deadline => return Err(err),
-                Err(err) => {
-                    if !waiting {
-                        println!(
-                            "live check not passing yet ({err:#}); retrying for up to {}s while replicas roll over",
-                            O::LIVE_CHECK_WINDOW.as_secs()
-                        );
-                        waiting = true;
-                    }
-                    thread::sleep(POLL_INTERVAL);
-                }
-            }
-        }
+                )),
+                Err(err) => ControlFlow::Continue(format!("{err:#}")),
+            })
+        })?;
+        println!(
+            "verified live manifest {} at {}",
+            approved.manifest_digest, self.app.endpoint
+        );
+        Ok(())
     }
 
     pub(crate) fn promote_with(&self, ops: &impl CutoverOps, deploy_id: &str) -> Result<()> {
         let previous_live = ops.live_deployment_id()?;
-        match &previous_live {
-            Some(prev) => println!("previous live deployment: {prev}"),
-            None => println!("previous live deployment: <none>"),
-        }
+        println!(
+            "previous live deployment: {}",
+            previous_live.as_deref().unwrap_or("<none>")
+        );
+        let replaces_live = previous_live.as_deref() != Some(deploy_id);
 
-        if previous_live.as_deref() != Some(deploy_id) {
+        if replaces_live {
             let (ready, raw_status) = ops.deployment_status(deploy_id)?;
             ensure!(
                 ready,
@@ -179,10 +149,15 @@ impl ReleaseContext<'_> {
             );
         }
 
+        // A deployment that clients pinned to the network's trust would reject never goes live.
         let approved = ops.approved_deployment(deploy_id)?;
-        let trust = self.trust_gate(ops, &approved)?;
+        let trust = ops.trust()?;
+        match &trust {
+            Some(trust) => self.check_trust(trust, &approved)?,
+            None => println!("{}", no_trust_note(self.network)),
+        }
 
-        if previous_live.as_deref() != Some(deploy_id) {
+        if replaces_live {
             ops.set_live_deployment(deploy_id)?;
             println!("promoted {deploy_id} to live on {}", self.network);
         }
@@ -195,25 +170,21 @@ impl ReleaseContext<'_> {
             "live cutover done for {deploy_id} (manifest {})",
             approved.manifest_digest
         );
-        if previous_live.as_deref() == Some(deploy_id) {
-            // Nothing was replaced in this run, and a staged candidate may be waiting for review.
-            Ok(())
-        } else if trust.is_some() {
-            self.delete_replaced_deployments(ops, deploy_id)
-        } else {
-            println!("older deployments kept: the live deployment was not verified");
-            Ok(())
-        }
-    }
 
-    /// Deletes every other deployment of the app once `live` has verified, so the next deployment
-    /// has room under Turnkey's per-app limit. There is no rollback: a bad release is replaced by
-    /// deploying a good one.
-    fn delete_replaced_deployments(&self, ops: &impl CutoverOps, live: &str) -> Result<()> {
+        // Delete the other deployments, so the next one has room under Turnkey's per-app limit.
+        // Not when nothing was replaced (a staged candidate may be waiting for review), and not
+        // when nothing verified the new deployment.
+        if !replaces_live {
+            return Ok(());
+        }
+        if trust.is_none() {
+            println!("older deployments kept: the live deployment was not verified");
+            return Ok(());
+        }
         for old in ops.deployment_ids()? {
-            if old != live {
+            if old != deploy_id {
                 ops.delete_deployment(&old)
-                    .with_context(|| format!("{live} is live, but deleting {old} failed"))?;
+                    .with_context(|| format!("{deploy_id} is live, but deleting {old} failed"))?;
                 println!("deleted replaced deployment {old}");
             }
         }

@@ -15,7 +15,6 @@ use crate::cli::{Cli, Command};
 use crate::config::with_release_context;
 
 fn dispatch(command: Command) -> Result<()> {
-    command.validate()?;
     match command {
         Command::Stage(args) => with_release_context(args.network, |ctx| ctx.stage(&args)),
         Command::Review(args) => with_release_context(args.network, |ctx| ctx.review(&args)),

@@ -1,16 +1,14 @@
-use std::process::Stdio;
+use std::ops::ControlFlow;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use xshell::{cmd, Shell};
 
 use crate::config::ReleaseContext;
-use crate::tools::{
-    capture, capture_check, run_interactive, tvc, tvc_json, tvc_non_interactive,
-    tvc_non_interactive_json,
-};
+use crate::tools::{tvc, tvc_json};
 
 pub(super) const PIVOT_PATH: &str = "/tvc_app";
 pub(super) const QOS_INGRESS_PORT: u16 = 3000;
@@ -169,42 +167,9 @@ pub(crate) fn is_retryable_tvc_error(value: &Value) -> bool {
     }
 }
 
-fn last_json_line(bytes: &[u8]) -> Option<Value> {
-    let line = bytes.trim_ascii_end().rsplit(|&b| b == b'\n').next()?;
-    serde_json::from_slice(line).ok()
-}
-
-pub(crate) fn live_deployment_id(app_id: &str) -> Result<Option<String>> {
-    #[derive(Deserialize)]
-    struct Apps {
-        apps: Vec<App>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct App {
-        id: String,
-        live_deployment_id: Option<String>,
-    }
-    let apps: Apps = tvc_json(
-        &mut tvc_non_interactive_json(&["app", "list"]),
-        capture_check,
-    )?;
-    Ok(apps
-        .apps
-        .into_iter()
-        .find(|app| app.id == app_id)
-        .context("configured app is absent from the active TVC organization")?
-        .live_deployment_id
-        .filter(|id| !id.is_empty()))
-}
-
 /// The deployments of `app_id` that Turnkey still runs; one marked for deletion is not listed.
 pub(super) fn deployment_ids(app_id: &str) -> Result<Vec<String>> {
-    let status: Value = tvc_json(
-        &mut tvc_non_interactive_json(&["app", "status", "--app-id", app_id]),
-        capture_check,
-    )?;
-    parse_deployment_ids(&status)
+    parse_deployment_ids(&tvc_json(&["app", "status", "--app-id", app_id])?)
 }
 
 pub(crate) fn parse_deployment_ids(status: &Value) -> Result<Vec<String>> {
@@ -222,120 +187,124 @@ pub(crate) fn parse_deployment_ids(status: &Value) -> Result<Vec<String>> {
         .collect()
 }
 
+pub(super) fn create_deployment(descriptor: &Descriptor) -> Result<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Created {
+        deployment_id: String,
+    }
+    let config = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer_pretty(&config, descriptor)?;
+    let path = config.path().to_str().context("deploy config path")?;
+    let created: Created = tvc_json(&["deploy", "create", "--config-file", path])?;
+    Ok(created.deployment_id)
+}
+
 pub(super) fn delete_deployment(deploy_id: &str) -> Result<()> {
-    let _: Value = tvc_json(
-        &mut tvc_non_interactive_json(&["deploy", "delete", "--deploy-id", deploy_id]),
-        capture,
-    )?;
-    Ok(())
+    tvc_json::<Value>(&["deploy", "delete", "--deploy-id", deploy_id]).map(drop)
 }
 
 pub(super) fn deployment_status(deploy_id: &str) -> Result<(bool, String)> {
-    let status: Value = tvc_json(
-        &mut tvc_non_interactive_json(&["deploy", "get-status", "--deploy-id", deploy_id]),
-        capture_check,
-    )?;
+    let status = tvc_json(&["deploy", "get-status", "--deploy-id", deploy_id])?;
     parse_deployment_ready(&status, deploy_id)
 }
 
 pub(super) fn set_live_deployment(deploy_id: &str) -> Result<()> {
-    let _: Value = tvc_json(
-        &mut tvc_non_interactive_json(&["app", "set-live-deploy", "--deploy-id", deploy_id]),
-        capture,
-    )?;
-    Ok(())
+    tvc_json::<Value>(&["app", "set-live-deploy", "--deploy-id", deploy_id]).map(drop)
 }
 
+/// Interactively, `tvc` shows the manifest and asks the operator itself.
 pub(super) fn approve_hosted_deployment(
     deploy_id: &str,
     operator_id: &str,
-    non_interactive: bool,
+    interactive: bool,
 ) -> Result<()> {
-    if non_interactive {
-        let outcome: Value = tvc_json(
-            &mut tvc_non_interactive_json(&[
-                "deploy",
-                "approve",
-                "--deploy-id",
-                deploy_id,
-                "--operator-id",
-                operator_id,
-                "--dangerous-skip-interactive",
-            ]),
-            capture,
-        )?;
-        let (already_posted, quorum_reached) = parse_manifest_approval_outcome(&outcome)?;
-        if already_posted {
-            println!("deployment {deploy_id} already approved by hosted operator {operator_id}");
-        } else {
-            let quorum_note = match quorum_reached {
-                Some(true) => " (quorum reached)",
-                Some(false) => " (more approvals needed)",
-                None => "",
-            };
-            println!(
-                "approved deployment {deploy_id} with hosted operator {operator_id}{quorum_note}"
-            );
-        }
+    if interactive {
+        let sh = Shell::new()?;
+        cmd!(
+            sh,
+            "tvc deploy approve --deploy-id {deploy_id} --operator-id {operator_id}"
+        )
+        .run()?;
         return Ok(());
     }
-    run_interactive(&mut tvc(&[
+    let outcome = tvc_json(&[
         "deploy",
         "approve",
         "--deploy-id",
         deploy_id,
         "--operator-id",
         operator_id,
-    ]))
+        "--dangerous-skip-interactive",
+    ])?;
+    let note = match parse_manifest_approval_outcome(&outcome)? {
+        (true, _) => " (already approved)",
+        (false, Some(true)) => " (quorum reached)",
+        (false, Some(false)) => " (more approvals needed)",
+        (false, None) => "",
+    };
+    println!("approved deployment {deploy_id} with hosted operator {operator_id}{note}");
+    Ok(())
 }
 
-pub(super) fn provision_hosted_share(deploy_id: &str, operator_id: &str) -> Result<()> {
-    println!("provisioning hosted quorum share for {deploy_id} with operator {operator_id}...");
-    run_interactive(&mut tvc_non_interactive(&[
-        "deploy",
-        "provision",
-        "--deploy-id",
-        deploy_id,
-        "--operator-id",
-        operator_id,
-    ]))
-}
-
-pub(super) fn provision_hosted_share_with_retry(
+/// Retries until `deadline` while the enclave has no provisioning bundle yet.
+pub(super) fn provision_hosted_share(
     deploy_id: &str,
     operator_id: &str,
     deadline: Instant,
 ) -> Result<()> {
-    println!("provisioning hosted quorum share for {deploy_id} with operator {operator_id}...");
-    loop {
-        let output = tvc_non_interactive_json(&[
-            "deploy",
-            "provision",
-            "--deploy-id",
-            deploy_id,
-            "--operator-id",
-            operator_id,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .context("run tvc deploy provision")?;
+    let sh = Shell::new()?;
+    let what = format!("operator {operator_id} to provision its share of {deploy_id}");
+    wait_for(&what, deadline, || {
+        let output = tvc(
+            &sh,
+            &[
+                "deploy",
+                "provision",
+                "--deploy-id",
+                deploy_id,
+                "--operator-id",
+                operator_id,
+            ],
+        )
+        .ignore_status()
+        .output()?;
         if output.status.success() {
-            println!("provisioned hosted quorum share for {deploy_id} with operator {operator_id}");
-            return Ok(());
+            return Ok(ControlFlow::Break(()));
         }
-        let parsed = last_json_line(&output.stdout).or_else(|| last_json_line(&output.stderr));
-        let retryable = parsed.as_ref().is_some_and(is_retryable_tvc_error);
-        let details = if output.stderr.is_empty() {
-            String::from_utf8_lossy(&output.stdout).trim().to_owned()
-        } else {
-            String::from_utf8_lossy(&output.stderr).trim().to_owned()
-        };
-        if !retryable || Instant::now() >= deadline {
-            anyhow::bail!("tvc deploy provision failed for operator {operator_id}: {details}");
-        }
-        println!(
-            "waiting for enclave provisioning bundle before retrying operator {operator_id} ({details})..."
+        let error = String::from_utf8_lossy(&output.stderr);
+        let error = error.trim().lines().last().unwrap_or_default();
+        ensure!(
+            serde_json::from_str(error).is_ok_and(|error| is_retryable_tvc_error(&error)),
+            "tvc deploy provision failed for operator {operator_id}: {error}"
         );
-        thread::sleep(POLL_INTERVAL);
+        Ok(ControlFlow::Continue(error.to_owned()))
+    })?;
+    println!("provisioned hosted quorum share for {deploy_id} with operator {operator_id}");
+    Ok(())
+}
+
+/// Calls `attempt` every `POLL_INTERVAL` until it breaks with a value. `Continue(status)` means
+/// "not yet" and fails once `deadline` has passed; an error fails at once.
+pub(super) fn wait_for<T>(
+    what: &str,
+    deadline: Instant,
+    mut attempt: impl FnMut() -> Result<ControlFlow<T, String>>,
+) -> Result<T> {
+    let mut last = String::new();
+    loop {
+        match attempt()? {
+            ControlFlow::Break(done) => return Ok(done),
+            ControlFlow::Continue(status) if Instant::now() >= deadline => {
+                anyhow::bail!("{status} (gave up waiting for {what})")
+            }
+            ControlFlow::Continue(status) => {
+                if status != last {
+                    println!("waiting for {what} ({status})...");
+                    last = status;
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+        }
     }
 }

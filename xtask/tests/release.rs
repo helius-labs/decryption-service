@@ -4,23 +4,19 @@ use std::fs;
 
 use clap::Parser;
 
-use crate::cli::Cli;
+use super::trust::{release, release_config};
+use crate::cli::{Cli, Command};
 use crate::config::{network_config, HostedOperator, ReleaseConfig};
 use crate::tools::Credentials;
 use spr_decryption_wire::protocol::Network;
 
 #[test]
 fn cli_validates_inputs_for_every_command() {
-    let parse_ok = |argv: &[&str]| {
-        Cli::try_parse_from(argv)
-            .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"))
-            .command
-            .validate()
-    };
+    let parse_ok = |argv: &[&str]| Cli::try_parse_from(argv).map(drop);
     let sha = "1".repeat(40);
     let short_sha = "1".repeat(12);
 
-    // Invalid invocations must fail closed in validation.
+    // Invalid invocations must fail closed in parsing.
     for bad in [
         vec![
             "xtask",
@@ -59,20 +55,6 @@ fn cli_validates_inputs_for_every_command() {
             "",
             "--commit",
             &sha,
-        ],
-        vec![
-            "xtask",
-            "review",
-            "--network",
-            "mainnet",
-            "--deploy-id",
-            "dep-1",
-            "--commit",
-            &sha,
-            "--approve",
-            "--operator-id",
-            "op-1",
-            "--yes",
         ],
         vec![
             "xtask",
@@ -148,6 +130,30 @@ fn cli_validates_inputs_for_every_command() {
             "expected validation failure for {bad:?}"
         );
     }
+
+    // `--yes` parses on any network; `review` refuses it on mainnet before contacting Turnkey.
+    let yes_on_mainnet = [
+        "xtask",
+        "review",
+        "--network",
+        "mainnet",
+        "--deploy-id",
+        "dep-1",
+        "--commit",
+        &sha,
+        "--approve",
+        "--operator-id",
+        "op-1",
+        "--yes",
+    ];
+    let Command::Review(args) = Cli::try_parse_from(yes_on_mainnet).unwrap().command else {
+        panic!("expected the review command");
+    };
+    let config = release_config();
+    let error = release(&config, Network::Mainnet)
+        .review(&args)
+        .unwrap_err();
+    assert!(error.to_string().contains("--yes is disabled on mainnet"));
 
     // Valid invocations across every subcommand.
     for good in [
@@ -232,7 +238,15 @@ fn cli_validates_inputs_for_every_command() {
 fn tvc_profile_loader_reads_the_active_org_and_ignores_nested_operator_ids() {
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("key.json");
-    fs::write(&key, r#"{"public_key":"unused","private_key":"unused"}"#).unwrap();
+    fs::write(
+        &key,
+        format!(
+            r#"{{"public_key":"{}","private_key":"{}"}}"#,
+            "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            "00".repeat(31) + "01"
+        ),
+    )
+    .unwrap();
     fs::write(
         dir.path().join("tvc.config.toml"),
         format!(

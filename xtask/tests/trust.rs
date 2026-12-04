@@ -82,6 +82,19 @@ fn devnet_manifest(release: &ReleaseContext<'_>) -> Value {
     manifest
 }
 
+/// `pivotContainer` and `manifest` as the Turnkey API returns them.
+fn pivot_container(container_url: &str) -> Value {
+    json!({
+        "containerUrl": container_url,
+        "path": "/tvc_app",
+        "healthCheckType": "TVC_HEALTH_CHECK_TYPE_HTTP",
+    })
+}
+
+fn encoded(manifest: &Value) -> Value {
+    json!({ "id": "manifest", "manifest": STANDARD.encode(serde_json::to_vec(manifest).unwrap()) })
+}
+
 fn ready() -> (bool, String) {
     (true, "READY".into())
 }
@@ -93,10 +106,8 @@ fn deployment(release: &ReleaseContext<'_>, manifest: &Value) -> TurnkeyDeployme
         "appId": release.app.app_id,
         "qosVersion": release.config.qos_version,
         "debugMode": false,
-        "pivotContainer": {
-            "containerUrl": format!("{}@sha256:{}", release.config.image_repository, "aa".repeat(32)),
-        },
-        "manifest": { "manifest": STANDARD.encode(serde_json::to_vec(manifest).unwrap()) },
+        "pivotContainer": pivot_container(&format!("{}@sha256:{}", release.config.image_repository, "aa".repeat(32))),
+        "manifest": encoded(manifest),
     }))
     .unwrap()
 }
@@ -138,12 +149,11 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
         "appId": mainnet.app.app_id,
         "qosVersion": mainnet.config.qos_version,
         "debugMode": false,
-        "pivotContainer": { "containerUrl": canonical },
+        "pivotContainer": pivot_container(&canonical),
     });
     let approve = |release: &ReleaseContext<'_>, api: &Value, manifest: &Value, key: &[u8]| {
         let mut api = api.clone();
-        api["manifest"] =
-            json!({ "manifest": STANDARD.encode(serde_json::to_vec(manifest).unwrap()) });
+        api["manifest"] = encoded(manifest);
         serde_json::from_value::<TurnkeyDeployment>(api)
             .unwrap()
             .approve(release, "deployment", "org", &descriptor, key)
@@ -170,7 +180,7 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
         ("delete", json!(true)),
         (
             "pivotContainer",
-            json!({"containerUrl": format!("{repository}@sha256:{}", "bb".repeat(32))}),
+            pivot_container(&format!("{repository}@sha256:{}", "bb".repeat(32))),
         ),
     ] {
         let mut changed = api.clone();
@@ -200,8 +210,7 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
     manifest["manifestSet"]["threshold"] = json!("2");
     manifest["pivot"]["args"] = json!(expected_pivot_args(&mainnet, release_id));
     let mut live_api = api.clone();
-    live_api["manifest"] =
-        json!({ "manifest": STANDARD.encode(serde_json::to_vec(&manifest).unwrap()) });
+    live_api["manifest"] = encoded(&manifest);
     serde_json::from_value::<TurnkeyDeployment>(live_api.clone())
         .unwrap()
         .approve_live(&mainnet, "deployment", "org", &key)
