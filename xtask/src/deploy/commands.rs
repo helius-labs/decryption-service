@@ -564,10 +564,14 @@ impl ReleaseContext<'_> {
             .clone()
             .or_else(|| env::var("SPR_E2E_ENDPOINT").ok().filter(|v| !v.is_empty()));
         if let Some(endpoint) = hosted_endpoint {
-            let api_key =
-                zeroize::Zeroizing::new(env::var("SPR_E2E_API_KEY").with_context(|| {
-                    format!("devnet endpoint {endpoint} was provided, but SPR_E2E_API_KEY is unset")
-                })?);
+            if env::var_os("HELIUS_API_KEY")
+                .or_else(|| env::var_os("API_KEY"))
+                .is_none()
+            {
+                anyhow::bail!(
+                    "devnet endpoint {endpoint} was provided, but HELIUS_API_KEY is unset"
+                );
+            }
             println!("running synthetic PublicKeys + Decrypt round-trip against {endpoint}...");
             run_interactive(
                 Command::new("cargo")
@@ -584,10 +588,7 @@ impl ReleaseContext<'_> {
                         "operations_open_one_utxo",
                         "--nocapture",
                     ])
-                    .envs([
-                        ("SPR_E2E_ENDPOINT", endpoint.as_str()),
-                        ("HELIUS_API_KEY", api_key.as_str()),
-                    ]),
+                    .env("SPR_E2E_ENDPOINT", &endpoint),
             )?;
         }
         Ok(())

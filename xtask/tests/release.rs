@@ -265,7 +265,7 @@ fn removed_flags_and_the_policy_subcommand_are_rejected() {
         (&promote[..], &["--policy", "p.json"][..]),
         (&review[..], &["--policy", "p.json"][..]),
         (&devnet[..], &["--policy", "p.json"][..]),
-        (&devnet[..], &["--api-key-env", "SPR_E2E_API_KEY"][..]),
+        (&devnet[..], &["--api-key-env", "HELIUS_API_KEY"][..]),
         (&devnet[..], &["--ready-timeout-secs", "300"][..]),
     ] {
         // The base invocation parses, so the removed flag alone causes the rejection.

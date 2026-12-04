@@ -113,7 +113,7 @@ pub(crate) struct DevnetArgs {
     /// Turnkey-hosted operator UUIDs (or names) for approve + provision (repeatable; defaults to quorum threshold from release.json).
     #[arg(long = "operator-id")]
     pub(crate) operator_ids: Vec<String>,
-    /// Devnet HTTPS origin for the synthetic PublicKeys + Decrypt check (defaults to `SPR_E2E_ENDPOINT`; needs `SPR_E2E_API_KEY`).
+    /// Devnet HTTPS origin for the synthetic PublicKeys + Decrypt check (defaults to `SPR_E2E_ENDPOINT`; needs `HELIUS_API_KEY`).
     #[arg(long)]
     pub(crate) endpoint: Option<String>,
 }

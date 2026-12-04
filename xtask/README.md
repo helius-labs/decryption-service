@@ -104,7 +104,7 @@ verifies live, in one command. Without `--operator-id` it uses the first
 
 With `--endpoint` (or `SPR_E2E_ENDPOINT`) it then runs the `hosted_operations`
 `PublicKeys` + `Decrypt` round-trip against that endpoint, with the API key in
-`SPR_E2E_API_KEY`.
+`HELIUS_API_KEY`.
 
 A QOS runtime upgrade is the same procedure: update `qosVersion` in
 `release.json`, then `stage`, `review` (approve and provision), and `promote`.
