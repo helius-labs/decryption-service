@@ -10,7 +10,6 @@ use qos_nsm::types::{NsmErrorCode, NsmRequest, NsmResponse};
 use qos_nsm::{nitro, NsmProvider};
 use qos_p256::{encrypt::P256EncryptPair, P256Pair, P256Public};
 use serde_json::value::RawValue;
-use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::crypto::{result_digest, verify_p256_message};
 use spr_decryption_wire::encoding::parse_strict_json;
 use spr_decryption_wire::protocol::{
@@ -98,9 +97,6 @@ pub fn service(release: Release, ephemeral: P256Pair, quorum: P256Pair) -> Servi
 /// `plaintext` encrypted to the running Quorum key, as a client sends it.
 pub fn encrypt_request(service: &Service, plaintext: &str) -> EncryptedRequest {
     EncryptedRequest {
-        version: API_VERSION,
-        quorum_key_id: service.release.quorum_key_id.clone(),
-        quorum_key_epoch: service.release.quorum_key_epoch,
         ciphertext: service
             .quorum
             .public_key()
@@ -127,7 +123,6 @@ pub fn open_response(
     .expect("app proof signature");
     let payload: OperationProofPayload =
         parse_strict_json(&proof.proof_payload).expect("proof payload");
-    assert_eq!(payload.request_id, response.request_id);
     assert_eq!(
         payload.result_digest,
         result_digest(&response.encrypted_result)

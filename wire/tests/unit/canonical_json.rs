@@ -7,7 +7,7 @@ use crate::protocol::{
     parse_canonical_service_result, write_encrypted_request_jcs, write_encrypted_response_jcs,
     write_operation_proof_payload_jcs, write_service_request_jcs, write_service_result_jcs,
     write_view_grant_jcs, AppProof, DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedRequest,
-    EncryptedResponse, KdfMode, Network, OperationKind, OperationProofPayload, ServiceOperation,
+    EncryptedResponse, Network, OperationKind, OperationProofPayload, ServiceOperation,
     ServiceRequest, ServiceResult, ViewGrant,
 };
 
@@ -41,19 +41,11 @@ fn results_encode_plaintexts_as_lowercase_hex_strings() {
             .code,
         ErrorCode::InvalidCanonicalJson
     );
-    assert_eq!(
-        parse_strict_struct::<EncryptedRequest>(
-            r#"{"version":1,"quorum_key_id":"q","quorum_key_epoch":"01","ciphertext":"ff"}"#
-        )
-        .unwrap_err()
-        .code,
-        ErrorCode::InvalidDecimal
-    );
 }
 
 #[test]
 fn request_ciphertext_is_a_hex_string() {
-    let request = r#"{"version":1,"quorum_key_id":"q","quorum_key_epoch":"1","ciphertext":"ff"}"#;
+    let request = r#"{"ciphertext":"ff"}"#;
     let parsed = parse_strict_struct::<EncryptedRequest>(request).unwrap();
     assert_eq!(parsed.ciphertext, [0xff]);
     assert_eq!(serde_json::to_string(&parsed).unwrap(), request);
@@ -62,9 +54,6 @@ fn request_ciphertext_is_a_hex_string() {
 #[test]
 fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
     let req = EncryptedRequest {
-        version: 1,
-        quorum_key_id: "q".into(),
-        quorum_key_epoch: 7,
         ciphertext: vec![0xde, 0xad],
     };
     let mut enc_req_buf = Vec::new();
@@ -76,8 +65,6 @@ fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
 
     let payload = OperationProofPayload {
         r#type: "spr.decryption_service.v1".into(),
-        version: 1,
-        request_id: [1; 32],
         request_digest: [2; 32],
         result_digest: [3; 32],
         operation: OperationKind::ServiceDecrypt,
@@ -93,8 +80,6 @@ fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
     );
 
     let response = EncryptedResponse {
-        version: 1,
-        request_id: [4; 32],
         encrypted_result: vec![0xbe, 0xef],
         tvc_app_proof: AppProof {
             scheme: "SCHEME".into(),
@@ -116,7 +101,6 @@ fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
         salt: vec![5; 32],
         slot_index: 9,
         label: DecryptLabel::Transfer,
-        kdf: KdfMode::HkdfSha256Ctr,
     };
 
     let grant = ViewGrant {
@@ -155,9 +139,6 @@ fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
     ] {
         let srv_req = ServiceRequest {
             version: 1,
-            request_id: [0xdd; 32],
-            quorum_key_id: "q".into(),
-            quorum_key_epoch: 5,
             client_response_public_key: vec![0x04; 65],
             operation: op,
         };
@@ -194,19 +175,15 @@ fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
 #[test]
 fn parse_strict_struct_rejects_duplicate_and_unknown_fields() {
     assert_eq!(
-        parse_strict_struct::<EncryptedRequest>(
-            r#"{"ciphertext":"ff","ciphertext":"ff","quorum_key_epoch":"1","quorum_key_id":"q","version":1}"#
-        )
-        .unwrap_err()
-        .code,
+        parse_strict_struct::<EncryptedRequest>(r#"{"ciphertext":"ff","ciphertext":"ff"}"#)
+            .unwrap_err()
+            .code,
         ErrorCode::DuplicateJsonField
     );
     assert_eq!(
-        parse_strict_struct::<EncryptedRequest>(
-            r#"{"ciphertext":"ff","extra":1,"quorum_key_epoch":"1","quorum_key_id":"q","version":1}"#
-        )
-        .unwrap_err()
-        .code,
+        parse_strict_struct::<EncryptedRequest>(r#"{"ciphertext":"ff","extra":1}"#)
+            .unwrap_err()
+            .code,
         ErrorCode::UnknownJsonField
     );
 }
@@ -218,14 +195,11 @@ fn the_proof_payload_carries_timestamp_ms_as_a_decimal_string_in_jcs_order() {
     let canonical = concat!(
         r#"{"operation":"ServicePublicKeys","#,
         r#""request_digest":"0202020202020202020202020202020202020202020202020202020202020202","#,
-        r#""request_id":"0101010101010101010101010101010101010101010101010101010101010101","#,
         r#""result_digest":"0303030303030303030303030303030303030303030303030303030303030303","#,
-        r#""timestampMs":"18446744073709551615","type":"spr.decryption_service.v1","version":1}"#,
+        r#""timestampMs":"18446744073709551615","type":"spr.decryption_service.v1"}"#,
     );
     let payload = OperationProofPayload {
         r#type: "spr.decryption_service.v1".into(),
-        version: 1,
-        request_id: [1; 32],
         request_digest: [2; 32],
         result_digest: [3; 32],
         operation: OperationKind::ServicePublicKeys,
@@ -269,7 +243,7 @@ fn the_proof_payload_carries_timestamp_ms_as_a_decimal_string_in_jcs_order() {
     refused(
         canonical
             .replace(field, "")
-            .replace(r#""version":1}"#, r#""version":1,"timestampMs":"1"}"#),
+            .replace(r#"v1"}"#, r#"v1","timestampMs":"1"}"#),
         ErrorCode::InvalidCanonicalJson,
     );
 }

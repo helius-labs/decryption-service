@@ -21,14 +21,13 @@ const signing = bytes(1);
 const publicKey = (secret: Uint8Array) => encodeLowerHex(p256.getPublicKey(secret, false));
 const quorum = publicKey(bytes(2)) + publicKey(bytes(3));
 const ephemeral = publicKey(bytes(4)) + publicKey(signing);
-const requestId = "aa".repeat(32);
 const text = new TextEncoder();
 const sealedExchange = (session: DecryptionServiceSession, exchange: Exchange) =>
   sealedExchangeJson<{ type: string }>(session, exchange, ["type"]);
 
 function fixture() {
   const exchange: Exchange = {
-    request: { request_id: requestId },
+    request: { version: API_VERSION },
     requestDigest: bytes(5),
     responseSecret: bytes(6),
     operation: "ServicePublicKeys",
@@ -38,8 +37,6 @@ function fixture() {
   const ciphertext = qosEncrypt(receiver, text.encode(result));
   const payload = {
     type: SERVICE_PROOF_TYPE,
-    version: API_VERSION,
-    request_id: requestId,
     request_digest: encodeLowerHex(exchange.requestDigest),
     result_digest: encodeLowerHex(resultDigest(ciphertext)),
     operation: exchange.operation,
@@ -53,8 +50,6 @@ function fixture() {
     signature: encodeLowerHex(signP256Message(signing, text.encode(proofPayload))),
   };
   const response = {
-    version: API_VERSION,
-    request_id: requestId,
     encrypted_result: encodeLowerHex(ciphertext),
     tvc_app_proof: proof,
   };
@@ -122,7 +117,7 @@ describe("operation transport", () => {
     ).rejects.toMatchObject({ code, status, retryAfter: "1" });
   });
 
-  const response = { version: API_VERSION, request_id: requestId, encrypted_result: "", tvc_app_proof: {} };
+  const response = { encrypted_result: "", tvc_app_proof: {} };
   const bootProof = { awsAttestationDocB64: "AA==", ephemeralPublicKeyHex: ephemeral, qosManifestEnvelopeB64: "AA==" };
   const send = (answer: unknown) =>
     sendOperation(
@@ -181,8 +176,6 @@ describe("operation replies", () => {
 
   it.each([
     ["type", "wrong"],
-    ["version", API_VERSION + 1],
-    ["request_id", "00".repeat(32)],
     ["request_digest", "00".repeat(32)],
     ["result_digest", "00".repeat(32)],
     ["operation", "ServiceDecrypt"],
@@ -194,13 +187,15 @@ describe("operation replies", () => {
     });
   });
 
-  it("rejects a response from another request and an oversized encrypted result", async () => {
-    const wrong = fixture();
-    wrong.response.request_id = "00".repeat(32);
-    await expect(sealedExchange(wrong.session, wrong.exchange)).rejects.toMatchObject({
-      code: "ReplyBindingMismatch",
-    });
-    expect(wrong.verifyReplyTrust).not.toHaveBeenCalled();
+  it("rejects a reply in the earlier wire format and an oversized encrypted result", async () => {
+    for (const field of [{ request_id: "00".repeat(32) }, { version: 1 }]) {
+      const earlier = fixture();
+      Object.assign(earlier.response, field);
+      await expect(sealedExchange(earlier.session, earlier.exchange)).rejects.toMatchObject({
+        code: "UnknownJsonField",
+      });
+      expect(earlier.verifyReplyTrust).not.toHaveBeenCalled();
+    }
 
     const oversized = fixture();
     oversized.response.encrypted_result = "00".repeat(MAX_ENCRYPTED_RESPONSE_BYTES + 1);
@@ -210,24 +205,18 @@ describe("operation replies", () => {
     expect(oversized.verifyReplyTrust).not.toHaveBeenCalled();
   });
 
-  it("rejects unsupported reply versions, malformed proof JSON, and the wrong scheme", async () => {
-    const old = fixture();
-    Object.assign(old.response, { version: API_VERSION + 1 });
-    await expect(sealedExchange(old.session, old.exchange)).rejects.toMatchObject({
-      code: "ReplyBindingMismatch",
-    });
-
+  it("rejects malformed proof JSON, an earlier payload format, and the wrong scheme", async () => {
     const malformed = fixture();
     malformed.signText(" " + malformed.proof.proof_payload);
     await expect(
       sealedExchange(malformed.session, malformed.exchange),
     ).rejects.toMatchObject({ code: "TurnkeyEvidenceInvalid" });
 
-    const fractional = fixture();
-    fractional.signText(fractional.proof.proof_payload.replace('"version":1', '"version":1.0'));
-    await expect(
-      sealedExchange(fractional.session, fractional.exchange),
-    ).rejects.toMatchObject({ code: "TurnkeyEvidenceInvalid" });
+    const earlier = fixture();
+    earlier.sign({ ...earlier.payload, version: 1, request_id: "aa".repeat(32) });
+    await expect(sealedExchange(earlier.session, earlier.exchange)).rejects.toMatchObject({
+      code: "UnknownJsonField",
+    });
 
     const wrong = fixture();
     Object.assign(wrong.proof, { scheme: "SIGNATURE_SCHEME_TK_API_P256" });

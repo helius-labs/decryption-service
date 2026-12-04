@@ -63,7 +63,7 @@ it.skipIf(!endpoint || !apiKey)(
       const againText = await again.text();
       const first = sealedResult(decrypt.text);
       const second = sealedResult(againText);
-      expect(second.requestId).toEqual(first.requestId);
+      expect(second.requestDigest).toEqual(first.requestDigest);
       const stranger = crypto.getRandomValues(new Uint8Array(32));
       expect(() => qosDecrypt(stranger, first.sealed)).toThrow();
       expect(() => qosDecrypt(stranger, second.sealed)).toThrow();
@@ -83,10 +83,12 @@ it.skipIf(!endpoint || !apiKey)(
   60_000,
 );
 
-function sealedResult(text: string): { requestId: string; sealed: Uint8Array } {
-  const body = JSON.parse(text) as { response: { request_id: string; encrypted_result: string } };
+function sealedResult(text: string): { requestDigest: string; sealed: Uint8Array } {
+  const body = JSON.parse(text) as {
+    response: { encrypted_result: string; tvc_app_proof: { proof_payload: string } };
+  };
   return {
-    requestId: body.response.request_id,
+    requestDigest: (JSON.parse(body.response.tvc_app_proof.proof_payload) as { request_digest: string }).request_digest,
     sealed: decodeLowerHex(body.response.encrypted_result),
   };
 }

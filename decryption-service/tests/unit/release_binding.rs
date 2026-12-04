@@ -16,32 +16,33 @@ fn a_request_is_bound_to_the_quorum_key() {
     let base = public_keys(&service, &recipient_signer());
     assert!(call(&service, &base).is_ok());
 
-    let edits: [fn(&mut ServiceRequest); 3] = [
-        |r| r.version = API_VERSION + 1,
-        |r| r.quorum_key_id.push('x'),
-        |r| r.quorum_key_epoch = 2,
-    ];
-    let digest = service_request_digest(&base).unwrap();
-    for edit in edits {
-        let mut request = base.clone();
-        edit(&mut request);
-        // The digest a signer approves covers the field too.
-        assert_ne!(service_request_digest(&request).unwrap(), digest);
-        refused(&service, &request);
-    }
+    // The signed request names its version, and the digest a signer approves covers it.
+    let mut other_version = base.clone();
+    other_version.version = API_VERSION + 1;
+    assert_ne!(
+        service_request_digest(&other_version).unwrap(),
+        service_request_digest(&base).unwrap()
+    );
+    refused(&service, &other_version);
 
-    let outer = envelope(&service, &base);
-    assert!(execute(&service, jcs_serialize(&outer).unwrap().as_bytes()).is_ok());
-    let outer_edits: [fn(&mut EncryptedRequest); 3] = [
-        |e| e.version = API_VERSION + 1,
-        |e| e.quorum_key_id.push('x'),
-        |e| e.quorum_key_epoch = 2,
-    ];
-    for edit in outer_edits {
-        let mut changed = outer.clone();
-        edit(&mut changed);
+    // A request sealed to another Quorum key does not open.
+    let other = service_with_quorum_seed(2);
+    let sealed_elsewhere = envelope(&other, &base);
+    assert_eq!(
+        execute(
+            &service,
+            jcs_serialize(&sealed_elsewhere).unwrap().as_bytes()
+        )
+        .unwrap_err(),
+        OperationError::Invalid
+    );
+
+    // The envelope carries the ciphertext and nothing else, including the fields it once had.
+    for removed in ["version", "quorum_key_id", "quorum_key_epoch"] {
+        let mut old = serde_json::to_value(envelope(&service, &base)).unwrap();
+        old[removed] = serde_json::json!("1");
         assert_eq!(
-            execute(&service, jcs_serialize(&changed).unwrap().as_bytes()).unwrap_err(),
+            execute(&service, jcs_serialize(&old).unwrap().as_bytes()).unwrap_err(),
             OperationError::Invalid
         );
     }

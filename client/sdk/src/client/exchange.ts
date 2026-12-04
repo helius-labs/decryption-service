@@ -10,7 +10,7 @@ import {
 import { awaitWithSignal } from "../connection/http.js";
 import { checkSignedRequestByteSize, sealedExchangeJson } from "../connection/operations.js";
 import type { DecryptionServiceSession } from "../connection/session.js";
-import { API_VERSION, ED25519_SIGNATURE_LEN, SHA256_LEN } from "../wire/constants.js";
+import { API_VERSION, ED25519_SIGNATURE_LEN } from "../wire/constants.js";
 import { decodeDecimalU64, encodeLowerHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
 import {
@@ -119,14 +119,11 @@ export async function executeServiceCall<T extends ServiceCall>(
       : { owner: undefined, operation: call };
     let request: ServiceRequest = {
       version: API_VERSION,
-      request_id: encodeLowerHex(crypto.getRandomValues(new Uint8Array(SHA256_LEN))),
-      quorum_key_id: trust.quorumKeyId,
-      quorum_key_epoch: trust.quorumKeyEpoch,
       client_response_public_key: encodeLowerHex(p256.getPublicKey(responseSecret, false)),
       operation,
     };
     const { digest: requestDigest, signedInnerBytes } = serviceRequestDigestAndSignedLen(request);
-    checkSignedRequestByteSize(trust, signedInnerBytes);
+    checkSignedRequestByteSize(signedInnerBytes);
     if (owner) {
       const message = decryptMessage(
         new Uint8Array(addressEncoder.encode(operation.signer)),

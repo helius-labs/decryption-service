@@ -126,7 +126,7 @@ fn replay<T: Transport>(tape: &Tape<T>, post: &Post, api_key: &str) {
         .expect("replay");
     let first = encrypted_response(&post.response);
     let second = encrypted_response(&again);
-    assert_eq!(first.request_id, second.request_id);
+    assert_ne!(first.encrypted_result, second.encrypted_result);
     let stranger = P256EncryptPair::generate();
     assert!(stranger.decrypt(&first.encrypted_result).is_err());
     assert!(stranger.decrypt(&second.encrypted_result).is_err());

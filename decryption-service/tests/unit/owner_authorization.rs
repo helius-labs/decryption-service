@@ -49,7 +49,9 @@ fn a_decrypt_needs_the_owner_signature_over_this_request_and_network() {
         ("cipher label", |request| {
             request_items(request)[0].label = DecryptLabel::RingDeposit
         }),
-        ("request id", |request| request.request_id[0] ^= 1),
+        ("response key", |request| {
+            request.client_response_public_key[1] ^= 1
+        }),
     ];
     let digest = service_request_digest(&valid).unwrap();
     for (field, edit) in edits {

@@ -8,6 +8,8 @@ The Nitro attestation is verified by `verifyWithQosPolicy` from `@turnkey/crypto
 
 A reply or `bootProof` with an unknown field is `UnknownJsonField`. A reply whose `bootProof` is absent, null, or not canonical base64 is `BootProofUnverified`; one that is missing a field or has a non-string field is `InvalidCanonicalJson`. An App Proof payload that is not a canonical operation proof payload is `TurnkeyEvidenceInvalid`. A pinned trust needs a `quorumKeyEpoch` above zero.
 
+The wire format is trimmed. The encrypted request is only `ciphertext`; the sealed request drops `request_id`, `quorum_key_id`, and `quorum_key_epoch`; a decrypt item drops `kdf`, and the `KdfMode` type is removed; the reply and the App Proof payload drop `version` and `request_id`. A reply is tied to its request by `request_digest`, which covers the fresh response key. A reply in the earlier format is `UnknownJsonField`.
+
 ## 0.2.0-alpha.0
 
 `createDecryptionService` posts `keys` and `decrypt` to `/v1/decryption/operations`. The request names the Quorum key in the signed pin. Each reply carries the Boot Proof of the replica that signed it. The client requires the pinned manifest set to have approved that manifest, then checks the Nitro document, PCR0–3, PCR17, and the App Proof before opening the result. An image upgrade on the same Quorum key, PCRs, and manifest set needs no client release. The Nitro certificate chain check enforces `pathLenConstraint`, refuses an unprocessed critical extension, and requires `serverAuth` when an extended key usage is present.

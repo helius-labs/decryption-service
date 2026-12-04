@@ -75,9 +75,6 @@ pub(super) fn public_keys_body(service: &Service, response_secret: &[u8; 32]) ->
     let owner = SigningKey::from_bytes(&[7; 32]);
     let request = ServiceRequest {
         version: API_VERSION,
-        request_id: [0x33; 32],
-        quorum_key_id: service.release.quorum_key_id.clone(),
-        quorum_key_epoch: service.release.quorum_key_epoch,
         client_response_public_key: testing::response_key(response_secret)
             .public_key()
             .to_bytes()
@@ -110,9 +107,6 @@ fn decrypt_body_signed_by(
 ) -> String {
     let mut request = ServiceRequest {
         version: API_VERSION,
-        request_id: [0x44; 32],
-        quorum_key_id: service.release.quorum_key_id.clone(),
-        quorum_key_epoch: service.release.quorum_key_epoch,
         client_response_public_key: testing::response_key(response_secret)
             .public_key()
             .to_bytes()
@@ -196,12 +190,11 @@ async fn decryption_operations_bundles_verified_self_attested_boot_proof() {
     // Response opens with the replica's ephemeral key and matches the client contract.
     let response_json = serde_json::to_string(&object["response"]).unwrap();
     let _: EncryptedResponse = parse_strict_json(&response_json).unwrap();
-    let (payload, plaintext) = testing::open_response(
+    let (_payload, plaintext) = testing::open_response(
         &service.ephemeral.public_key().to_bytes(),
         &response_json,
         &response_secret,
     );
-    assert_eq!(payload.request_id, [0x33; 32]);
     assert!(!plaintext.is_empty());
 
     // Boot Proof verifies against the NSM root CA and binds manifest + ephemeral key.

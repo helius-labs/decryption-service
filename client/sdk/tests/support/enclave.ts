@@ -1,7 +1,7 @@
 import { ViewingKey } from "@heliuslabs/spr/keypair";
 
 import { qosDecrypt, qosEncrypt } from "../../src/crypto/qos.js";
-import { API_VERSION, TVC_APP_PROOF_SCHEME } from "../../src/wire/constants.js";
+import { TVC_APP_PROOF_SCHEME } from "../../src/wire/constants.js";
 import { canonicalizeJsonValue, decodeLowerHex, encodeLowerHex } from "../../src/wire/encoding.js";
 import {
   resultDigest,
@@ -41,8 +41,6 @@ export function publicKeysReply(
   );
   const proofPayload = canonicalizeJsonValue({
     type: SERVICE_PROOF_TYPE,
-    version: API_VERSION,
-    request_id: request.request_id,
     request_digest: encodeLowerHex(serviceRequestDigest(request)),
     result_digest: encodeLowerHex(resultDigest(sealed)),
     operation: "ServicePublicKeys",
@@ -50,8 +48,6 @@ export function publicKeysReply(
   });
   const response = Response.json({
     response: {
-      version: API_VERSION,
-      request_id: request.request_id,
       encrypted_result: encodeLowerHex(sealed),
       tvc_app_proof: {
         scheme: TVC_APP_PROOF_SCHEME,

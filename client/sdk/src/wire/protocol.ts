@@ -33,9 +33,6 @@ export type OperationKind = "ServicePublicKeys" | "ServiceDecrypt";
 
 export type DecryptLabel = "Transfer" | "RingDeposit";
 
-/** Key schedule for one recipient ciphertext. The ciphertext bytes do not carry it. */
-export type KdfMode = "HkdfSha256Ctr";
-
 /**
  * One ciphertext to open with the wallet's viewing key. The answer is the
  * cipher's output, which the caller decodes; the enclave interprets nothing.
@@ -48,7 +45,6 @@ export type DecryptItem = {
   /** Zero for a ring deposit, which carries one envelope. */
   slot_index: string;
   label: DecryptLabel;
-  kdf: KdfMode;
 };
 
 export type ServiceOperation =
@@ -76,9 +72,7 @@ export type ViewGrant = {
 
 export type ServiceRequest = {
   readonly version: number;
-  readonly request_id: string;
-  readonly quorum_key_id: string;
-  readonly quorum_key_epoch: string;
+  /** Fresh for every request: it is what makes one request's digest differ from another's. */
   readonly client_response_public_key: string;
   readonly operation: ServiceOperation;
 };

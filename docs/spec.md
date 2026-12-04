@@ -113,18 +113,12 @@ Byte layouts, digest domains, and the envelope format are in [wire/README.md](..
 
 ```rust
 pub struct EncryptedRequest {
-    pub version: u8,                 // 1
-    pub quorum_key_id: String,
-    pub quorum_key_epoch: u64,
     pub ciphertext: Vec<u8>,         // JCS(ServiceRequest), sealed to the Quorum key
 }
 
 pub struct ServiceRequest {
     pub version: u8,                 // 1
-    pub request_id: [u8; 32],        // random
-    pub quorum_key_id: String,
-    pub quorum_key_epoch: u64,
-    pub client_response_public_key: Vec<u8>, // 65-byte uncompressed SEC1 P-256
+    pub client_response_public_key: Vec<u8>, // 65-byte uncompressed SEC1 P-256, fresh per request
     pub operation: ServiceOperation,
 }
 
@@ -144,7 +138,6 @@ pub struct DecryptItem {
     pub salt: Vec<u8>,               // 16 bytes
     pub slot_index: u64,             // 0 for RingDeposit
     pub label: DecryptLabel,         // Transfer | RingDeposit
-    pub kdf: KdfMode,                // HkdfSha256Ctr
 }
 
 pub struct ViewGrant {
@@ -159,8 +152,6 @@ pub struct ViewGrant {
 }
 
 pub struct EncryptedResponse {
-    pub version: u8,                 // 1
-    pub request_id: [u8; 32],
     pub encrypted_result: Vec<u8>,   // JCS(ServiceResult), sealed to the response key
     pub tvc_app_proof: AppProof,
 }
@@ -185,8 +176,6 @@ pub struct AppProof {
 
 pub struct OperationProofPayload {
     pub r#type: String,              // "spr.decryption_service.v1"
-    pub version: u8,                 // 1
-    pub request_id: [u8; 32],
     pub request_digest: [u8; 32],
     pub result_digest: [u8; 32],
     pub operation: OperationKind,    // ServicePublicKeys | ServiceDecrypt
@@ -241,9 +230,9 @@ The enclave runs these in order. The status in parentheses is returned on failur
 3. `x-helius-project-id`, when present, appears once and is 1 to 64 ASCII letters, digits, or `-` (`400`).
 4. An in-flight slot is free: fewer than 256 requests on the replica, and fewer than 16 for this project ID when one is present (`429` with `Retry-After: 1`).
 5. The body is at most 10 MiB (`413`) and arrives within 60 seconds (`400`).
-6. The body is strict JSON for an `EncryptedRequest` whose `version` is 1 and whose `quorum_key_id` and `quorum_key_epoch` are this replica's (`400`).
+6. The body is strict JSON for an `EncryptedRequest` (`400`).
 7. `ciphertext` opens under the Quorum key and is the canonical JSON of a `ServiceRequest` (`400`).
-8. The `ServiceRequest` has `version` 1, this replica's `quorum_key_id` and `quorum_key_epoch`, and a `client_response_public_key` that is a valid uncompressed P-256 point (`400`).
+8. The `ServiceRequest` has `version` 1 and a `client_response_public_key` that is a valid uncompressed P-256 point (`400`).
 9. The operation's own checks pass (below).
 
 **Processing**
@@ -252,7 +241,7 @@ The enclave runs these in order. The status in parentheses is returned on failur
 2. Compute `request_digest` from the decrypted bytes.
 3. Run the operation to get a `ServiceResult`.
 4. Seal `JCS(ServiceResult)` to `client_response_public_key`. If the sealed result exceeds 10 MiB, fail with `503`.
-5. Build `OperationProofPayload` from `request_id`, `request_digest`, `result_digest`, the operation kind, and the timestamp of the replica's Boot Proof attestation, and sign its canonical JSON with the ephemeral signing key.
+5. Build `OperationProofPayload` from `request_digest`, `result_digest`, the operation kind, and the timestamp of the replica's Boot Proof attestation, and sign its canonical JSON with the ephemeral signing key.
 6. Return the `EncryptedResponse` beside the replica's Boot Proof.
 
 #### 2. `PublicKeys`
@@ -281,7 +270,7 @@ The enclave runs these in order. The status in parentheses is returned on failur
    4. `0 < expiry_ms - not_before_ms <= 30 minutes` and `not_before_ms <= now < expiry_ms` (`400`).
    5. `grant.signature` verifies strictly under `grant.owner` over the View grant message (`400`).
    6. The owner is `grant.owner`.
-6. For every item: `ephemeral_viewing_public_key` is a valid 33-byte tagged X25519 key whose shared secret is not all zero, `salt` is 16 bytes, `kdf` is `HkdfSha256Ctr`, and `slot_index` fits in `u32` and is `0` for `RingDeposit` (`400`).
+6. For every item: `ephemeral_viewing_public_key` is a valid 33-byte tagged X25519 key whose shared secret is not all zero, `salt` is 16 bytes, and `slot_index` fits in `u32` and is `0` for `RingDeposit` (`400`).
 
 **Processing**
 
@@ -396,9 +385,9 @@ The two verifiers differ in how strictly they validate the chain:
 
 1. `scheme` is `SIGNATURE_SCHEME_EPHEMERAL_KEY_P256`.
 2. `signature` is a low-S P-256 signature over `proof_payload` under the attested ephemeral signing key, bytes 65 to 130 of `public_key`.
-3. `proof_payload` is the canonical JSON of an `OperationProofPayload` with `type` `spr.decryption_service.v1` and `version` 1.
-4. Its `request_id`, `operation`, and `request_digest` are those of the request the client sent, and its `result_digest` is the digest of the `encrypted_result` the client received. `timestampMs` must be present: Turnkey's TypeScript verifier uses it as the date at which it checks the AWS root's validity. The client does not otherwise use it.
-5. `EncryptedResponse.version` is 1 and its `request_id` is the request's.
+3. `proof_payload` is the canonical JSON of an `OperationProofPayload` with `type` `spr.decryption_service.v1`.
+4. Its `operation` and `request_digest` are those of the request the client sent, and its `result_digest` is the digest of the `encrypted_result` the client received. `timestampMs` must be present: Turnkey's TypeScript verifier uses it as the date at which it checks the AWS root's validity. The client does not otherwise use it.
+5. The client generates a fresh response key for every request. `request_digest` covers that key, so it identifies the request among all others and no separate request ID is needed.
 
 After these checks, the client opens `encrypted_result` with the response private key and requires a result of the kind it asked for, with one plaintext per item.
 

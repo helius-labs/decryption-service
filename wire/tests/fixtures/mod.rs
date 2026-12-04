@@ -11,9 +11,8 @@ use sha2::{Digest, Sha256};
 
 use super::page::{page_encrypted_request_len, page_inner_json};
 use spr_decryption_wire::constants::{
-    API_VERSION, EMPTY_RECIPIENT_CIPHERTEXT_LEN, MAX_ENCRYPTED_REQUEST_BYTES,
-    MAX_ENCRYPTED_RESPONSE_BYTES, QOS_ENVELOPE_OVERHEAD, QOS_P256_PUBLIC_LEN,
-    SEC1_UNCOMPRESSED_LEN, UTXOS_PER_SIGNATURE,
+    EMPTY_RECIPIENT_CIPHERTEXT_LEN, MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES,
+    QOS_ENVELOPE_OVERHEAD, QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, UTXOS_PER_SIGNATURE,
 };
 use spr_decryption_wire::crypto::{
     public_key_uncompressed, result_digest, sign_p256_message, sign_p256_prehash,
@@ -268,8 +267,6 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
 
     let proof = OperationProofPayload {
         r#type: SERVICE_PROOF_TYPE.to_owned(),
-        version: API_VERSION,
-        request_id: [0x11; 32],
         request_digest: [0x22; 32],
         result_digest: result_digest(b"encrypted-result"),
         operation: OperationKind::ServiceDecrypt,

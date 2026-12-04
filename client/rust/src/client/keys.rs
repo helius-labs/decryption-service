@@ -8,8 +8,8 @@ use spr_decryption_wire::constants::SHA256_LEN;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
 use spr_decryption_wire::protocol::{
     accept_view_grant_window, view_grant_digest, view_grant_message, DecryptItem, DecryptLabel,
-    DecryptedOutputs, KdfMode, Network, ViewGrant, ADDRESS_LEN, ED25519_SIGNATURE_LEN,
-    NULLIFIER_SECRET_LEN, X25519_PUBLIC_KEY_LEN,
+    DecryptedOutputs, Network, ViewGrant, ADDRESS_LEN, ED25519_SIGNATURE_LEN, NULLIFIER_SECRET_LEN,
+    X25519_PUBLIC_KEY_LEN,
 };
 use spr_decryption_wire::trust::NetworkTrust;
 use spr_keypair::ShieldedAddress;
@@ -74,7 +74,6 @@ impl ServiceKeys<'_> {
                 salt: utxo.salt.clone(),
                 slot_index: utxo.slot_index,
                 label: utxo.label,
-                kdf: KdfMode::HkdfSha256Ctr,
             })
             .collect();
         let mut outputs = self.open(&items)?;

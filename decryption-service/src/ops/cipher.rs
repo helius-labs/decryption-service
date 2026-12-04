@@ -1,6 +1,6 @@
 //! Opening SPR UTXO ciphertexts with a viewing key held in the enclave.
 
-use spr_decryption_wire::protocol::{DecryptItem, DecryptLabel, KdfMode};
+use spr_decryption_wire::protocol::{DecryptItem, DecryptLabel};
 use spr_keypair::viewing_key::Salt;
 use spr_keypair::{ViewingKey, X25519Pubkey};
 use zeroize::Zeroizing;
@@ -31,15 +31,15 @@ pub(crate) fn open_ciphertexts(
             .as_slice()
             .try_into()
             .map_err(|_| OperationError::Invalid)?;
-        let plaintext = match (item.kdf, item.label) {
-            (KdfMode::HkdfSha256Ctr, DecryptLabel::Transfer) => {
+        let plaintext = match item.label {
+            DecryptLabel::Transfer => {
                 let slot = u32::try_from(item.slot_index).map_err(|_| OperationError::Invalid)?;
                 viewing.decrypt_utxo(&item.ciphertext, &sender_key, salt, slot)
             }
-            (KdfMode::HkdfSha256Ctr, DecryptLabel::RingDeposit) if item.slot_index == 0 => {
+            DecryptLabel::RingDeposit if item.slot_index == 0 => {
                 viewing.decrypt_ring_deposit(&item.ciphertext, &sender_key, salt)
             }
-            (KdfMode::HkdfSha256Ctr, DecryptLabel::RingDeposit) => {
+            DecryptLabel::RingDeposit => {
                 return Err(OperationError::Invalid);
             }
         }

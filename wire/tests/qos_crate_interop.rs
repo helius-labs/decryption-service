@@ -3,7 +3,7 @@
 use qos_p256::encrypt::P256EncryptPair;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use spr_decryption_wire::constants::{API_VERSION, QOS_ENVELOPE_OVERHEAD};
+use spr_decryption_wire::constants::QOS_ENVELOPE_OVERHEAD;
 use spr_decryption_wire::encoding::{decode_lower_hex, jcs_serialize};
 use spr_decryption_wire::protocol::{encrypted_request_http_len, qos_frame_len, EncryptedRequest};
 use zeroize::Zeroizing;
@@ -49,16 +49,10 @@ fn frame_and_body_sizing_match_envelopes_the_qos_crate_seals() {
             .unwrap();
         assert_eq!(ciphertext.len(), plaintext_len + QOS_ENVELOPE_OVERHEAD);
         assert_eq!(ciphertext.len(), qos_frame_len(plaintext_len));
-        let body = jcs_serialize(&EncryptedRequest {
-            version: API_VERSION,
-            quorum_key_id: "quorum-dev-1".to_owned(),
-            quorum_key_epoch: 7,
-            ciphertext,
-        })
-        .unwrap();
+        let body = jcs_serialize(&EncryptedRequest { ciphertext }).unwrap();
         assert_eq!(
             body.len(),
-            encrypted_request_http_len(plaintext_len, "quorum-dev-1", 7).unwrap()
+            encrypted_request_http_len(plaintext_len).unwrap()
         );
     }
 }

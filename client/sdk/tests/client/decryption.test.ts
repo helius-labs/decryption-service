@@ -46,7 +46,7 @@ function fixture() {
 }
 
 it("asks for an address's keys with the Quorum key from the pin", async () => {
-  const { session, fetch, quorum, trust } = fixture();
+  const { session, fetch, quorum } = fixture();
   const service = decryptionServiceFromSession(session);
   const owner = ownerAddress;
 
@@ -55,15 +55,12 @@ it("asks for an address's keys with the Quorum key from the pin", async () => {
   expect(String(fetch.mock.calls[0]?.[0])).toBe("https://example.invalid/v1/decryption/operations");
   expect(fetch.mock.calls[0]?.[1]).toMatchObject({ method: "POST", redirect: "error" });
   const body = JSON.parse(fetch.mock.calls[0]?.[1]?.body as string) as { ciphertext: string };
-  expect(Object.keys(body).sort()).toEqual(["ciphertext", "quorum_key_epoch", "quorum_key_id", "version"]);
+  expect(Object.keys(body).sort()).toEqual(["ciphertext"]);
   const request = JSON.parse(
     new TextDecoder().decode(qosDecrypt(quorum, decodeLowerHex(body.ciphertext))),
   ) as ServiceRequest;
-  expect(request).toMatchObject({
-    quorum_key_id: trust.quorumKeyId,
-    quorum_key_epoch: trust.quorumKeyEpoch,
-    operation: { type: "PublicKeys", address: owner },
-  });
+  expect(Object.keys(request).sort()).toEqual(["client_response_public_key", "operation", "version"]);
+  expect(request).toMatchObject({ version: 1, operation: { type: "PublicKeys", address: owner } });
 });
 
 it("opens a reply sealed to the request's response key, which no second P-256 key opens", async () => {
@@ -112,7 +109,6 @@ it("checks the serialized request ceiling before asking for a signature or sendi
             slot_index: "0",
             salt: "00".repeat(16),
             label: "Transfer",
-            kdf: "HkdfSha256Ctr",
           },
         ],
       },

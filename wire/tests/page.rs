@@ -8,9 +8,9 @@ use spr_decryption_wire::encoding::jcs_serialize;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
 use spr_decryption_wire::protocol::{
     encrypted_request_http_len, max_inner_len, parse_canonical_service_request, qos_frame_len,
-    AppProof, DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedResponse, KdfMode,
-    OperationKind, OperationProofPayload, ServiceOperation, ServiceRequest, ServiceResult,
-    NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
+    AppProof, DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedResponse, OperationKind,
+    OperationProofPayload, ServiceOperation, ServiceRequest, ServiceResult, NULLIFIER_SECRET_LEN,
+    SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
 };
 use spr_keypair::constants::{BLINDING_LEN, SALT_LEN};
 use spr_keypair::x25519::X25519_PUBKEY_LEN as SPR_X25519_PUBLIC_KEY_LEN;
@@ -26,8 +26,7 @@ const MAX_BASE58_ADDRESS_LEN: usize = 44;
 
 /// Canonical `Decrypt` of [`UTXOS_PER_SIGNATURE`] empty recipient UTXOs.
 ///
-/// Slots use `u64::MAX` (20 decimal digits) so every slot fits. Release and
-/// quorum ids are empty: a real id is shorter than the slack from those slots.
+/// Slots use `u64::MAX` (20 decimal digits) so every slot fits.
 pub fn page_decrypt_request() -> ServiceRequest {
     let item = DecryptItem {
         ciphertext: vec![0; EMPTY_RECIPIENT_CIPHERTEXT_LEN],
@@ -35,13 +34,9 @@ pub fn page_decrypt_request() -> ServiceRequest {
         salt: vec![0; SALT_LEN],
         slot_index: u64::MAX,
         label: DecryptLabel::Transfer,
-        kdf: KdfMode::HkdfSha256Ctr,
     };
     ServiceRequest {
         version: API_VERSION,
-        request_id: [0; 32],
-        quorum_key_id: String::new(),
-        quorum_key_epoch: u64::MAX,
         client_response_public_key: vec![0x04; SEC1_UNCOMPRESSED_LEN],
         operation: ServiceOperation::Decrypt {
             signer: "1".repeat(MAX_BASE58_ADDRESS_LEN),
@@ -66,23 +61,19 @@ pub fn page_inner_json() -> Result<String, TvcError> {
 
 pub fn page_encrypted_request_len() -> Result<usize, TvcError> {
     let inner = page_inner_json()?;
-    encrypted_request_http_len(inner.len(), "", u64::MAX)
+    encrypted_request_http_len(inner.len())
 }
 
 fn page_encrypted_response_len() -> Result<usize, TvcError> {
     let result = jcs_serialize(&page_decrypt_result())?;
     let proof_payload = jcs_serialize(&OperationProofPayload {
         r#type: SERVICE_PROOF_TYPE.to_owned(),
-        version: API_VERSION,
-        request_id: [0; 32],
         request_digest: [0; 32],
         result_digest: [0; 32],
         operation: OperationKind::ServiceDecrypt,
         timestamp_ms: u64::MAX,
     })?;
     let response = EncryptedResponse {
-        version: API_VERSION,
-        request_id: [0; 32],
         encrypted_result: vec![0; qos_frame_len(result.len())],
         tvc_app_proof: AppProof {
             scheme: TVC_APP_PROOF_SCHEME.to_owned(),
@@ -103,7 +94,7 @@ fn an_empty_page_fits_under_the_cap_and_the_reply_is_smaller() {
     let request = page_encrypted_request_len().unwrap();
     let response = page_encrypted_response_len().unwrap();
     let reply = jcs_serialize(&page_decrypt_result()).unwrap();
-    assert_eq!(request, 675_396, "the empty-page measurement moved");
+    assert_eq!(request, 631_041, "the empty-page measurement moved");
     assert!(request < MAX_ENCRYPTED_REQUEST_BYTES as usize);
     assert!(
         response <= request,
@@ -128,7 +119,11 @@ fn utxos_larger_than_the_empty_page_fit_until_the_cap() {
     parse_canonical_service_request(&room).unwrap();
 
     let mut over = page_decrypt_request();
-    over.quorum_key_id = "x".repeat(max_inner_len().unwrap() - page.len() + 1);
+    let ServiceOperation::Decrypt { items, .. } = &mut over.operation else {
+        unreachable!("page request is a Decrypt");
+    };
+    let excess = (max_inner_len().unwrap() - page.len()) / 2 + 1;
+    items[0].ciphertext.extend(std::iter::repeat_n(0, excess));
     let over = jcs_serialize(&over).unwrap();
     assert!(over.len() > max_inner_len().unwrap());
     assert_eq!(
@@ -137,19 +132,16 @@ fn utxos_larger_than_the_empty_page_fit_until_the_cap() {
     );
 }
 
-/// The inner ceiling is the body cap seen through the shortest wrapper, so it never refuses a
-/// request whose HTTP body fits, and the first inner length it refuses cannot fit any body.
+/// The inner ceiling is the body cap seen through the wrapper, so it never refuses a request
+/// whose HTTP body fits, and the first inner length it refuses cannot fit the body.
 #[test]
 fn the_inner_cap_admits_every_request_whose_body_fits() {
     use spr_decryption_wire::constants::MAX_ENCRYPTED_REQUEST_BYTES;
 
     let cap = MAX_ENCRYPTED_REQUEST_BYTES as usize;
-    let request = |quorum_key_id: &str, quorum_key_epoch: u64, inner_len: usize| {
+    let request = |inner_len: usize| {
         let mut request = ServiceRequest {
             version: API_VERSION,
-            request_id: [0; 32],
-            quorum_key_id: quorum_key_id.to_owned(),
-            quorum_key_epoch,
             client_response_public_key: vec![0x04; SEC1_UNCOMPRESSED_LEN],
             operation: ServiceOperation::PublicKeys {
                 address: String::new(),
@@ -164,21 +156,12 @@ fn the_inner_cap_admits_every_request_whose_body_fits() {
         inner
     };
 
-    // The largest inner JSON whose body fits under a short key ID and a small epoch.
-    let wrapper = encrypted_request_http_len(0, "q", 1).unwrap();
-    let fits = (cap - wrapper) / 2;
-    assert!(encrypted_request_http_len(fits, "q", 1).unwrap() <= cap);
-    assert!(encrypted_request_http_len(fits + 1, "q", 1).unwrap() > cap);
-    parse_canonical_service_request(&request("q", 1, fits)).unwrap();
-
-    // One byte past the ceiling overflows the body cap even with the shortest wrapper.
     let ceiling = max_inner_len().unwrap();
-    assert!(fits <= ceiling);
-    assert!(encrypted_request_http_len(ceiling, "", 0).unwrap() <= cap);
-    assert!(encrypted_request_http_len(ceiling + 1, "", 0).unwrap() > cap);
-    parse_canonical_service_request(&request("", 0, ceiling)).unwrap();
+    assert!(encrypted_request_http_len(ceiling).unwrap() <= cap);
+    assert!(encrypted_request_http_len(ceiling + 1).unwrap() > cap);
+    parse_canonical_service_request(&request(ceiling)).unwrap();
     assert_eq!(
-        parse_canonical_service_request(&request("", 0, ceiling + 1))
+        parse_canonical_service_request(&request(ceiling + 1))
             .unwrap_err()
             .code,
         ErrorCode::RequestTooLarge

@@ -8,7 +8,6 @@ export {
   MAX_VIEW_GRANT_MS,
   type DecryptItem,
   type DecryptLabel,
-  type KdfMode,
   type Network,
   type ViewGrant,
 } from "./wire/protocol.js";

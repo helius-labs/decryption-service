@@ -37,9 +37,6 @@ fn an_encrypted_result_must_fit_the_response_ceiling() {
     let pair = P256Pair::generate().unwrap();
     let request = ServiceRequest {
         version: API_VERSION,
-        request_id: [1; 32],
-        quorum_key_id: "quorum".into(),
-        quorum_key_epoch: 1,
         client_response_public_key: Vec::new(),
         operation: ServiceOperation::Decrypt {
             signer: "unused".into(),

@@ -5,16 +5,13 @@ use sha2::{Digest, Sha256};
 use crate::encoding::{encode_lower_hex, jcs_serialize};
 use crate::protocol::{
     accept_view_grant_window, decrypt_message, parse_canonical_service_request,
-    service_request_digest, DecryptItem, DecryptLabel, KdfMode, Network, ServiceOperation,
-    ServiceRequest, MAX_VIEW_GRANT_MS,
+    service_request_digest, DecryptItem, DecryptLabel, Network, ServiceOperation, ServiceRequest,
+    MAX_VIEW_GRANT_MS,
 };
 
 fn request(operation: ServiceOperation) -> ServiceRequest {
     ServiceRequest {
         version: 1,
-        request_id: [1; 32],
-        quorum_key_id: "quorum".to_owned(),
-        quorum_key_epoch: 1,
         client_response_public_key: vec![4; 65],
         operation,
     }
@@ -31,7 +28,6 @@ fn decrypt(signature: [u8; 64], slot_index: u64) -> ServiceOperation {
             salt: vec![0; 16],
             slot_index,
             label: DecryptLabel::Transfer,
-            kdf: KdfMode::HkdfSha256Ctr,
         }],
     }
 }
@@ -73,7 +69,7 @@ fn the_request_digest_covers_everything_but_the_signature() {
     // The TypeScript client checks the same vector.
     assert_eq!(
         encode_lower_hex(&digest),
-        "faf444007002b7bd31641484f9b07ebc4447d7f78e9e6c5a2f8e5f4f5a033225"
+        "1e2ed50c7764cae581de096e4d2a605a8cadf63a2989c07190cb6ec3be235da4"
     );
     assert_eq!(
         digest,
@@ -86,12 +82,6 @@ fn the_request_digest_covers_everything_but_the_signature() {
     let mut other_key = request(decrypt([0; 64], 0));
     other_key.client_response_public_key = vec![5; 65];
     assert_ne!(digest, service_request_digest(&other_key).unwrap());
-    let mut other_quorum = request(decrypt([0; 64], 0));
-    other_quorum.quorum_key_id = "quorum-2".to_owned();
-    assert_ne!(digest, service_request_digest(&other_quorum).unwrap());
-    let mut other_epoch = request(decrypt([0; 64], 0));
-    other_epoch.quorum_key_epoch = 2;
-    assert_ne!(digest, service_request_digest(&other_epoch).unwrap());
     let mut other_version = request(decrypt([0; 64], 0));
     other_version.version = 2;
     assert_ne!(digest, service_request_digest(&other_version).unwrap());
@@ -129,15 +119,21 @@ fn decrypt_items_reject_prerelease_fields() {
 }
 
 #[test]
-fn a_decrypt_item_names_its_kdf() {
+fn a_request_refuses_the_fields_removed_from_the_wire() {
     let request = request(decrypt([0; 64], 0));
-    let mut missing = serde_json::to_value(&request).unwrap();
-    missing["operation"]["items"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("kdf");
-    assert!(parse_canonical_service_request(&missing.to_string()).is_err());
-    let mut unknown = serde_json::to_value(&request).unwrap();
-    unknown["operation"]["items"][0]["kdf"] = serde_json::json!("PoseidonCtr");
-    assert!(parse_canonical_service_request(&unknown.to_string()).is_err());
+    let mut with_kdf = serde_json::to_value(&request).unwrap();
+    with_kdf["operation"]["items"][0]["kdf"] = serde_json::json!("HkdfSha256Ctr");
+    assert!(parse_canonical_service_request(&jcs_serialize(&with_kdf).unwrap()).is_err());
+    for (field, value) in [
+        ("request_id", serde_json::json!("01".repeat(32))),
+        ("quorum_key_id", serde_json::json!("quorum")),
+        ("quorum_key_epoch", serde_json::json!("1")),
+    ] {
+        let mut wire = serde_json::to_value(&request).unwrap();
+        wire[field] = value;
+        assert!(
+            parse_canonical_service_request(&jcs_serialize(&wire).unwrap()).is_err(),
+            "{field}"
+        );
+    }
 }

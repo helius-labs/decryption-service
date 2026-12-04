@@ -7,11 +7,8 @@ pub(crate) mod keys;
 
 use qos_p256::encrypt::P256EncryptPublic;
 use spr_decryption_wire::constants::API_VERSION;
-use spr_decryption_wire::protocol::{
-    DecryptedOutputs, ServiceOperation, ServiceRequest, ServiceResult,
-};
+use spr_decryption_wire::protocol::{DecryptedOutputs, ServiceOperation, ServiceResult};
 
-use crate::enclave::release::Release;
 use crate::enclave::Service;
 use crate::error::OperationError;
 use crate::ops::cipher::open_ciphertexts;
@@ -21,8 +18,8 @@ use crate::ops::envelope::{open_envelope, seal_response};
 /// and returns the JCS-serialized `EncryptedResponse` signed with the replica's
 /// ephemeral P-256 key.
 pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, OperationError> {
-    let (request, request_digest) = open_envelope(&service.release, &service.quorum, body)?;
-    if !targets_release(&request, &service.release) {
+    let (request, request_digest) = open_envelope(&service.quorum, body)?;
+    if request.version != API_VERSION {
         return Err(OperationError::Invalid);
     }
     let response_key = P256EncryptPublic::from_bytes(&request.client_response_public_key)
@@ -74,10 +71,4 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Operatio
         &response_key,
         &result,
     )
-}
-
-fn targets_release(request: &ServiceRequest, release: &Release) -> bool {
-    request.version == API_VERSION
-        && request.quorum_key_id == release.quorum_key_id
-        && request.quorum_key_epoch == release.quorum_key_epoch
 }

@@ -37,8 +37,7 @@ assert.equal(calls.length, 1);
 assert.equal(calls[0].method, "POST");
 assert.equal(calls[0].href, "https://gate.example/v1/decryption/operations");
 const encryptedRequest = JSON.parse(calls[0].body);
-assert.equal(encryptedRequest.version, 1);
-assert.match(encryptedRequest.quorum_key_id, /^[0-9a-f-]{36}$/);
+assert.deepEqual(Object.keys(encryptedRequest), ["ciphertext"]);
 assert.match(encryptedRequest.ciphertext, /^[0-9a-f]+$/);
 assert.ok(encryptedRequest.ciphertext.length > 130);
 

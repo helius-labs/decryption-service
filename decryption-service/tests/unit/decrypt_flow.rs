@@ -54,12 +54,9 @@ fn service() -> Service {
     service_with_quorum_seed(1)
 }
 
-fn request(service: &Service, operation: ServiceOperation) -> ServiceRequest {
+fn request(_service: &Service, operation: ServiceOperation) -> ServiceRequest {
     ServiceRequest {
         version: API_VERSION,
-        request_id: [0x77; 32],
-        quorum_key_id: service.release.quorum_key_id.clone(),
-        quorum_key_epoch: service.release.quorum_key_epoch,
         client_response_public_key: response_public_key_bytes(&RESPONSE_SECRET),
         operation,
     }
@@ -77,7 +74,6 @@ fn open(service: &Service, request: &ServiceRequest, response: &str) -> ServiceR
         &RESPONSE_SECRET,
     );
     assert_eq!(payload.r#type, SERVICE_PROOF_TYPE);
-    assert_eq!(payload.request_id, request.request_id);
     assert_eq!(
         payload.request_digest,
         service_request_digest(request).unwrap()
@@ -182,7 +178,6 @@ fn transfer_output(viewing_public_key: [u8; 33], plaintext: &[u8], slot: u32) ->
         salt: salt.to_vec(),
         slot_index: slot.into(),
         label: DecryptLabel::Transfer,
-        kdf: spr_decryption_wire::protocol::KdfMode::HkdfSha256Ctr,
     }
 }
 

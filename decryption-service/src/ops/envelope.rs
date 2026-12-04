@@ -3,7 +3,7 @@
 use qos_p256::encrypt::P256EncryptPublic;
 use qos_p256::P256Pair;
 use spr_decryption_wire::constants::{
-    API_VERSION, MAX_ENCRYPTED_RESPONSE_BYTES, SHA256_LEN, TVC_APP_PROOF_SCHEME,
+    MAX_ENCRYPTED_RESPONSE_BYTES, SHA256_LEN, TVC_APP_PROOF_SCHEME,
 };
 use spr_decryption_wire::crypto::{normalize_p256_low_s, result_digest};
 use spr_decryption_wire::encoding::parse_strict_struct;
@@ -14,25 +14,17 @@ use spr_decryption_wire::protocol::{
 };
 use zeroize::Zeroizing;
 
-use crate::enclave::release::Release;
 use crate::error::OperationError;
 
 /// Opens a request's QOS envelope, verifies its plaintext is RFC 8785 canonical JSON,
 /// and returns the inner [`ServiceRequest`] alongside its canonical request digest.
 pub(crate) fn open_envelope(
-    release: &Release,
     quorum: &P256Pair,
     body: &[u8],
 ) -> Result<(ServiceRequest, [u8; SHA256_LEN]), OperationError> {
     let body = std::str::from_utf8(body).map_err(|_| OperationError::Invalid)?;
     let encrypted: EncryptedRequest =
         parse_strict_struct(body).map_err(|_| OperationError::Invalid)?;
-    if encrypted.version != API_VERSION
-        || encrypted.quorum_key_id != release.quorum_key_id
-        || encrypted.quorum_key_epoch != release.quorum_key_epoch
-    {
-        return Err(OperationError::Invalid);
-    }
     let plaintext = Zeroizing::new(
         quorum
             .decrypt(&encrypted.ciphertext)
@@ -74,8 +66,6 @@ pub(crate) fn seal_response(
 
     let proof_payload_struct = OperationProofPayload {
         r#type: SERVICE_PROOF_TYPE.to_owned(),
-        version: API_VERSION,
-        request_id: request.request_id,
         request_digest,
         result_digest: result_digest(&encrypted_result),
         operation: request.operation.kind(),
@@ -89,8 +79,6 @@ pub(crate) fn seal_response(
     let signature = sign_ephemeral_low_s(ephemeral, proof_payload.as_bytes())?;
 
     let response = EncryptedResponse {
-        version: API_VERSION,
-        request_id: request.request_id,
         encrypted_result,
         tvc_app_proof: AppProof {
             scheme: TVC_APP_PROOF_SCHEME.to_owned(),

@@ -30,7 +30,6 @@ function decryptItem(request: DecryptRequest): DecryptItem {
     salt: encodeLowerHex(request.salt),
     slot_index: String(request.slotIndex),
     label: request.label === "transfer" ? "Transfer" : "RingDeposit",
-    kdf: "HkdfSha256Ctr",
   };
 }
 

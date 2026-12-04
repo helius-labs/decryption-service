@@ -28,7 +28,7 @@ use spr_decryption_wire::error::ErrorCode;
 use spr_decryption_wire::protocol::{
     parse_canonical_service_request, service_request_digest, view_grant_digest, view_grant_message,
     AppProof, DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedRequest, EncryptedResponse,
-    KdfMode, Network, OperationKind, ServiceOperation, ServiceResult, ViewGrant, MAX_VIEW_GRANT_MS,
+    Network, OperationKind, ServiceOperation, ServiceResult, ViewGrant, MAX_VIEW_GRANT_MS,
     NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
 };
 use spr_keypair::x25519::X25519Pubkey;
@@ -214,8 +214,8 @@ fn high_s_signature(low_s: &[u8; 64]) -> Vec<u8> {
 pub(super) enum ReplyMutation {
     None,
     ProofType,
-    ProofVersion,
-    ProofRequestId,
+    ProofRemovedVersion,
+    ProofRemovedRequestId,
     ProofRequestDigest,
     ProofResultDigest,
     ProofOperation,
@@ -226,8 +226,6 @@ pub(super) enum ReplyMutation {
     ProofWrongScheme,
     ProofBadSignature,
     ProofHighSSignature,
-    ResponseWrongVersion,
-    ResponseWrongRequestId,
     ResponseOversizedEncryptedResult,
     ResponseTamperedCiphertext,
     EnvelopeWrongReceiver,
@@ -312,9 +310,9 @@ impl StubServer {
         let sig =
             sign_p256_message(&self.replica_signing_secret, proof_payload.as_bytes()).unwrap();
         let signature = match self.mutation {
-            ReplyMutation::ProofBadSignature
-            | ReplyMutation::ResponseWrongRequestId
-            | ReplyMutation::ResponseOversizedEncryptedResult => vec![0u8; 64],
+            ReplyMutation::ProofBadSignature | ReplyMutation::ResponseOversizedEncryptedResult => {
+                vec![0u8; 64]
+            }
             ReplyMutation::ProofHighSSignature => high_s_signature(&sig),
             _ => sig.to_vec(),
         };
@@ -377,8 +375,6 @@ impl StubServer {
 
         let mut payload: Value = json!({
             "type": SERVICE_PROOF_TYPE,
-            "version": API_VERSION,
-            "request_id": encode_lower_hex(&req.request_id),
             "request_digest": encode_lower_hex(&req_digest),
             "result_digest": encode_lower_hex(&signed_result_digest),
             "operation": match req.operation.kind() {
@@ -389,8 +385,8 @@ impl StubServer {
         });
         match self.mutation {
             ReplyMutation::ProofType => payload["type"] = json!("wrong"),
-            ReplyMutation::ProofVersion => payload["version"] = json!(API_VERSION + 1),
-            ReplyMutation::ProofRequestId => payload["request_id"] = json!("00".repeat(32)),
+            ReplyMutation::ProofRemovedVersion => payload["version"] = json!(API_VERSION),
+            ReplyMutation::ProofRemovedRequestId => payload["request_id"] = json!("00".repeat(32)),
             ReplyMutation::ProofRequestDigest => payload["request_digest"] = json!("00".repeat(32)),
             ReplyMutation::ProofResultDigest => payload["result_digest"] = json!("00".repeat(32)),
             ReplyMutation::ProofOperation => payload["operation"] = json!("ServiceDecrypt"),
@@ -406,11 +402,7 @@ impl StubServer {
         let proof_payload = canonicalize_json_value(&payload).unwrap();
         let proof = self.sign_proof(&proof_payload);
 
-        let mut response_version = API_VERSION;
-        let mut response_request_id = req.request_id;
         match self.mutation {
-            ReplyMutation::ResponseWrongVersion => response_version = API_VERSION + 1,
-            ReplyMutation::ResponseWrongRequestId => response_request_id = [0u8; 32],
             ReplyMutation::ResponseOversizedEncryptedResult => {
                 encrypted_result = vec![0u8; MAX_ENCRYPTED_RESPONSE_BYTES as usize + 1];
             }
@@ -419,8 +411,6 @@ impl StubServer {
         }
 
         let response = EncryptedResponse {
-            version: response_version,
-            request_id: response_request_id,
             encrypted_result,
             tvc_app_proof: proof,
         };
@@ -472,10 +462,13 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
 
     let protocol_cases = [
         (ReplyMutation::ProofType, ErrorCode::ReplyBindingMismatch),
-        (ReplyMutation::ProofVersion, ErrorCode::ReplyBindingMismatch),
         (
-            ReplyMutation::ProofRequestId,
-            ErrorCode::ReplyBindingMismatch,
+            ReplyMutation::ProofRemovedVersion,
+            ErrorCode::UnknownJsonField,
+        ),
+        (
+            ReplyMutation::ProofRemovedRequestId,
+            ErrorCode::UnknownJsonField,
         ),
         (
             ReplyMutation::ProofRequestDigest,
@@ -515,10 +508,6 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
             ErrorCode::HighSSignature,
         ),
         (
-            ReplyMutation::ResponseWrongVersion,
-            ErrorCode::ReplyBindingMismatch,
-        ),
-        (
             ReplyMutation::ResponseTamperedCiphertext,
             ErrorCode::ReplyBindingMismatch,
         ),
@@ -539,18 +528,8 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
         assert_eq!(code(err), expected);
     }
 
-    // Wrong response request_id and oversized encrypted_result carry a bad App Proof signature
-    // too, proving they are rejected before signature/Boot Proof verification.
-    let wrong_id = StubServer::new(ReplyMutation::ResponseWrongRequestId);
-    let wrong_id_session = wrong_id.session();
-    assert_eq!(
-        code(
-            fetch_address(wrong_id.client(&wrong_id_session), &owner)
-                .expect_err("wrong request_id")
-        ),
-        ErrorCode::ReplyBindingMismatch
-    );
-
+    // An oversized encrypted_result carries a bad App Proof signature too, proving it is
+    // rejected before signature and Boot Proof verification.
     let oversized = StubServer::new(ReplyMutation::ResponseOversizedEncryptedResult);
     let oversized_session = oversized.session();
     assert!(matches!(
@@ -761,7 +740,6 @@ fn utxo_item() -> DecryptItem {
         salt: vec![3; 16],
         slot_index: 0,
         label: DecryptLabel::Transfer,
-        kdf: KdfMode::HkdfSha256Ctr,
     }
 }
 

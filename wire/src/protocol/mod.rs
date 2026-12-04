@@ -95,22 +95,6 @@ impl DecryptLabel {
     }
 }
 
-/// Key schedule for one recipient ciphertext. The ciphertext bytes do not carry it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum KdfMode {
-    /// HKDF-SHA256 and AES-256-CTR. This schedule is outside the proof.
-    HkdfSha256Ctr,
-}
-
-impl KdfMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::HkdfSha256Ctr => "HkdfSha256Ctr",
-        }
-    }
-}
-
 /// One ciphertext to open with a viewing key the enclave holds. The client decodes the output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,16 +110,11 @@ pub struct DecryptItem {
     #[serde(with = "decimal_u64")]
     pub slot_index: u64,
     pub label: DecryptLabel,
-    pub kdf: KdfMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncryptedRequest {
-    pub version: u8,
-    pub quorum_key_id: String,
-    #[serde(with = "decimal_u64")]
-    pub quorum_key_epoch: u64,
     #[serde(with = "hex")]
     pub ciphertext: Vec<u8>,
 }
@@ -154,9 +133,6 @@ pub struct AppProof {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncryptedResponse {
-    pub version: u8,
-    #[serde(with = "hex")]
-    pub request_id: [u8; SHA256_LEN],
     #[serde(with = "hex")]
     pub encrypted_result: Vec<u8>,
     pub tvc_app_proof: AppProof,
@@ -166,9 +142,6 @@ pub struct EncryptedResponse {
 #[serde(deny_unknown_fields)]
 pub struct OperationProofPayload {
     pub r#type: String,
-    pub version: u8,
-    #[serde(with = "hex")]
-    pub request_id: [u8; SHA256_LEN],
     #[serde(with = "hex")]
     pub request_digest: [u8; SHA256_LEN],
     #[serde(with = "hex")]
@@ -184,11 +157,6 @@ pub struct OperationProofPayload {
 #[serde(deny_unknown_fields)]
 pub struct ServiceRequest {
     pub version: u8,
-    #[serde(with = "hex")]
-    pub request_id: [u8; SHA256_LEN],
-    pub quorum_key_id: String,
-    #[serde(with = "decimal_u64")]
-    pub quorum_key_epoch: u64,
     #[serde(with = "hex")]
     pub client_response_public_key: Vec<u8>,
     pub operation: ServiceOperation,

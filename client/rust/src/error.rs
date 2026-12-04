@@ -25,7 +25,6 @@ pub enum ClientError {
         retry_after_secs: Option<u64>,
     },
     ResponseTooLarge,
-    Entropy,
     /// The response key could not open the ciphertext.
     InvalidEnvelope,
     /// The HTTPS origin or API key cannot be used.
@@ -41,7 +40,6 @@ impl Display for ClientError {
             Self::Rejected => f.write_str("OperationRejected"),
             Self::RateLimited { .. } => f.write_str("OperationRateLimited"),
             Self::ResponseTooLarge => f.write_str("ResponseTooLarge"),
-            Self::Entropy => f.write_str("Entropy"),
             Self::InvalidEnvelope => f.write_str("InvalidEncryptedEnvelope"),
             Self::InvalidServiceConfig => f.write_str("InvalidServiceConfig"),
         }

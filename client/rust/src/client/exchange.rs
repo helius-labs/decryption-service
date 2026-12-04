@@ -85,12 +85,7 @@ pub(super) fn decrypt_items_with(
     }
 }
 
-fn seal_request(
-    inner: &[u8],
-    quorum_key_id: &str,
-    quorum_key_epoch: u64,
-    quorum_public_key: &[u8],
-) -> Result<String, ClientError> {
+fn seal_request(inner: &[u8], quorum_public_key: &[u8]) -> Result<String, ClientError> {
     if quorum_public_key.len() != QOS_P256_PUBLIC_LEN {
         return Err(TvcError::new(ErrorCode::InvalidPublicKey).into());
     }
@@ -99,13 +94,8 @@ fn seal_request(
     let ciphertext = quorum
         .encrypt(inner)
         .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
-    let encrypted = EncryptedRequest {
-        version: API_VERSION,
-        quorum_key_id: quorum_key_id.to_owned(),
-        quorum_key_epoch,
-        ciphertext,
-    };
-    let mut out = Vec::with_capacity(encrypted.ciphertext.len() * 2 + quorum_key_id.len() + 96);
+    let encrypted = EncryptedRequest { ciphertext };
+    let mut out = Vec::with_capacity(encrypted.ciphertext.len() * 2 + 32);
     write_encrypted_request_jcs(&mut out, &encrypted)?;
     String::from_utf8(out).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson).into())
 }
@@ -126,7 +116,6 @@ fn bind_operation_proof(
     proof: &AppProof,
     request_digest: &[u8; SHA256_LEN],
     encrypted_result: &[u8],
-    request_id: &[u8; SHA256_LEN],
     operation: OperationKind,
 ) -> Result<(), ClientError> {
     let payload = parse_canonical_operation_proof_payload(&proof.proof_payload).map_err(|err| {
@@ -137,8 +126,6 @@ fn bind_operation_proof(
         }
     })?;
     if payload.r#type != SERVICE_PROOF_TYPE
-        || payload.version != API_VERSION
-        || payload.request_id != *request_id
         || payload.request_digest != *request_digest
         || payload.result_digest != result_digest(encrypted_result)
         || payload.operation != operation
@@ -196,22 +183,18 @@ pub(crate) fn exchange(
 ) -> Result<(ServiceResult, [u8; SHA256_LEN]), ClientError> {
     let trust = client.session.trust();
     let op_kind = operation.kind();
+    // A fresh response key for every request: it is what makes `request_digest` unique.
     let (pair, public) = response_keypair();
-    let request_id = random_32()?;
 
     let signature_bytes;
     let mut request = ServiceRequestRef {
         version: API_VERSION,
-        request_id: &request_id,
-        quorum_key_id: &trust.quorum_key_id,
-        quorum_key_epoch: trust.quorum_key_epoch,
         client_response_public_key: &public,
         operation,
     };
     // The digest covers the request without its signature, which is still unset here.
     let (digest, inner_len) = service_request_ref_digest_and_signed_len(&request)?;
-    let http_len =
-        encrypted_request_http_len(inner_len, &trust.quorum_key_id, trust.quorum_key_epoch)?;
+    let http_len = encrypted_request_http_len(inner_len)?;
     if http_len as u64 > MAX_ENCRYPTED_REQUEST_BYTES {
         return Err(TvcError::new(ErrorCode::RequestTooLarge).into());
     }
@@ -229,12 +212,7 @@ pub(crate) fn exchange(
 
     let mut inner = Vec::with_capacity(inner_len);
     write_service_request_ref_jcs(&mut inner, &request)?;
-    let wire = seal_request(
-        &inner,
-        &trust.quorum_key_id,
-        trust.quorum_key_epoch,
-        &trust.quorum_public_key,
-    )?;
+    let wire = seal_request(&inner, &trust.quorum_public_key)?;
     if wire.len() as u64 > MAX_ENCRYPTED_REQUEST_BYTES {
         return Err(TvcError::new(ErrorCode::RequestTooLarge).into());
     }
@@ -248,9 +226,6 @@ pub(crate) fn exchange(
         None => client.transport.post(&url, &wire, RESPONSE_HTTP_LIMIT)?,
     };
     let (response, boot) = parse_operation_answer(&body)?;
-    if response.version != API_VERSION || response.request_id != request_id {
-        return Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into());
-    }
     if response.encrypted_result.len() as u64 > MAX_ENCRYPTED_RESPONSE_BYTES {
         return Err(ClientError::ResponseTooLarge);
     }
@@ -261,15 +236,8 @@ pub(crate) fn exchange(
         &response.tvc_app_proof,
         &digest,
         &response.encrypted_result,
-        &request_id,
         op_kind,
     )?;
     let result = open_service_result(&pair, &response.encrypted_result)?;
     Ok((result, verified.manifest_hash))
-}
-
-fn random_32() -> Result<[u8; SHA256_LEN], ClientError> {
-    let mut bytes = [0u8; SHA256_LEN];
-    getrandom::getrandom(&mut bytes).map_err(|_| ClientError::Entropy)?;
-    Ok(bytes)
 }

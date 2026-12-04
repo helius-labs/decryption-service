@@ -1,7 +1,6 @@
 //! Canonical JSON writers and parsers, body sizing, digests, and off-chain messages.
 
 use std::io::Write;
-use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
@@ -11,14 +10,15 @@ use super::{
     DECRYPT_LABEL, ED25519_SIGNATURE_LEN, MAX_VIEW_GRANT_MS, SERVICE_REQUEST_DIGEST_DOMAIN,
     VIEW_GRANT_DIGEST_DOMAIN, VIEW_GRANT_LABEL,
 };
-use crate::constants::{
-    API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, QOS_ENVELOPE_OVERHEAD, SHA256_LEN,
-};
+use crate::constants::{MAX_ENCRYPTED_REQUEST_BYTES, QOS_ENVELOPE_OVERHEAD, SHA256_LEN};
 use crate::encoding::{
     encode_lower_hex, parse_strict_struct, write_decimal_u64_to, write_json_str_to,
     write_lower_hex_to, HashWriter, MatchWriter,
 };
 use crate::error::{ErrorCode, TvcError};
+
+/// Bytes of `{"ciphertext":""}`, the canonical `EncryptedRequest` around its hex ciphertext.
+const ENCRYPTED_REQUEST_WRAPPER_LEN: usize = br#"{"ciphertext":""}"#.len();
 
 /// Bytes of a QOS frame around `plaintext_len` bytes.
 pub fn qos_frame_len(plaintext_len: usize) -> usize {
@@ -26,41 +26,20 @@ pub fn qos_frame_len(plaintext_len: usize) -> usize {
 }
 
 /// HTTP body of an `EncryptedRequest` whose ciphertext is a QOS frame of `inner_len`.
-pub fn encrypted_request_http_len(
-    inner_len: usize,
-    quorum_key_id: &str,
-    quorum_key_epoch: u64,
-) -> Result<usize, TvcError> {
-    let empty = EncryptedRequest {
-        version: API_VERSION,
-        quorum_key_id: quorum_key_id.to_owned(),
-        quorum_key_epoch,
-        ciphertext: Vec::new(),
-    };
-    let mut wrapper_buf = Vec::with_capacity(96 + quorum_key_id.len());
-    write_encrypted_request_jcs(&mut wrapper_buf, &empty)?;
-    let wrapper = wrapper_buf.len();
+pub fn encrypted_request_http_len(inner_len: usize) -> Result<usize, TvcError> {
     let hex_len = qos_frame_len(inner_len)
         .checked_mul(2)
         .ok_or_else(|| TvcError::new(ErrorCode::RequestTooLarge))?;
-    wrapper
+    ENCRYPTED_REQUEST_WRAPPER_LEN
         .checked_add(hex_len)
         .ok_or_else(|| TvcError::new(ErrorCode::RequestTooLarge))
 }
 
 /// Largest canonical inner JSON whose encrypted HTTP body can fit in the cap.
-///
-/// Uses the shortest possible wrapper, so it never rejects a request whose body fits; the
-/// HTTP body limit is the exact bound.
 pub fn max_inner_len() -> Result<usize, TvcError> {
-    static LEN: OnceLock<usize> = OnceLock::new();
-    if let Some(len) = LEN.get() {
-        return Ok(*len);
-    }
-    let wrapper = encrypted_request_http_len(0, "", 0)?;
-    let cap = usize::try_from(MAX_ENCRYPTED_REQUEST_BYTES).expect("the body cap fits in usize");
-    let len = cap.saturating_sub(wrapper) / 2;
-    Ok(*LEN.get_or_init(|| len))
+    let cap = usize::try_from(MAX_ENCRYPTED_REQUEST_BYTES)
+        .map_err(|_| TvcError::new(ErrorCode::RequestTooLarge))?;
+    Ok(cap.saturating_sub(encrypted_request_http_len(0)?) / 2)
 }
 
 #[inline]
@@ -74,8 +53,6 @@ fn write_decrypt_item_jcs(out: &mut impl Write, item: &DecryptItem) -> Result<()
     write_lower_hex_to(out, &item.ciphertext)?;
     write_raw(out, br#"","ephemeral_viewing_public_key":""#)?;
     write_lower_hex_to(out, &item.ephemeral_viewing_public_key)?;
-    write_raw(out, br#"","kdf":""#)?;
-    write_raw(out, item.kdf.as_str().as_bytes())?;
     write_raw(out, br#"","label":""#)?;
     write_raw(out, item.label.as_str().as_bytes())?;
     write_raw(out, br#"","salt":""#)?;
@@ -139,9 +116,6 @@ impl ServiceOperationRef<'_> {
 /// Borrowed view of a [`ServiceRequest`] for JCS streaming and hashing.
 pub struct ServiceRequestRef<'a> {
     pub version: u8,
-    pub request_id: &'a [u8; SHA256_LEN],
-    pub quorum_key_id: &'a str,
-    pub quorum_key_epoch: u64,
     pub client_response_public_key: &'a [u8],
     pub operation: ServiceOperationRef<'a>,
 }
@@ -179,9 +153,6 @@ pub fn service_request_ref_digest_and_signed_len(
 
     let unsigned = ServiceRequestRef {
         version: request.version,
-        request_id: request.request_id,
-        quorum_key_id: request.quorum_key_id,
-        quorum_key_epoch: request.quorum_key_epoch,
         client_response_public_key: request.client_response_public_key,
         operation: match request.operation {
             ServiceOperationRef::PublicKeys { address } => {
@@ -228,9 +199,6 @@ fn borrow_service_request(
 ) -> ServiceRequestRef<'_> {
     ServiceRequestRef {
         version: request.version,
-        request_id: &request.request_id,
-        quorum_key_id: &request.quorum_key_id,
-        quorum_key_epoch: request.quorum_key_epoch,
         client_response_public_key: &request.client_response_public_key,
         operation: match &request.operation {
             ServiceOperation::PublicKeys { address } => ServiceOperationRef::PublicKeys { address },
@@ -294,13 +262,7 @@ fn write_service_request_ref_jcs_impl<W: Write>(
             write_raw(out, br#","type":"Decrypt""#)?;
         }
     }
-    write_raw(out, br#"},"quorum_key_epoch":""#)?;
-    write_decimal_u64_to(out, request.quorum_key_epoch)?;
-    write_raw(out, br#"","quorum_key_id":"#)?;
-    write_json_str_to(out, request.quorum_key_id)?;
-    write_raw(out, br#","request_id":""#)?;
-    write_lower_hex_to(out, request.request_id)?;
-    write_raw(out, br#"","version":"#)?;
+    write_raw(out, br#"},"version":"#)?;
     write_decimal_u64_to(out, u64::from(request.version))?;
     write_raw(out, b"}")
 }
@@ -313,13 +275,7 @@ pub fn write_encrypted_request_jcs(
 ) -> Result<(), TvcError> {
     write_raw(out, br#"{"ciphertext":""#)?;
     write_lower_hex_to(out, &request.ciphertext)?;
-    write_raw(out, br#"","quorum_key_epoch":""#)?;
-    write_decimal_u64_to(out, request.quorum_key_epoch)?;
-    write_raw(out, br#"","quorum_key_id":"#)?;
-    write_json_str_to(out, &request.quorum_key_id)?;
-    write_raw(out, br#","version":"#)?;
-    write_decimal_u64_to(out, u64::from(request.version))?;
-    write_raw(out, b"}")
+    write_raw(out, br#""}"#)
 }
 
 /// Streams an [`EncryptedResponse`] in exact RFC 8785 canonical JSON without intermediate
@@ -330,8 +286,6 @@ pub fn write_encrypted_response_jcs(
 ) -> Result<(), TvcError> {
     write_raw(out, br#"{"encrypted_result":""#)?;
     write_lower_hex_to(out, &response.encrypted_result)?;
-    write_raw(out, br#"","request_id":""#)?;
-    write_lower_hex_to(out, &response.request_id)?;
     write_raw(out, br#"","tvc_app_proof":{"proof_payload":"#)?;
     write_json_str_to(out, &response.tvc_app_proof.proof_payload)?;
     write_raw(out, br#","public_key":""#)?;
@@ -340,9 +294,7 @@ pub fn write_encrypted_response_jcs(
     write_json_str_to(out, &response.tvc_app_proof.scheme)?;
     write_raw(out, br#","signature":""#)?;
     write_lower_hex_to(out, &response.tvc_app_proof.signature)?;
-    write_raw(out, br#""},"version":"#)?;
-    write_decimal_u64_to(out, u64::from(response.version))?;
-    write_raw(out, b"}")
+    write_raw(out, br#""}}"#)
 }
 
 /// Streams an [`OperationProofPayload`] in exact RFC 8785 canonical JSON without
@@ -355,16 +307,12 @@ pub fn write_operation_proof_payload_jcs(
     write_raw(out, payload.operation.as_str().as_bytes())?;
     write_raw(out, br#"","request_digest":""#)?;
     write_lower_hex_to(out, &payload.request_digest)?;
-    write_raw(out, br#"","request_id":""#)?;
-    write_lower_hex_to(out, &payload.request_id)?;
     write_raw(out, br#"","result_digest":""#)?;
     write_lower_hex_to(out, &payload.result_digest)?;
     write_raw(out, br#"","timestampMs":""#)?;
     write_decimal_u64_to(out, payload.timestamp_ms)?;
     write_raw(out, br#"","type":"#)?;
     write_json_str_to(out, &payload.r#type)?;
-    write_raw(out, br#","version":"#)?;
-    write_decimal_u64_to(out, u64::from(payload.version))?;
     write_raw(out, b"}")
 }
 

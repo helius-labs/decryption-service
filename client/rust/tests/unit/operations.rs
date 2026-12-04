@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use spr_decryption_wire::constants::{API_VERSION, TVC_APP_PROOF_SCHEME};
+use spr_decryption_wire::constants::TVC_APP_PROOF_SCHEME;
 use spr_decryption_wire::encoding::jcs_serialize;
 use spr_decryption_wire::error::ErrorCode;
 use spr_decryption_wire::protocol::MAX_VIEW_GRANT_MS;
@@ -46,8 +46,6 @@ fn gate() -> (Gate, Rc<RefCell<Vec<String>>>) {
 fn answer(boot_proof: serde_json::Value) -> Vec<u8> {
     let body = serde_json::json!({
         "response": {
-            "version": API_VERSION,
-            "request_id": "00".repeat(32),
             "encrypted_result": "00",
             "tvc_app_proof": {
                 "scheme": TVC_APP_PROOF_SCHEME,
