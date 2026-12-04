@@ -257,6 +257,42 @@ fn tvc_profile_loader_reads_the_active_org_and_ignores_nested_operator_ids() {
 }
 
 #[test]
+fn replicas_are_optional_bounded_per_network_and_sent_only_when_set() {
+    let base: serde_json::Value =
+        serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap();
+    let with = |replicas: Option<u32>| -> ReleaseConfig {
+        let mut value = base.clone();
+        let app = value["networks"]["devnet"].as_object_mut().unwrap();
+        match replicas {
+            Some(replicas) => app.insert("replicas".into(), replicas.into()),
+            None => app.remove("replicas"),
+        };
+        value["networks"]["mainnet"] = value["networks"]["devnet"].clone();
+        serde_json::from_value(value).unwrap()
+    };
+    let accepted = |network, replicas| network_config(&with(replicas), network).is_ok();
+    assert!(accepted(Network::Devnet, None));
+    assert!(accepted(Network::Devnet, Some(1)));
+    assert!(!accepted(Network::Devnet, Some(0)));
+    assert!(accepted(Network::Mainnet, None));
+    assert!(accepted(Network::Mainnet, Some(2)));
+    assert!(!accepted(Network::Mainnet, Some(1)));
+
+    let descriptor = |replicas| {
+        let config = with(replicas);
+        let context = crate::config::ReleaseContext {
+            network: Network::Devnet,
+            config: &config,
+            app: &config.networks.devnet,
+        };
+        serde_json::to_value(context.deployment_descriptor("image", "release", "digest")).unwrap()
+    };
+    assert_eq!(descriptor(Some(1))["replicas"], 1);
+    // Absent, so Turnkey applies its default.
+    assert!(descriptor(None).get("replicas").is_none());
+}
+
+#[test]
 fn hosted_operator_config_validates_thresholds_and_resolves_selectors() {
     let load = || -> ReleaseConfig {
         serde_json::from_str(include_str!("../../decryption-service/deploy/release.json")).unwrap()

@@ -44,7 +44,7 @@ See [Release tracks](spec.md#release-tracks) for which changes need an SDK relea
 1. Create `N` hosted operators (2-of-3 recommended): `tvc operator create --kind hosted --name decryption-service-<network>-operator-<i> --wallet-name decryption-service-<network>-operator-<i>`. On mainnet, attach separate Turnkey organization consensus policies to each operator wallet.
 2. Create the hosted threshold Quorum key: `tvc keys create-quorum-key --threshold 2 --operator-ids <op1>,<op2>,<op3>`.
 3. Wire those `existingOperatorIds` into `manifestSetParams` and `shareSetParams` (`threshold: 2`, `enableEgress: false`, `dangerousEnableDebugModeDeployments: false`) in `decryption-service/deploy/<network>/decryption-service-<network>.app.json`, and run `tvc app create --config-file ...`.
-4. Record `appId`, `endpoint`, `securityDomainId`, `quorumThreshold`, and `hostedOperators` in `decryption-service/deploy/release.json`.
+4. Record `appId`, `endpoint`, `securityDomainId`, `quorumThreshold`, and `hostedOperators` in `decryption-service/deploy/release.json`. Optionally set `replicas`, the number of enclave replicas a deployment requests: devnet runs 1, mainnet needs at least 2, and Turnkey's default applies when it is absent. The count is fixed per deployment, so changing it means deploying again.
 5. After the first deployment is approved and live, run `cargo xtask trust <network> --deploy-id <id>` to write `wire/trust/<network>.json`, and release the SDKs. The command requires the deployment to be `READY` and its manifest set to match `release.json` (threshold `quorumThreshold`, aliases the `hostedOperators` names). `mainnet.json` is `null` until then, so mainnet clients fail closed with `TrustNotPinned`.
 
 ### Invariants enforced by the release commands

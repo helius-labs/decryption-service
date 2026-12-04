@@ -7,6 +7,7 @@
       "endpoint": "https://app-c138b8e2-fc69-4f58-901e-bbed3ac17463.app.turnkey.cloud",
       "securityDomainId": "25764d8705d75005fb294eb3a5c85c20f73fb9af5eebda1b17e21f2e284c41cf",
       "quorumThreshold": 2,
+      "replicas": 1,
       "hostedOperators": [
         {
           "name": "decryption-service-devnet-operator-1",

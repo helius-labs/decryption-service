@@ -46,6 +46,8 @@ pub(crate) struct NetworkConfig {
     pub(crate) security_domain_id: [u8; SHA256_LEN],
     pub(crate) quorum_threshold: u32,
     pub(crate) hosted_operators: Vec<HostedOperator>,
+    /// Enclave replicas to request for a deployment. Turnkey's default applies when absent.
+    pub(crate) replicas: Option<u32>,
 }
 
 impl NetworkConfig {
@@ -145,6 +147,15 @@ pub(crate) fn network_config(config: &ReleaseConfig, network: Network) -> Result
     ensure!(
         !app.app_id.is_empty() && !app.endpoint.is_empty(),
         "incomplete {network} app config"
+    );
+    // One replica is an outage whenever it restarts, which only devnet can afford.
+    let min_replicas = match network {
+        Network::Mainnet => 2,
+        Network::Devnet => 1,
+    };
+    ensure!(
+        app.replicas.is_none_or(|replicas| replicas >= min_replicas),
+        "{network} replicas must be at least {min_replicas}"
     );
     let min_threshold = match network {
         Network::Mainnet => u32::from(MIN_MAINNET_THRESHOLD),

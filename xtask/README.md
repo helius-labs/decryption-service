@@ -11,7 +11,8 @@ recovery are in [docs/deployment.md](../docs/deployment.md).
 - Docker, to measure `/tvc_app` and for `--reproduce`.
 - `gh`, to verify SLSA provenance on mainnet.
 
-Apps, endpoints, hosted operators, and `quorumThreshold` come from
+Apps, endpoints, hosted operators, `quorumThreshold`, and the optional
+`replicas` count come from
 [release.json](../decryption-service/deploy/release.json). `--operator-id`
 takes an operator UUID or its `name` from that file. No command writes release
 files to git.

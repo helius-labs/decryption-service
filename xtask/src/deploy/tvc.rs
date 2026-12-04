@@ -29,6 +29,8 @@ pub(crate) struct Descriptor {
     pub(crate) health_check_type: String,
     pub(crate) health_check_port: u16,
     pub(crate) public_ingress_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replicas: Option<u32>,
 }
 
 impl ReleaseContext<'_> {
@@ -49,6 +51,7 @@ impl ReleaseContext<'_> {
             health_check_type: "TVC_HEALTH_CHECK_TYPE_HTTP".into(),
             health_check_port: QOS_INGRESS_PORT,
             public_ingress_port: QOS_INGRESS_PORT,
+            replicas: self.app.replicas,
         }
     }
 }
