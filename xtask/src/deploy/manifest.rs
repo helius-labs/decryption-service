@@ -1,5 +1,4 @@
 use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use qos_core::protocol::services::boot::manifest::{canonical_json_hash, ManifestV2};
 use qos_p256::P256Public;
 use serde::Deserialize;
@@ -7,35 +6,16 @@ use spr_decryption_wire::constants::MIN_MAINNET_THRESHOLD;
 use spr_decryption_wire::encoding::encode_lower_hex;
 use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::{ManifestSet, ManifestSetMember};
+use turnkey_client::generated::external::data::v1::TvcDeployment;
 
 use super::tvc::{expected_pivot_args, Descriptor};
 use crate::config::{app_config, lower_hex, ReleaseContext, SHA256_HEX_LEN, SHORT_SHA_HEX_LEN};
 use crate::tools::Credentials;
 
+/// A deployment as the Turnkey API returns it.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct TurnkeyDeployment {
-    pub(crate) id: String,
-    organization_id: String,
-    app_id: String,
-    pub(crate) qos_version: String,
-    debug_mode: bool,
-    #[serde(default)]
-    delete: bool,
-    pivot_container: Option<Pivot>,
-    manifest: Manifest,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Pivot {
-    container_url: String,
-}
-
-#[derive(Deserialize)]
-struct Manifest {
-    manifest: String,
-}
+#[serde(transparent)]
+pub(crate) struct TurnkeyDeployment(pub(crate) TvcDeployment);
 
 /// What a deployment's manifest says. `approve` and `approve_live` return it verified against the
 /// release config; `unverified` only reads it.
@@ -55,18 +35,18 @@ pub(crate) struct Approved {
 
 impl TurnkeyDeployment {
     pub(crate) fn container_url(&self) -> Option<&str> {
-        self.pivot_container
+        self.0
+            .pivot_container
             .as_ref()
             .map(|pivot| pivot.container_url.as_str())
     }
 
     fn decode_manifest(&self) -> Result<ManifestV2> {
-        let encoded = &self.manifest.manifest;
-        ensure!(
-            !encoded.is_empty() && encoded.len() <= 1024 * 1024,
-            "deployment has no supported manifest"
-        );
-        serde_json::from_slice(&STANDARD.decode(encoded)?).context("decode ManifestV2")
+        let manifest = self.0.manifest.as_ref().map(|m| m.manifest.as_slice());
+        let manifest = manifest
+            .filter(|json| !json.is_empty())
+            .context("deployment has no manifest")?;
+        serde_json::from_slice(manifest).context("decode ManifestV2")
     }
 
     /// Strict verification against a locally constructed `Descriptor` (used by `stage` and `review`).
@@ -155,12 +135,12 @@ impl TurnkeyDeployment {
         container_url: String,
     ) -> Result<Approved> {
         ensure!(
-            !self.debug_mode
-                && !self.delete
-                && self.id == deploy_id
-                && self.organization_id == organization_id
-                && self.app_id == release.app.app_id
-                && self.qos_version == release.qos_version(),
+            !self.0.debug_mode
+                && !self.0.delete
+                && self.0.id == deploy_id
+                && self.0.organization_id == organization_id
+                && self.0.app_id == release.app.app_id
+                && self.0.qos_version == release.qos_version(),
             "deployment does not match the approved app and QOS runtime"
         );
         let manifest = self.decode_manifest()?;
@@ -211,7 +191,7 @@ impl TurnkeyDeployment {
             },
             manifest_nonce: manifest.namespace.nonce,
             share_set_threshold: manifest.share_set.threshold,
-            qos_version: self.qos_version.clone(),
+            qos_version: self.0.qos_version.clone(),
             pivot_args: manifest.pivot.args,
             container_url,
         }
@@ -245,7 +225,7 @@ impl ReleaseContext<'_> {
         deploy_id: &str,
         credentials: &Credentials,
     ) -> Result<Approved> {
-        let deployment: TurnkeyDeployment = credentials.get_tvc_deployment(deploy_id)?;
+        let deployment = TurnkeyDeployment(credentials.deployment(deploy_id)?);
         let quorum_key = self.quorum_public_key()?;
         deployment.approve_live(self, deploy_id, &credentials.organization_id, &quorum_key)
     }

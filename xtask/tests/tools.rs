@@ -59,7 +59,7 @@ fn turnkey_deployment_query_stamps_p256_der_signature_and_rejects_bad_keys_or_re
         assert_eq!(parsed_body["organizationId"], "org-1");
         assert_eq!(parsed_body["deploymentId"], "dep-123");
 
-        let reply = r#"{"tvcDeployment":{"id":"dep-123"}}"#;
+        let reply = r#"{"tvcDeployment":{"id":"dep-123","organizationId":"org-1","appId":"app-1","qosVersion":"0.12.1"}}"#;
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -80,21 +80,20 @@ fn turnkey_deployment_query_stamps_p256_der_signature_and_rejects_bad_keys_or_re
 
     let creds = Credentials::new(
         "org-1".into(),
-        format!("http://{addr}"),
+        &format!("http://{addr}"),
         &pub_hex,
         &priv_hex,
     )
     .unwrap();
-    let deployment: Value = creds.get_tvc_deployment("dep-123").unwrap();
-    assert_eq!(deployment["id"], "dep-123");
+    assert_eq!(creds.deployment("dep-123").unwrap().id, "dep-123");
 
     // Redirect rejected
-    assert!(creds.get_tvc_deployment::<Value>("dep-123").is_err());
+    assert!(creds.deployment("dep-123").is_err());
     server.join().unwrap();
 
     // A public key that is not the private key's is rejected before any network call.
     let other_public = "02".to_owned() + &"ff".repeat(32);
-    let error = Credentials::new("org-1".into(), String::new(), &other_public, &priv_hex)
+    let error = Credentials::new("org-1".into(), "", &other_public, &priv_hex)
         .err()
         .unwrap();
     assert!(format!("{error:#}").contains("public key"));

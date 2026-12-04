@@ -14,8 +14,7 @@ use spr_decryption_wire::trust::NetworkTrust;
 use super::manifest::Approved;
 use super::trust::{no_trust_note, read_trust};
 use super::tvc::{
-    delete_deployment, deployment_ids, deployment_status, live_deployment_id, set_live_deployment,
-    wait_for,
+    delete_deployment, deployment_ids, deployment_status, set_live_deployment, wait_for,
 };
 use crate::cli::PromoteArgs;
 use crate::config::ReleaseContext;
@@ -59,7 +58,8 @@ impl CutoverOps for TurnkeyCutover<'_, '_> {
     const LIVE_CHECK_WINDOW: Duration = Duration::from_secs(180);
 
     fn live_deployment_id(&self) -> Result<Option<String>> {
-        live_deployment_id(&self.release.app.app_id)
+        self.credentials
+            .live_deployment_id(&self.release.app.app_id)
     }
 
     fn deployment_status(&self, deploy_id: &str) -> Result<(bool, String)> {

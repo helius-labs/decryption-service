@@ -167,27 +167,6 @@ pub(crate) fn is_retryable_tvc_error(value: &Value) -> bool {
     }
 }
 
-pub(crate) fn live_deployment_id(app_id: &str) -> Result<Option<String>> {
-    #[derive(Deserialize)]
-    struct Apps {
-        apps: Vec<App>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct App {
-        id: String,
-        live_deployment_id: Option<String>,
-    }
-    let apps: Apps = tvc_json(&["app", "list"])?;
-    Ok(apps
-        .apps
-        .into_iter()
-        .find(|app| app.id == app_id)
-        .context("configured app is absent from the active TVC organization")?
-        .live_deployment_id
-        .filter(|id| !id.is_empty()))
-}
-
 /// The deployments of `app_id` that Turnkey still runs; one marked for deletion is not listed.
 pub(super) fn deployment_ids(app_id: &str) -> Result<Vec<String>> {
     parse_deployment_ids(&tvc_json(&["app", "status", "--app-id", app_id])?)

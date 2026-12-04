@@ -1,20 +1,20 @@
-//! The `tvc` CLI and the one Turnkey API query it has no command for.
+//! The `tvc` CLI, and Turnkey API queries through `turnkey_client`.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Deserialize};
-use serde_json::json;
-use turnkey_api_key_stamper::{Stamp, TurnkeyP256ApiKey};
+use tokio::runtime::{Builder, Runtime};
+use turnkey_client::generated::external::data::v1::TvcDeployment;
+use turnkey_client::generated::{GetTvcAppRequest, GetTvcDeploymentRequest};
+use turnkey_client::{TurnkeyClient, TurnkeyP256ApiKey};
 use xshell::{cmd, Cmd, Shell};
 
 use crate::config::read_json;
 
 const TVC_API: &str = "https://api.turnkey.com";
-const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `tvc` that never prompts and reports as JSON lines.
 pub(crate) fn tvc<'a>(sh: &'a Shell, args: &[&str]) -> Cmd<'a> {
@@ -31,14 +31,14 @@ pub(crate) fn tvc_json<T: DeserializeOwned>(args: &[&str]) -> Result<T> {
 /// The Turnkey login `tvc` uses: its environment variables, or else its `tvc login` profile.
 pub(crate) struct Credentials {
     pub(crate) organization_id: String,
-    pub(crate) api_base_url: String,
-    pub(crate) api_key: TurnkeyP256ApiKey,
+    client: TurnkeyClient<TurnkeyP256ApiKey>,
+    runtime: Runtime,
 }
 
 impl Credentials {
     pub(crate) fn new(
         organization_id: String,
-        api_base_url: String,
+        api_base_url: &str,
         public_key: &str,
         private_key: &str,
     ) -> Result<Self> {
@@ -46,8 +46,11 @@ impl Credentials {
             .context("load Turnkey API key")?;
         Ok(Self {
             organization_id,
-            api_base_url,
-            api_key,
+            client: TurnkeyClient::builder()
+                .api_key(api_key)
+                .base_url(api_base_url)
+                .build()?,
+            runtime: Builder::new_current_thread().enable_all().build()?,
         })
     }
 
@@ -56,7 +59,7 @@ impl Credentials {
             .map(|name| env::var(name).ok().filter(|value| !value.is_empty()))
         {
             [Some(organization_id), Some(public_key), Some(private_key)] => {
-                Self::new(organization_id, TVC_API.into(), &public_key, &private_key)
+                Self::new(organization_id, TVC_API, &public_key, &private_key)
             }
             [None, None, None] => Self::profile(
                 &env::home_dir()
@@ -101,54 +104,34 @@ impl Credentials {
         let key: ApiKey = read_json(&org.api_key_path)?;
         Self::new(
             org.id,
-            org.api_base_url.unwrap_or_else(|| TVC_API.into()),
+            org.api_base_url.as_deref().unwrap_or(TVC_API),
             &key.public_key,
             &key.private_key,
         )
     }
 
     /// The deployment as Turnkey stores it, manifest included.
-    pub(crate) fn get_tvc_deployment<T: DeserializeOwned>(&self, deploy_id: &str) -> Result<T> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Response<T> {
-            tvc_deployment: Option<T>,
-        }
-
-        let body = json!({
-            "organizationId": self.organization_id,
-            "deploymentId": deploy_id,
-        })
-        .to_string();
-        let stamp = self
-            .api_key
-            .stamp(body.as_bytes())
-            .context("sign Turnkey API request")?;
-        let url = format!(
-            "{}/public/v1/query/get_tvc_deployment",
-            self.api_base_url.trim_end_matches('/')
-        );
-        let response = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .context("build Turnkey HTTP client")?
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(stamp.name, stamp.value)
-            .body(body)
-            .send()
-            .with_context(|| format!("POST {url}"))?;
-        let status = response.status();
-        let text = response.text().context("read Turnkey API response")?;
-        ensure!(
-            status.is_success(),
-            "Turnkey API returned {status}: {}",
-            text.trim()
-        );
-        serde_json::from_str::<Response<T>>(&text)
-            .context("decode Turnkey get_tvc_deployment response")?
+    pub(crate) fn deployment(&self, deploy_id: &str) -> Result<TvcDeployment> {
+        let request = GetTvcDeploymentRequest {
+            organization_id: self.organization_id.clone(),
+            deployment_id: deploy_id.to_owned(),
+        };
+        self.runtime
+            .block_on(self.client.get_tvc_deployment(request))?
             .tvc_deployment
             .context("Turnkey returned no deployment")
+    }
+
+    pub(crate) fn live_deployment_id(&self, app_id: &str) -> Result<Option<String>> {
+        let request = GetTvcAppRequest {
+            organization_id: self.organization_id.clone(),
+            tvc_app_id: app_id.to_owned(),
+        };
+        let app = self
+            .runtime
+            .block_on(self.client.get_tvc_app(request))?
+            .tvc_app
+            .context("configured app is absent from the active TVC organization")?;
+        Ok(app.live_deployment_id.filter(|id| !id.is_empty()))
     }
 }

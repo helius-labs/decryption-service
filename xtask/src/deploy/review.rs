@@ -10,8 +10,8 @@ use super::image::{normalize_deployment_image, release_label};
 use super::manifest::{Approved, TurnkeyDeployment};
 use super::trust::{no_trust_note, read_trust};
 use super::tvc::{
-    approve_hosted_deployment, check_candidate_nonce, create_deployment, live_deployment_id,
-    provision_hosted_share, Descriptor,
+    approve_hosted_deployment, check_candidate_nonce, create_deployment, provision_hosted_share,
+    Descriptor,
 };
 use crate::cli::{BuildArgs, ReviewArgs, StageArgs};
 use crate::config::ReleaseContext;
@@ -104,22 +104,20 @@ impl ReleaseContext<'_> {
     ) -> Result<String> {
         let descriptor = self.descriptor_of(build)?;
         let credentials = Credentials::load()?;
-        if let Some(live_id) = live_deployment_id(&self.app.app_id)? {
+        if let Some(live_id) = credentials.live_deployment_id(&self.app.app_id)? {
             println!("current live deployment: {live_id} (remains live during staging)");
         }
         let deploy_id = match resume_deploy_id {
             Some(id) => id.to_owned(),
             None => create_deployment(&descriptor)?,
         };
-        let approved = credentials
-            .get_tvc_deployment::<TurnkeyDeployment>(&deploy_id)?
-            .approve(
-                self,
-                &deploy_id,
-                &credentials.organization_id,
-                &descriptor,
-                &self.quorum_public_key()?,
-            )?;
+        let approved = TurnkeyDeployment(credentials.deployment(&deploy_id)?).approve(
+            self,
+            &deploy_id,
+            &credentials.organization_id,
+            &descriptor,
+            &self.quorum_public_key()?,
+        )?;
         println!("deploy_id={deploy_id}");
         println!("image={}", descriptor.pivot_container_image_url);
         println!("pivot_sha256={}", descriptor.expected_pivot_digest);
@@ -155,7 +153,7 @@ impl ReleaseContext<'_> {
         let deploy_id = &args.deploy_id;
         let commit = &args.build.commit;
         let credentials = Credentials::load()?;
-        let candidate: TurnkeyDeployment = credentials.get_tvc_deployment(deploy_id)?;
+        let candidate = TurnkeyDeployment(credentials.deployment(deploy_id)?);
 
         // Without `--image`, take the digest the deployment pins, so no mutable tag is looked up.
         let image = args.build.image.clone().or_else(|| {
@@ -178,10 +176,11 @@ impl ReleaseContext<'_> {
             &self.quorum_public_key()?,
         )?;
 
-        let live = live_deployment_id(&self.app.app_id)?
+        let live = credentials
+            .live_deployment_id(&self.app.app_id)?
             .map(|id| -> Result<_> {
-                let deployment: TurnkeyDeployment = credentials.get_tvc_deployment(&id)?;
-                Ok((id, deployment.unverified()?))
+                let live = TurnkeyDeployment(credentials.deployment(&id)?).unverified()?;
+                Ok((id, live))
             })
             .transpose()?;
         check_candidate_nonce(
