@@ -8,7 +8,7 @@ use super::tvc::PIVOT_PATH;
 use crate::config::{
     lower_hex, validate_commit, ReleaseContext, SHA256_HEX_LEN, SHORT_SHA_HEX_LEN,
 };
-use crate::tools::{capture, run, run_interactive};
+use crate::tools::{capture, run};
 
 pub(super) fn release_label(commit: &str) -> Result<&str> {
     validate_commit(commit)?;
@@ -178,22 +178,20 @@ fn reproduce_pivot_digest(commit: &str) -> Result<String> {
         tag: format!("decryption-service-repro:{label}-{}", std::process::id()),
     };
     println!("reproducing /tvc_app locally from git commit {commit} (SOURCE_DATE_EPOCH={source_date_epoch})...");
-    run_interactive(
-        Command::new("docker")
-            .args([
-                "build",
-                "--platform",
-                "linux/amd64",
-                "--no-cache",
-                "--build-arg",
-                &format!("SOURCE_DATE_EPOCH={source_date_epoch}"),
-                "-f",
-                "decryption-service/Dockerfile",
-                "-t",
-                &temp_image.tag,
-            ])
-            .arg(build_dir.path()),
-    )?;
+    run(Command::new("docker")
+        .args([
+            "build",
+            "--platform",
+            "linux/amd64",
+            "--no-cache",
+            "--build-arg",
+            &format!("SOURCE_DATE_EPOCH={source_date_epoch}"),
+            "-f",
+            "decryption-service/Dockerfile",
+            "-t",
+            &temp_image.tag,
+        ])
+        .arg(build_dir.path()))?;
     measure_pivot_digest(&temp_image.tag, &capture)
 }
 

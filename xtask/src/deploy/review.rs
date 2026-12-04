@@ -2,95 +2,62 @@
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
+use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
 
 use super::image::{normalize_deployment_image, release_label};
-use super::manifest::{Approved, DeploymentSummary, TurnkeyDeployment};
+use super::manifest::{Approved, TurnkeyDeployment};
 use super::trust::{no_trust_note, read_trust};
 use super::tvc::{
-    approve_hosted_deployment, check_candidate_nonce, live_deployment_id, provision_hosted_share,
+    approve_hosted_deployment, check_candidate_nonce, create_deployment, live_deployment_id,
+    provision_hosted_share,
 };
 use crate::cli::{ReviewArgs, StageArgs};
 use crate::config::ReleaseContext;
-use crate::tools::{capture, tvc_json, tvc_non_interactive_json, Credentials};
+use crate::tools::Credentials;
 
+/// One line per reviewed field: `live -> candidate`, or the candidate alone when nothing is live.
 pub(crate) fn format_review_diff(
-    live: Option<&DeploymentSummary>,
-    candidate: &DeploymentSummary,
+    live: Option<(&str, &Approved)>,
+    candidate: (&str, &Approved),
     commit: &str,
 ) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "=== Candidate Deployment Review ===");
-    let _ = writeln!(out, "commit:          {commit}");
-    match live {
-        Some(live) => {
-            let _ = writeln!(
-                out,
-                "deploy_id:       {} -> {}",
-                live.deploy_id, candidate.deploy_id
-            );
-            let _ = writeln!(
-                out,
-                "qos_version:     {} -> {}",
-                live.qos_version, candidate.qos_version
-            );
-            let _ = writeln!(
-                out,
-                "manifest_nonce:  {} -> {}",
-                live.manifest_nonce, candidate.manifest_nonce
-            );
-            let _ = writeln!(out, "live image:      {}", live.container_url);
-            let _ = writeln!(out, "cand image:      {}", candidate.container_url);
-            let _ = writeln!(out, "live /tvc_app:   {}", live.executable_digest);
-            let _ = writeln!(out, "cand /tvc_app:   {}", candidate.executable_digest);
-            let _ = writeln!(out, "live manifest:   {}", live.manifest_digest);
-            let _ = writeln!(out, "cand manifest:   {}", candidate.manifest_digest);
-            let _ = writeln!(
-                out,
-                "manifest_set:    {}/{} ({}) -> {}/{} ({})",
-                live.manifest_set_threshold,
-                live.manifest_set_members.len(),
-                live.manifest_set_members.join(", "),
-                candidate.manifest_set_threshold,
-                candidate.manifest_set_members.len(),
-                candidate.manifest_set_members.join(", ")
-            );
-            let _ = writeln!(
-                out,
-                "share_set_thr:   {} -> {}",
-                live.share_set_threshold, candidate.share_set_threshold
-            );
-            if live.pivot_args == candidate.pivot_args {
-                let _ = writeln!(
-                    out,
-                    "pivot_args:      unchanged ({:?})",
-                    candidate.pivot_args
-                );
-            } else {
-                let _ = writeln!(out, "live pivot_args: {:?}", live.pivot_args);
-                let _ = writeln!(out, "cand pivot_args: {:?}", candidate.pivot_args);
-            }
-        }
-        None => {
-            let _ = writeln!(out, "live deploy_id:  <none> (initial deployment)");
-            let _ = writeln!(out, "cand deploy_id:  {}", candidate.deploy_id);
-            let _ = writeln!(out, "qos_version:     {}", candidate.qos_version);
-            let _ = writeln!(out, "manifest_nonce:  {}", candidate.manifest_nonce);
-            let _ = writeln!(out, "image:           {}", candidate.container_url);
-            let _ = writeln!(out, "/tvc_app sha256: {}", candidate.executable_digest);
-            let _ = writeln!(out, "manifest_digest: {}", candidate.manifest_digest);
-            let _ = writeln!(
-                out,
-                "manifest_set:    {}/{} ({})",
-                candidate.manifest_set_threshold,
-                candidate.manifest_set_members.len(),
-                candidate.manifest_set_members.join(", ")
-            );
-            let _ = writeln!(out, "share_set_thr:   {}", candidate.share_set_threshold);
-            let _ = writeln!(out, "pivot_args:      {:?}", candidate.pivot_args);
-        }
+    let fields = |(deploy_id, deployment): (&str, &Approved)| {
+        let set = &deployment.manifest_set;
+        let aliases: Vec<_> = set.members.iter().map(|m| m.alias.as_str()).collect();
+        [
+            ("deploy_id", deploy_id.to_owned()),
+            ("qos_version", deployment.qos_version.clone()),
+            ("manifest_nonce", deployment.manifest_nonce.to_string()),
+            ("image", deployment.container_url.clone()),
+            ("/tvc_app", deployment.executable_digest.clone()),
+            ("manifest", deployment.manifest_digest.clone()),
+            (
+                "manifest_set",
+                format!(
+                    "{}/{} ({})",
+                    set.threshold,
+                    aliases.len(),
+                    aliases.join(", ")
+                ),
+            ),
+            ("share_set_thr", deployment.share_set_threshold.to_string()),
+            ("pivot_args", format!("{:?}", deployment.pivot_args)),
+        ]
+    };
+    let mut out = format!("=== Candidate Deployment Review ===\ncommit: {commit}\n");
+    let live = live.map(fields);
+    for (i, (label, new)) in fields(candidate).into_iter().enumerate() {
+        let value = match live.as_ref().map(|live| &live[i].1) {
+            None => new,
+            Some(old) if *old == new => format!("{new} (unchanged)"),
+            Some(old) => format!("{old} -> {new}"),
+        };
+        let _ = writeln!(out, "{label}: {value}");
+    }
+    if live.is_none() {
+        out.push_str("live: <none> (initial deployment)\n");
     }
     out
 }
@@ -155,16 +122,7 @@ impl ReleaseContext<'_> {
             let mut config = tempfile::NamedTempFile::new()?;
             serde_json::to_writer_pretty(&mut config, &descriptor)?;
             writeln!(config)?;
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct CreatedDeployment {
-                deployment_id: String,
-            }
-            let created: CreatedDeployment = tvc_json(
-                tvc_non_interactive_json(&["deploy", "create", "--config-file"]).arg(config.path()),
-                capture,
-            )?;
-            created.deployment_id
+            create_deployment(config.path())?
         };
         let approved = credentials
             .get_tvc_deployment::<TurnkeyDeployment>(&deploy_id)?
@@ -222,24 +180,21 @@ impl ReleaseContext<'_> {
             &quorum_key,
         )?;
 
-        let live_summary = match live_deployment_id(&self.app.app_id)? {
-            Some(live_id) => Some(
-                credentials
-                    .get_tvc_deployment::<TurnkeyDeployment>(&live_id)?
-                    .summarize_for_diff()?,
-            ),
-            None => None,
-        };
+        let live = live_deployment_id(&self.app.app_id)?
+            .map(|id| -> Result<_> {
+                let deployment: TurnkeyDeployment = credentials.get_tvc_deployment(&id)?;
+                Ok((id, deployment.unverified()?))
+            })
+            .transpose()?;
         check_candidate_nonce(
             approved.manifest_nonce,
-            live_summary.as_ref().map(|s| s.manifest_nonce),
+            live.as_ref().map(|(_, live)| live.manifest_nonce),
         )?;
-
         print!(
             "{}",
             format_review_diff(
-                live_summary.as_ref(),
-                &approved.summary(&args.deploy_id),
+                live.as_ref().map(|(id, live)| (id.as_str(), live)),
+                (&args.deploy_id, &approved),
                 &args.commit
             )
         );
@@ -253,36 +208,23 @@ impl ReleaseContext<'_> {
                 approve_hosted_deployment(&args.deploy_id, &op_id, args.yes)?;
             }
             if args.provision {
-                provision_hosted_share(&args.deploy_id, &op_id)?;
+                provision_hosted_share(&args.deploy_id, &op_id, Instant::now())?;
             }
         } else {
+            let names: Vec<_> = self
+                .app
+                .hosted_operators
+                .iter()
+                .map(|op| op.name.as_str())
+                .collect();
             println!(
-                "Turnkey-hosted approval & share provisioning commands (threshold {}/{}):",
+                "To approve, then provision once {} of {} operators ({}) have approved, re-run with:",
                 self.app.quorum_threshold,
-                self.app.hosted_operators.len()
+                names.len(),
+                names.join(", ")
             );
-            println!("  # 1. Each approving operator approves the manifest:");
-            for op in &self.app.hosted_operators {
-                println!(
-                    "  cargo xtask review --network {} --deploy-id {} --commit {} --approve --operator-id {}  # {}",
-                    self.network,
-                    args.deploy_id,
-                    args.commit,
-                    op.operator_id,
-                    op.name
-                );
-            }
-            println!("  # 2. Once manifest approval reaches threshold, each operator provisions their hosted share:");
-            for op in &self.app.hosted_operators {
-                println!(
-                    "  cargo xtask review --network {} --deploy-id {} --commit {} --provision --operator-id {}  # {}",
-                    self.network,
-                    args.deploy_id,
-                    args.commit,
-                    op.operator_id,
-                    op.name
-                );
-            }
+            println!("  --approve --operator-id <name>");
+            println!("  --provision --operator-id <name>");
         }
         println!(
             "Once `tvc deploy get-status --deploy-id {}` reports READY, run: cargo xtask promote --network {} --deploy-id {}",

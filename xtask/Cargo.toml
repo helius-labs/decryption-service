@@ -20,5 +20,4 @@ spr-decryption-client = { path = "../client/rust", features = ["operator"] }
 spr-decryption-wire = { path = "../wire" }
 tempfile = "=3.23.0"
 toml_edit = { version = "=0.25.13", default-features = false, features = ["parse"] }
-wait-timeout = "=0.2.1"
 zeroize = "=1.9.0"

@@ -9,7 +9,7 @@ use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::{ManifestSet, ManifestSetMember};
 
 use super::tvc::{expected_pivot_args, Descriptor};
-use crate::config::{app_config, lower_hex, ReleaseContext, SHA256_HEX_LEN};
+use crate::config::{app_config, lower_hex, ReleaseContext, SHA256_HEX_LEN, SHORT_SHA_HEX_LEN};
 use crate::tools::Credentials;
 
 #[derive(Deserialize)]
@@ -37,6 +37,8 @@ struct Manifest {
     manifest: String,
 }
 
+/// What a deployment's manifest says. `approve` and `approve_live` return it verified against the
+/// release config; `unverified` only reads it.
 #[derive(Debug, Clone)]
 pub(crate) struct Approved {
     pub(crate) manifest_digest: String,
@@ -49,42 +51,6 @@ pub(crate) struct Approved {
     pub(crate) qos_version: String,
     pub(crate) pivot_args: Vec<String>,
     pub(crate) container_url: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeploymentSummary {
-    pub(crate) deploy_id: String,
-    pub(crate) container_url: String,
-    pub(crate) qos_version: String,
-    pub(crate) executable_digest: String,
-    pub(crate) manifest_digest: String,
-    pub(crate) manifest_nonce: u32,
-    pub(crate) pivot_args: Vec<String>,
-    pub(crate) manifest_set_threshold: u32,
-    pub(crate) manifest_set_members: Vec<String>,
-    pub(crate) share_set_threshold: u32,
-}
-
-impl Approved {
-    pub(crate) fn summary(&self, deploy_id: &str) -> DeploymentSummary {
-        DeploymentSummary {
-            deploy_id: deploy_id.to_owned(),
-            container_url: self.container_url.clone(),
-            qos_version: self.qos_version.clone(),
-            executable_digest: self.executable_digest.clone(),
-            manifest_digest: self.manifest_digest.clone(),
-            manifest_nonce: self.manifest_nonce,
-            pivot_args: self.pivot_args.clone(),
-            manifest_set_threshold: self.manifest_set.threshold,
-            manifest_set_members: self
-                .manifest_set
-                .members
-                .iter()
-                .map(|m| m.alias.clone())
-                .collect(),
-            share_set_threshold: self.share_set_threshold,
-        }
-    }
 }
 
 impl TurnkeyDeployment {
@@ -160,10 +126,15 @@ impl TurnkeyDeployment {
             "deployment image does not belong to the configured repository"
         );
         let manifest = self.decode_manifest()?;
-        let release_id = extract_release_id(&manifest.pivot.args)
-            .filter(|id| valid_release_id(id))
+        let release_id = manifest
+            .pivot
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--release-id")
+            .map(|pair| pair[1].as_str())
+            .filter(|id| lower_hex(id, SHORT_SHA_HEX_LEN))
             .context("deployment manifest is missing a valid --release-id launch argument")?;
-        let expected_args = expected_pivot_args(release, &release_id);
+        let expected_args = expected_pivot_args(release, release_id);
         self.verify_common(
             release,
             deploy_id,
@@ -211,20 +182,30 @@ impl TurnkeyDeployment {
             manifest.namespace.quorum_key == quorum_public_key,
             "approved manifest does not match the configured Quorum public key"
         );
-        Ok(Approved {
+        Ok(self.read(manifest, container_url))
+    }
+
+    /// The unverified manifest of a deployment, for the `review` diff against the live one.
+    pub(crate) fn unverified(&self) -> Result<Approved> {
+        let container_url = self.container_url().unwrap_or("<none>").to_owned();
+        Ok(self.read(self.decode_manifest()?, container_url))
+    }
+
+    fn read(&self, manifest: ManifestV2, container_url: String) -> Approved {
+        Approved {
             manifest_digest: encode_lower_hex(&canonical_json_hash(&manifest)),
             executable_digest: encode_lower_hex(&manifest.pivot.hash),
-            quorum_public_key: quorum_public_key.to_vec(),
-            namespace: manifest.namespace.name.clone(),
+            quorum_public_key: manifest.namespace.quorum_key,
+            namespace: manifest.namespace.name,
             manifest_set: ManifestSet {
                 threshold: manifest.manifest_set.threshold,
                 members: manifest
                     .manifest_set
                     .members
-                    .iter()
+                    .into_iter()
                     .map(|member| ManifestSetMember {
-                        alias: member.alias.clone(),
-                        public_key: member.pub_key.clone(),
+                        alias: member.alias,
+                        public_key: member.pub_key,
                     })
                     .collect(),
             },
@@ -233,43 +214,8 @@ impl TurnkeyDeployment {
             qos_version: self.qos_version.clone(),
             pivot_args: manifest.pivot.args,
             container_url,
-        })
+        }
     }
-
-    /// Reads manifest summary for an existing live deployment during `review` diff printing.
-    pub(crate) fn summarize_for_diff(&self) -> Result<DeploymentSummary> {
-        let manifest = self.decode_manifest()?;
-        Ok(DeploymentSummary {
-            deploy_id: self.id.clone(),
-            container_url: self.container_url().unwrap_or("<none>").to_owned(),
-            qos_version: self.qos_version.clone(),
-            executable_digest: encode_lower_hex(&manifest.pivot.hash),
-            manifest_digest: encode_lower_hex(&canonical_json_hash(&manifest)),
-            manifest_nonce: manifest.namespace.nonce,
-            pivot_args: manifest.pivot.args,
-            manifest_set_threshold: manifest.manifest_set.threshold,
-            manifest_set_members: manifest
-                .manifest_set
-                .members
-                .into_iter()
-                .map(|m| m.alias)
-                .collect(),
-            share_set_threshold: manifest.share_set.threshold,
-        })
-    }
-}
-
-fn valid_release_id(value: &str) -> bool {
-    let valid_char = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    (2..=64).contains(&value.len())
-        && valid_char(value.as_bytes()[0])
-        && value.bytes().all(|byte| valid_char(byte) || byte == b'-')
-}
-
-fn extract_release_id(args: &[String]) -> Option<String> {
-    args.windows(2)
-        .find(|pair| pair[0] == "--release-id")
-        .map(|pair| pair[1].clone())
 }
 
 impl ReleaseContext<'_> {

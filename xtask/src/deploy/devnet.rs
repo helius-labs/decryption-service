@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::tvc::{
-    approve_hosted_deployment, deployment_status, provision_hosted_share_with_retry, POLL_INTERVAL,
+    approve_hosted_deployment, deployment_status, provision_hosted_share, POLL_INTERVAL,
 };
 use crate::cli::{DevnetArgs, PromoteArgs};
 use crate::config::ReleaseContext;
-use crate::tools::run_interactive;
+use crate::tools::run;
 
 /// How long `devnet` waits for share provisioning and READY; re-run with `--deploy-id` to resume.
 const DEVNET_READY_TIMEOUT: Duration = Duration::from_secs(300);
@@ -32,7 +32,7 @@ impl ReleaseContext<'_> {
             approve_hosted_deployment(&deploy_id, op_id, true)?;
         }
         for op_id in &operator_ids {
-            provision_hosted_share_with_retry(&deploy_id, op_id, deadline)?;
+            provision_hosted_share(&deploy_id, op_id, deadline)?;
         }
 
         loop {
@@ -72,23 +72,21 @@ impl ReleaseContext<'_> {
                 );
             }
             println!("running synthetic PublicKeys + Decrypt round-trip against {endpoint}...");
-            run_interactive(
-                Command::new("cargo")
-                    .args([
-                        "test",
-                        "-p",
-                        "spr-decryption-client",
-                        "--test",
-                        "hosted_operations",
-                        "--locked",
-                        "--",
-                        "--ignored",
-                        "--exact",
-                        "operations_open_one_utxo",
-                        "--nocapture",
-                    ])
-                    .env("SPR_E2E_ENDPOINT", &endpoint),
-            )?;
+            run(Command::new("cargo")
+                .args([
+                    "test",
+                    "-p",
+                    "spr-decryption-client",
+                    "--test",
+                    "hosted_operations",
+                    "--locked",
+                    "--",
+                    "--ignored",
+                    "--exact",
+                    "operations_open_one_utxo",
+                    "--nocapture",
+                ])
+                .env("SPR_E2E_ENDPOINT", &endpoint))?;
         }
         Ok(())
     }

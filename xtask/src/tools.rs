@@ -1,8 +1,8 @@
 use std::env;
 use std::fs;
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
@@ -13,30 +13,19 @@ use p256::ecdsa::{Signature, SigningKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex};
 use toml_edit::DocumentMut;
-use wait_timeout::ChildExt;
 use zeroize::Zeroizing;
 
 use crate::config::read_json;
 
-const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_CHECK_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
-pub(crate) fn wait_for_check(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
-    let status = child.wait_timeout(timeout);
-    if let Ok(Some(status)) = status {
-        return Ok(status);
-    }
-    child.kill().context("stop release check")?;
-    child.wait().context("reap release check")?;
-    status.context("wait for release check")?;
-    anyhow::bail!("release check timed out after {timeout:?}")
-}
-
+/// Runs a command without stdin and returns its stdout.
 pub(crate) fn capture(command: &mut Command) -> Result<Vec<u8>> {
     let output = command
         .stdin(Stdio::null())
         .output()
-        .with_context(|| format!("run {}", command.get_program().to_string_lossy()))?;
+        .with_context(|| format!("run {:?}", command.get_program()))?;
     if !output.status.success() {
         let details = if output.stderr.is_empty() {
             &output.stdout
@@ -44,35 +33,17 @@ pub(crate) fn capture(command: &mut Command) -> Result<Vec<u8>> {
             &output.stderr
         };
         anyhow::bail!(
-            "{} failed: {}",
-            command.get_program().to_string_lossy(),
+            "{:?} failed: {}",
+            command.get_program(),
             String::from_utf8_lossy(details).trim()
         );
     }
     Ok(output.stdout)
 }
 
+/// Runs a command on the operator's terminal, so it can prompt and show its progress.
 pub(crate) fn run(command: &mut Command) -> Result<()> {
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("run {:?}", command.get_program()))?;
-    let status = wait_for_check(&mut child, CHECK_TIMEOUT)
-        .with_context(|| format!("run {:?}", command.get_program()))?;
-    ensure!(
-        status.success(),
-        "{:?} failed ({status})",
-        command.get_program()
-    );
-    Ok(())
-}
-
-/// Runs a long-lived or interactive subprocess (e.g., interactive `tvc deploy approve`
-/// or local reproducible `docker build`) with inherited stdio and no 60s kill timeout.
-pub(crate) fn run_interactive(command: &mut Command) -> Result<()> {
     let status = command
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
         .status()
         .with_context(|| format!("run {:?}", command.get_program()))?;
     ensure!(
@@ -83,64 +54,25 @@ pub(crate) fn run_interactive(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn capture_check(command: &mut Command) -> Result<Vec<u8>> {
-    let mut stdout = tempfile::tempfile()?;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .spawn()
-        .with_context(|| format!("run {:?}", command.get_program()))?;
-    let status = wait_for_check(&mut child, CHECK_TIMEOUT)
-        .with_context(|| format!("run {:?}", command.get_program()))?;
-    stdout.rewind()?;
-    let mut output = Vec::new();
-    stdout
-        .take(MAX_CHECK_OUTPUT_BYTES + 1)
-        .read_to_end(&mut output)?;
-    ensure!(
-        output.len() as u64 <= MAX_CHECK_OUTPUT_BYTES,
-        "release check output exceeds 4 MiB"
-    );
-    ensure!(
-        status.success(),
-        "{:?} failed ({status}): {}",
-        command.get_program(),
-        String::from_utf8_lossy(&output).trim(),
-    );
-    Ok(output)
-}
-
+/// `tvc` that never prompts and reports as JSON lines.
 pub(crate) fn tvc(args: &[&str]) -> Command {
-    let mut command = Command::new("tvc");
-    command.args(args);
-    command
-}
-
-pub(crate) fn tvc_non_interactive(args: &[&str]) -> Command {
-    let mut command = Command::new("tvc");
-    command.arg("--non-interactive");
-    command.args(args);
-    command
-}
-
-pub(crate) fn tvc_non_interactive_json(args: &[&str]) -> Command {
     let mut command = Command::new("tvc");
     command.args(["--non-interactive", "--message-format", "json"]);
     command.args(args);
     command
 }
 
-pub(crate) fn tvc_json<T: DeserializeOwned>(
-    command: &mut Command,
-    output: fn(&mut Command) -> Result<Vec<u8>>,
-) -> Result<T> {
-    let json = output(command)?;
-    let line = json
+pub(crate) fn last_line(output: &[u8]) -> &[u8] {
+    output
         .trim_ascii_end()
         .rsplit(|&b| b == b'\n')
         .next()
-        .context("empty TVC response")?;
-    serde_json::from_slice(line).context("decode TVC response")
+        .unwrap_or_default()
+}
+
+/// Runs `tvc` and decodes the last line it prints.
+pub(crate) fn tvc_json<T: DeserializeOwned>(args: &[&str]) -> Result<T> {
+    serde_json::from_slice(last_line(&capture(&mut tvc(args))?)).context("decode TVC response")
 }
 
 const TVC_API: &str = "https://api.turnkey.com";
@@ -234,7 +166,7 @@ impl Credentials {
         );
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(CHECK_TIMEOUT)
+            .timeout(HTTP_TIMEOUT)
             .build()
             .context("build Turnkey HTTP client")?;
         let response = client
@@ -247,11 +179,11 @@ impl Credentials {
         let status = response.status();
         let mut bytes = Vec::new();
         response
-            .take(MAX_CHECK_OUTPUT_BYTES + 1)
+            .take(MAX_RESPONSE_BYTES + 1)
             .read_to_end(&mut bytes)
             .context("read Turnkey API response")?;
         ensure!(
-            bytes.len() as u64 <= MAX_CHECK_OUTPUT_BYTES,
+            bytes.len() as u64 <= MAX_RESPONSE_BYTES,
             "Turnkey API response exceeds 4 MiB"
         );
         ensure!(

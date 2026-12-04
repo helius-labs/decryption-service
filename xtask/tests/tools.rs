@@ -1,10 +1,8 @@
-//! Release verification subprocess timeout, reaping, and output-cap tests (INV-21).
+//! `tvc` invocation and the stamped Turnkey deployment query (INV-21).
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::process::Command;
 use std::thread;
-use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -13,55 +11,22 @@ use p256::ecdsa::{DerSignature, SigningKey, VerifyingKey};
 use serde_json::Value;
 use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex};
 
-use crate::tools::{
-    capture_check, tvc_non_interactive, tvc_non_interactive_json, wait_for_check, Credentials,
-};
+use crate::tools::{last_line, tvc, Credentials};
 
 #[test]
-fn tvc_non_interactive_places_flag_before_subcommand_and_option_values() {
-    let mut cmd = tvc_non_interactive(&["deploy", "create", "--config-file"]);
-    cmd.arg("/tmp/descriptor.json");
+fn tvc_places_its_global_flags_before_the_subcommand() {
+    let cmd = tvc(&["deploy", "get-status", "--deploy-id", "dep-1"]);
     assert_eq!(cmd.get_program(), "tvc");
     assert!(cmd.get_args().eq([
-        "--non-interactive",
-        "deploy",
-        "create",
-        "--config-file",
-        "/tmp/descriptor.json",
-    ]));
-
-    let mut json_cmd = tvc_non_interactive_json(&["deploy", "create", "--config-file"]);
-    json_cmd.arg("/tmp/descriptor.json");
-    assert_eq!(json_cmd.get_program(), "tvc");
-    assert!(json_cmd.get_args().eq([
         "--non-interactive",
         "--message-format",
         "json",
         "deploy",
-        "create",
-        "--config-file",
-        "/tmp/descriptor.json",
+        "get-status",
+        "--deploy-id",
+        "dep-1",
     ]));
-}
-
-#[test]
-fn a_timed_out_release_check_is_killed_and_reaped() {
-    let mut child = Command::new("sh")
-        .args(["-c", "exec sleep 60"])
-        .spawn()
-        .unwrap();
-    let error = wait_for_check(&mut child, Duration::from_millis(20)).unwrap_err();
-    assert!(error.to_string().contains("release check timed out"));
-    assert!(!child.try_wait().unwrap().unwrap().success());
-}
-
-#[test]
-fn release_check_capture_rejects_excess_output() {
-    let error =
-        capture_check(Command::new("head").args(["-c", "4194305", "/dev/zero"])).unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("release check output exceeds 4 MiB"));
+    assert_eq!(last_line(b"{\"a\":1}\n{\"b\":2}\n\n"), b"{\"b\":2}");
 }
 
 #[test]

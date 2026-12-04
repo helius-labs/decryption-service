@@ -7,12 +7,13 @@ use std::process::Command;
 use serde_json::json;
 use spr_decryption_wire::protocol::Network;
 
+use super::trust::{approved_for, devnet_trust};
 use crate::config::{ReleaseConfig, ReleaseContext};
 use crate::deploy::cutover::failed_cutover_hint;
 use crate::deploy::image::{
     image_digest, normalize_deployment_image, parse_repo_digest, provenance_command,
 };
-use crate::deploy::manifest::DeploymentSummary;
+use crate::deploy::manifest::Approved;
 use crate::deploy::review::{confirm_operator_approval, format_review_diff};
 use crate::deploy::tvc::{
     check_candidate_nonce, is_retryable_tvc_error, parse_deployment_ids, parse_deployment_ready,
@@ -332,29 +333,25 @@ fn candidate_nonce_floor_typed_confirmation_review_diff_and_failed_cutover_hint_
     assert!(confirm_operator_approval("dep-123", false, Cursor::new("approve dep-999\n")).is_err());
     assert!(confirm_operator_approval("dep-123", false, Cursor::new("")).is_err());
 
-    let summary = |id: &str, nonce: u32, hash: &str| DeploymentSummary {
-        deploy_id: id.into(),
-        container_url: format!("ghcr.io/helius-labs/decryption-service@sha256:{hash}"),
-        qos_version: "0.12.1".into(),
+    let deployment = |nonce: u32, hash: &str| Approved {
         executable_digest: hash.into(),
-        manifest_digest: "11".repeat(32),
         manifest_nonce: nonce,
-        pivot_args: vec!["--network".into(), "mainnet".into()],
-        manifest_set_threshold: 2,
-        manifest_set_members: vec!["op-1".into(), "op-2".into()],
-        share_set_threshold: 2,
+        ..approved_for(&devnet_trust())
     };
-    let live = summary("dep-old", 3, &"aa".repeat(32));
-    let cand = summary("dep-new", 4, &"bb".repeat(32));
-    let upgrade_diff = format_review_diff(Some(&live), &cand, &"a".repeat(40));
-    assert!(upgrade_diff.contains("dep-old -> dep-new"));
-    assert!(upgrade_diff.contains("3 -> 4"));
-    assert!(upgrade_diff.contains(&"aa".repeat(32)));
-    assert!(upgrade_diff.contains(&"bb".repeat(32)));
+    let (live, cand) = (
+        deployment(3, &"aa".repeat(32)),
+        deployment(4, &"bb".repeat(32)),
+    );
+    let commit = "a".repeat(40);
+    let upgrade_diff = format_review_diff(Some(("dep-old", &live)), ("dep-new", &cand), &commit);
+    assert!(upgrade_diff.contains("deploy_id: dep-old -> dep-new"));
+    assert!(upgrade_diff.contains("manifest_nonce: 3 -> 4"));
+    assert!(upgrade_diff.contains(&format!("{} -> {}", "aa".repeat(32), "bb".repeat(32))));
+    assert!(upgrade_diff.contains("(unchanged)"));
 
-    let initial_diff = format_review_diff(None, &cand, &"a".repeat(40));
+    let initial_diff = format_review_diff(None, ("dep-new", &cand), &commit);
     assert!(initial_diff.contains("initial deployment"));
-    assert!(initial_diff.contains("dep-new"));
+    assert!(initial_diff.contains("deploy_id: dep-new\n"));
 
     let hint = failed_cutover_hint(Some("dep-old"));
     assert!(hint.contains("tvc app set-live-deploy --deploy-id dep-old"));
