@@ -205,7 +205,7 @@ impl ReleaseContext<'_> {
                 approve_hosted_deployment(deploy_id, &operator_id, !args.yes)?;
             }
             if args.provision {
-                provision_hosted_share(deploy_id, &operator_id, Instant::now())?;
+                provision_hosted_share(deploy_id, &operator_id, !args.yes, Instant::now())?;
             }
         } else {
             let operators = &self.app.hosted_operators;

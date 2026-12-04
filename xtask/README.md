@@ -63,8 +63,8 @@ cargo xtask review ... --approve --operator-id "$operator"    # tvc deploy appro
 cargo xtask review ... --provision --operator-id "$operator"  # tvc deploy provision
 ```
 
-Both ask you to type `approve <deploy_id>` first, and `tvc deploy approve` then
-shows the manifest and asks again. `--yes` skips both prompts and is rejected
+Both ask you to type `approve <deploy_id>` first, and `tvc` then shows the
+manifest and asks again. `--yes` skips both prompts and is rejected
 on mainnet. Provision once approvals reach `quorumThreshold`.
 
 ### `promote`
