@@ -281,12 +281,12 @@ The enclave returns a UTXO key only in this operation, and only for a salt it dr
    4. `0 < expiry_ms - not_before_ms <= 30 minutes` and `not_before_ms <= now < expiry_ms` (`400`).
    5. `grant.signature` verifies strictly under `grant.owner` over the View grant message (`400`).
    6. The owner is `grant.owner`.
-6. For every item: `salt` is 16 bytes and `slot_index` fits in `u32` (`400`).
+6. For every item: `label` is `Transfer`, `salt` is 16 bytes and `slot_index` fits in `u32` (`400`).
 
 **Processing**
 
 1. Derive the owner's nullifier secret.
-2. Decrypt every item in order with the UTXO key derived from the owner's address and the item's `salt` (see [UTXO cipher](#utxo-cipher)). If one fails, wipe the plaintexts already decrypted and fail the request.
+2. Decrypt every item in order with the UTXO key derived from the owner's address and the item's `salt` (see [UTXO cipher](#utxo-cipher)). On any failure, wipe the plaintexts already decrypted and fail the request.
 3. Return `nullifier_secret` and `plaintexts`. A request with no items returns only `nullifier_secret`.
 
 ### Errors
@@ -296,7 +296,7 @@ Error bodies are `{"error": "<code>"}`. They are deliberately generic and do not
 
 | Status | Code               | When                                                                                                                                      |
 | ------ | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `400`  | `InvalidRequest`   | Wrong content type, malformed or non-canonical JSON, unknown field, bad project ID, bad signature, grant, or item, or a body that stalls. |
+| `400`  | `InvalidRequest`   | Wrong content type, malformed or non-canonical JSON, unknown field, bad project ID, bad address list, signature, grant, or item, or a body that stalls. |
 | `404`  | `NotFound`         | Unknown path.                                                                                                                             |
 | `405`  | `MethodNotAllowed` | Wrong method on a known path.                                                                                                             |
 | `413`  | `RequestTooLarge`  | Body over the limit.                                                                                                                      |
@@ -310,7 +310,7 @@ Both clients report a non-2xx status under the same names: `OperationRateLimited
 
 ### Key derivation
 
-Every derivation is HKDF-SHA256 with an empty HKDF salt. `address` is the owner's raw 32-byte Ed25519 public key, and `salt` is the 16-byte salt of the `EncryptionKeys` reply.
+Every derivation is HKDF-SHA256 with an empty HKDF salt. `address` is the owner's raw 32-byte Ed25519 public key, and `salt` is the transaction's 16-byte salt: the one in the `EncryptionKeys` reply, or the item's `salt` in `Decrypt`.
 
 
 | Input key          | `info`                                                    | Output                                                                                    |
@@ -326,7 +326,7 @@ Every derivation is HKDF-SHA256 with an empty HKDF salt. `address` is the owner'
 A UTXO for an address is encrypted with that address's UTXO key, using AES-256-CTR. The UTXO key takes the place of `tx_key` in SPR's `ConfidentialAes` schedule. The cipher has no authentication tag (see [Limitations](#limitations) 8).
 
 ```text
-okm = HKDF-SHA3-512(salt = empty, ikm = utxo_key, info = "TSPP/aes/tx" || salt[16] || slot:u32be, 44)
+okm = HKDF-SHA3-512(hkdf_salt = empty, ikm = utxo_key, info = "TSPP/aes/tx" || salt[16] || slot:u32be, 44)
 key = okm[0..32], nonce = okm[32..44], counter_start = nonce || 0x00000002
 ```
 
