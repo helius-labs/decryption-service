@@ -42,7 +42,7 @@ The decryption service lets anyone send a Solana Privacy Rings (SPR) UTXO to a S
 | Manifest         | QOS `ManifestV2`     | The description of one deployment: binary hash, launch arguments, PCR0 to PCR3, namespace, Quorum public key, and operator set. A threshold of operators approve it. |
 | Trust pin        | Pinned config        | `NetworkTrust`, one per network, compiled into both clients: the namespace, the operator set and its threshold, the Quorum key, and the request key.                 |
 | Boot Proof       | Attestation          | A replica's Nitro attestation document, its operator-approved manifest, and its ephemeral public key.                                                                |
-| App Proof        | Signature            | A replica's ephemeral-key signature over the digests of one request and its reply.                                                                                   |
+| App Proof        | Signature            | A replica's ephemeral-key signature over the digests of one request and its reply, or over the request key.                                                          |
 
 
 ## User Flows
@@ -149,13 +149,13 @@ pub enum ServiceOperation {          // tagged by "type"
     EncryptionKeys { recipients: Vec<KeyRecipient> }, // 1 to 16, no (address, tag) pair twice
     Decrypt {
         signer: String,
-        signature: [u8; 64],
+        signature: Vec<u8>,          // scheme[1] || signature data
         items: Vec<DecryptItem>,
         grant: Option<Box<ViewGrant>>, // omitted when absent
     },
     Export {
         owner: String,
-        signature: [u8; 64],
+        signature: Vec<u8>,          // scheme[1] || signature data
     },
 }
 
@@ -178,7 +178,7 @@ pub struct ViewGrant {
     pub network: Network,            // "devnet" | "mainnet"
     pub not_before_ms: u64,
     pub expiry_ms: u64,
-    pub signature: [u8; 64],
+    pub signature: Vec<u8>,          // scheme[1] || signature data
 }
 
 pub struct EncryptedResponse {
@@ -208,7 +208,7 @@ pub struct RecipientKeys {
 pub struct AppProof {
     pub scheme: String,              // "SIGNATURE_SCHEME_EPHEMERAL_KEY_P256"
     pub public_key: Vec<u8>,         // 130-byte ephemeral public key: encryption half || signing half
-    pub proof_payload: String,       // JCS(OperationProofPayload)
+    pub proof_payload: String,       // JCS(OperationProofPayload) or JCS(RequestKeyProofPayload)
     pub signature: Vec<u8>,          // 64-byte raw low-S P-256 over proof_payload
 }
 
@@ -231,7 +231,9 @@ Digests:
 | `view_grant_digest` | `H("SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1", JCS(ViewGrant))`, with `signature` left out.             |
 
 
-Owner and grantee signatures are Ed25519 over a Solana off-chain message v0 with one signer:
+An owner or grantee signature starts with a scheme byte, numbered as in [SIMD-0759](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0759-typed-transaction-signers.md). The enclave accepts only `0x00`, Ed25519, followed by the 64-byte signature, and rejects any other scheme or length (`400`).
+
+The signed message is a Solana off-chain message v0 with one signer:
 
 
 | Message    | Application domain                                 | Payload                                                             |
@@ -342,6 +344,11 @@ The enclave returns a UTXO key only in this operation, and only for a salt it dr
 
 #### 5. `GET /v1/decryption/request-key`
 
+**Checks**
+
+1. The replica has loaded its Boot Proof (`503`).
+2. The request has no body (`413`).
+
 **Response**
 
 ```json
@@ -358,6 +365,8 @@ pub struct RequestKeyProofPayload {
 }
 ```
 
+The reply is fixed for the life of the replica. Every replica with the same Quorum key returns the same request key.
+
 ### Errors
 
 Error bodies are `{"error": "<code>"}`. They are generic and do not reveal whether an address or key exists.
@@ -368,12 +377,12 @@ Error bodies are `{"error": "<code>"}`. They are generic and do not reveal wheth
 | `400`  | `InvalidRequest`   | Wrong content type, malformed or non-canonical JSON, unknown field, bad project ID, bad recipient list, signature, grant, or item, or a body that stalls. |
 | `404`  | `NotFound`         | Unknown path.                                                                                                                                             |
 | `405`  | `MethodNotAllowed` | Wrong method on a known path.                                                                                                                             |
-| `413`  | `RequestTooLarge`  | Body over the limit.                                                                                                                                      |
+| `413`  | `RequestTooLarge`  | Body over the limit, or any body on a `GET` route.                                                                                                        |
 | `429`  | `RateLimited`      | No in-flight slot.                                                                                                                                        |
 | `503`  | `Unavailable`      | No Boot Proof, stale clock, oversized result, or an internal failure.                                                                                     |
 
 
-This table is the enclave's. On the public hosts the edge proxy answers some requests itself, with its own plain-text bodies: `401` without a valid API key, `404` for any path other than `/v1/decryption/operations` (so routes 2 and 3 are not reachable there), `405` for another method, `400` for a body over 10 MiB, and `429` when the caller's rate budget is spent. Clients rely on the status only.
+This table is the enclave's. On the public hosts the edge proxy answers some requests itself, with its own plain-text bodies: `401` without a valid API key, `404` for any path other than `/v1/decryption/operations` (so `/v1/decryption/request-key` and `/health` are not reachable there), `405` for another method, `400` for a body over 10 MiB, and `429` when the caller's rate budget is spent. Clients rely on the status only.
 
 Both clients report a non-2xx status under the same names: `OperationRateLimited` for `429`, `OperationUnavailable` for `5xx`, and `OperationRejected` for any other status.
 
@@ -495,7 +504,7 @@ At startup the service refuses to run unless:
 4. Its command line equals `pivot.args` exactly: `--host`, `--port`, `--network`, `--security-domain-id`, and `--release-id`.
 5. The Nitro Secure Module returns an attestation document whose `user_data` is the manifest hash, whose `public_key` is the ephemeral public key, with no `nonce` and a positive `timestamp`.
 
-The service then serializes its Boot Proof once and derives `service_seed` once. Both last for the life of the replica.
+The service then serializes its Boot Proof, derives `service_seed` and the request key, and signs the `RequestKeyProofPayload`. It does this once and keeps the results for the life of the replica.
 
 ### Clock
 
@@ -522,14 +531,17 @@ Turnkey ingress speaks HTTP/1 only. The service handles one request per connecti
 ### Release tracks
 
 
-| Track            | What changes                                                                      | Operators             | SDK release |
-| ---------------- | --------------------------------------------------------------------------------- | --------------------- | ----------- |
-| Image build      | The published image and its provenance.                                           | No                    | No          |
-| Enclave upgrade  | The binary a network's app runs, including a new QOS image with new PCR0 to PCR3. | Approve and provision | No          |
-| Trust pin change | The operator set, its threshold, the namespace, or the Quorum key.                | Yes                   | Yes         |
+| Track            | What changes                                                                        | Operators             | SDK release |
+| ---------------- | ----------------------------------------------------------------------------------- | --------------------- | ----------- |
+| Image build      | The published image and its provenance.                                             | No                    | No          |
+| Enclave upgrade  | The binary a network's app runs, including a new QOS image with new PCR0 to PCR3.   | Approve and provision | No          |
+| Trust pin change | The operator set, its threshold, the namespace, the Quorum key, or the request key. | Yes                   | Yes         |
 
 
-`cargo xtask trust <network> --deploy-id <id>` writes the pin from the manifest of a `READY` deployment whose operator set matches `release.json`. It takes the request key from that deployment's [request key route](#5-get-v1decryptionrequest-key) after verifying the Boot Proof and App Proof.
+`cargo xtask trust <network> --deploy-id <id>` writes the pin from the manifest of a `READY` deployment whose operator set matches `release.json`. It takes the request key from the [request key route](#5-get-v1decryptionrequest-key) and verifies the reply before writing the pin:
+
+1. The Boot Proof passes stages 1 and 2 of [Client Verification](#client-verification), with that deployment's namespace, operator set and Quorum key as the pinned values.
+2. The App Proof passes checks 1 and 2 of stage 3, and its payload is a `RequestKeyProofPayload` with `type` `spr.decryption_service.request_key.v1`.
 
 ## Privacy Properties
 
@@ -577,7 +589,7 @@ Turnkey ingress speaks HTTP/1 only. The service handles one request per connecti
 9. **No item cap.** A batch is bounded only by the 10 MiB request limit. The edge proxy cannot see the operation or item count in a request, only its size.
 10. **Grants depend on the enclave clock.** Requests that include a grant fail while the clock anchor is stale.
 11. **No client-side build revocation.** A client accepts any build the pinned operators approved for the pinned namespace and Quorum key, including an old one. Revoking a build means shutting its deployment down and not provisioning it again; a hard cut needs a Quorum key rotation.
-12. **Trust pin changes need an SDK release.** Changing the operator set, its threshold, or the Quorum key means shipping new clients.
+12. **Trust pin changes need an SDK release.** The pin is compiled into both clients, so changing it means shipping new ones.
 13. **TypeScript chain validation.** `@turnkey/crypto` checks certificate signatures up to the pinned root, and the root's validity at the App Proof's `timestampMs`: no validity periods for the leaf or intermediates, no CA or path-length constraints, and no attestation freshness. The Rust client validates the leaf and intermediates at the attestation timestamp, but not the root's own validity period. Neither client checks key usage.
 14. **Lenient attestation parsing.** Turnkey's libraries parse the attestation CBOR leniently before they check its signature.
 15. **No certificate revocation.** Neither client checks revocation of the Nitro certificate chain.
