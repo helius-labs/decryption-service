@@ -36,6 +36,11 @@ test-isolation:
 bench:
     cargo bench -p spr-decryption-service --bench decrypt --features bench
 
+# A private transfer on chain; `network` is `localnet` or `devnet`. Not part of `just ci`:
+# tests/README.md says what each network needs.
+test-e2e network="localnet":
+    cargo test --locked --manifest-path tests/e2e/Cargo.toml --test transfer {{network}} -- --ignored --nocapture
+
 regenerate-wire-fixtures:
     cargo test --locked -p spr-decryption-wire --test conformance regenerate_content_addressed_fixtures -- --ignored --exact
 
