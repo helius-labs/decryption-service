@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use qos_nsm::NsmProvider;
 use qos_p256::P256Pair;
-use serde_json::value::RawValue;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -18,7 +17,7 @@ use crate::enclave::clock::{NsmClock, NSM_MAX_STALENESS};
 use crate::enclave::Service;
 use crate::http::limits::ConcurrencyLimits;
 use crate::http::serve_until;
-use crate::tests::self_attestation_and_limits::{public_keys_body, ControllableNsm};
+use crate::tests::self_attestation_and_limits::{encryption_keys_body, ControllableNsm};
 use crate::tests::testing;
 
 /// Small enough that a multi-megabyte response cannot hide in the kernel.
@@ -177,10 +176,10 @@ async fn unfinished_headers_close_the_connection_after_30_seconds() {
 /// `idle` on the server's clock, then reads. Returns the body bytes received and promised.
 async fn body_read_after(idle: Duration) -> (usize, usize) {
     const BOOT_PROOF_BYTES: usize = 4 * 1024 * 1024;
-    let mut service = service();
+    let service = service();
     let boot_proof = format!("\"{}\"", "a".repeat(BOOT_PROOF_BYTES));
-    service.boot_proof = Some(Arc::from(RawValue::from_string(boot_proof).unwrap()));
-    let body = public_keys_body(&service, &[0x99; 32]);
+    let service = testing::attested_by(service, &boot_proof);
+    let body = encryption_keys_body(&service, &[0x99; 32]);
     let server = start(Arc::new(service));
     let stream = connect(server.addr).await;
     write_all(&stream, operations_head(body.len()).as_bytes()).await;

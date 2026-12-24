@@ -1,43 +1,57 @@
 //! Enclave deterministic key derivation and domain separation tests (INV-03).
 
 use qos_p256::P256Pair;
-use spr_decryption_wire::encoding::encode_lower_hex;
+use spr_decryption_wire::encoding::{decode_lower_hex_array, encode_lower_hex};
+use spr_decryption_wire::frame::FrameSecretKey;
 use zeroize::Zeroizing;
 
-use crate::ops::keys::{derive, master_seed};
+use crate::ops::keys::{nullifier_public_key, request_key, service_seed, user_seed};
 
 #[test]
-fn keys_separate_addresses_and_seeds() {
-    let keys = derive(&[7; 32], &[1; 32]);
-    let other_address = derive(&[7; 32], &[2; 32]);
-    let other_seed = derive(&[8; 32], &[1; 32]);
-    for other in [other_address, other_seed] {
-        assert_ne!(keys.viewing.secret_bytes(), other.viewing.secret_bytes());
-        assert_ne!(keys.nullifier.secret(), other.nullifier.secret());
+fn seeds_separate_addresses_and_quorum_keys() {
+    let seed = user_seed(&Zeroizing::new([7; 32]), &[1; 32]);
+    let other_address = user_seed(&Zeroizing::new([7; 32]), &[2; 32]);
+    let other_service = user_seed(&Zeroizing::new([8; 32]), &[1; 32]);
+    let key = seed.utxo_key(&[3; 32], &[4; 16]);
+    for other in [other_address, other_service] {
+        assert_ne!(seed, other);
+        assert_ne!(seed.nullifier_secret(), other.nullifier_secret());
+        assert_ne!(key, other.utxo_key(&[3; 32], &[4; 16]));
     }
+    assert_ne!(
+        request_key(&Zeroizing::new([7; 32])).public_key(),
+        request_key(&Zeroizing::new([8; 32])).public_key()
+    );
 }
 
-/// Pins the derivation; checked against an independent HKDF and X25519.
+/// Pins the derivation; checked against an independent HKDF-SHA3-512 in Python. Changing any of
+/// these values loses every UTXO already encrypted to an address.
 #[test]
 fn derivation_vectors() {
-    let keys = derive(&[0x5a; 32], &[0x11; 32]);
+    let quorum = P256Pair::from_master_seed(&Zeroizing::new([0x11; 32])).unwrap();
+    let seed = service_seed(&quorum);
     assert_eq!(
-        [
-            encode_lower_hex(keys.viewing.secret_bytes().as_slice()),
-            encode_lower_hex(keys.viewing.pubkey().as_bytes()),
-            encode_lower_hex(keys.nullifier.secret().as_slice()),
-            encode_lower_hex(&keys.nullifier.pubkey().unwrap()),
-        ],
-        [
-            "705f5cdb4710d0ec61f3c31de8ab02aca7e7ed958fec7eb07fe99b4e67c7c24e",
-            "0402822462ef6f30c21475fb5ad701e4de02c6ab4074065947e28573b5746a5578",
-            "35236554a7963d61dcccaa23074d5f27e5e0e2295f055c54fcc8f66b767e4d",
-            "0cc1419c0a0cad87eae0f0708e01227c8ae90c43581c4965f40cab6157fcce8a",
-        ]
+        encode_lower_hex(seed.as_slice()),
+        "77a8cc0588d7dedd9195238129214ac0f3a204d6b7618acc048077cb152247ab"
     );
-    let quorum = P256Pair::from_master_seed(&Zeroizing::new([0x5a; 32])).unwrap();
     assert_eq!(
-        encode_lower_hex(master_seed(&quorum).as_slice()),
-        "324d90caf8a817fc7860be3d9e975f9fe977764a751f612d3195b5370a87bbc4"
+        encode_lower_hex(user_seed(&seed, &[7; 32]).as_bytes()),
+        "c989e9eac27a426776143d1a83b4a2f0d68f61d8c7a43c786d1c0cded0173432"
     );
+    let key_generation_seed = decode_lower_hex_array(concat!(
+        "c6f0a0eedf5bec750da0677a2f9dbd91fb45969820c2507e7018ce38967e30df",
+        "f418c17503bc1fabebe0062b8c2773d8d5925e54b0a4216ce0a651203146189f",
+    ))
+    .unwrap();
+    assert_eq!(
+        request_key(&seed).public_key(),
+        FrameSecretKey::from_seed(&key_generation_seed).public_key()
+    );
+}
+
+#[test]
+fn the_nullifier_public_key_is_the_one_of_the_secret() {
+    let seed = user_seed(&Zeroizing::new([7; 32]), &[1; 32]);
+    let key = spr_keypair::NullifierKey::from_secret(*seed.nullifier_secret());
+    assert_eq!(nullifier_public_key(&seed).unwrap(), key.pubkey().unwrap());
 }

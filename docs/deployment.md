@@ -11,7 +11,7 @@ flowchart TB
   Ops["Operators (local CLI + Turnkey-hosted operators)<br/>Verify provenance / reproducible hash + ManifestV2<br/>Approve manifest, provision hosted shares, promote"]
   TVC["Turnkey TVC (one app per network)<br/>Hosts Nitro enclave replicas<br/>Self-serves Boot Proof via /dev/nsm"]
   Edge["Helius Edge Proxy (Gatekeeper)<br/>Authenticates API keys, meters, forwards /v1/decryption/operations"]
-  SDK["Wallet SDK (Rust / TS)<br/>Pins NetworkTrust (operator set, namespace, Quorum key)<br/>Verifies manifest approvals, Boot Proof, App Proof"]
+  SDK["Wallet SDK (Rust / TS)<br/>Pins NetworkTrust (operator set, namespace, Quorum key, request key)<br/>Verifies manifest approvals, Boot Proof, App Proof"]
 
   CI --> GHCR
   GHCR --> TVC
@@ -45,7 +45,7 @@ See [Release tracks](spec.md#release-tracks) for which changes need an SDK relea
 2. Create the hosted threshold Quorum key: `tvc keys create-quorum-key --threshold 2 --operator-ids <op1>,<op2>,<op3>`.
 3. Wire those `existingOperatorIds` into `manifestSetParams` and `shareSetParams` (`threshold: 2`, `enableEgress: false`, `dangerousEnableDebugModeDeployments: false`) in `decryption-service/deploy/<network>/decryption-service-<network>.app.json`, and run `tvc app create --config-file ...`.
 4. Record `appId`, `endpoint`, `securityDomainId`, `quorumThreshold`, and `hostedOperators` in `decryption-service/deploy/release.json`. Optionally set `replicas`, the number of enclave replicas a deployment requests: devnet runs 1, mainnet needs at least 2, and Turnkey's default applies when it is absent. The count is fixed per deployment, so changing it means deploying again.
-5. After the first deployment is approved and live, run `cargo xtask trust <network> --deploy-id <id>` to write `wire/trust/<network>.json`, and release the SDKs. The command requires the deployment to be `READY` and its manifest set to match `release.json` (threshold `quorumThreshold`, aliases the `hostedOperators` names). `mainnet.json` is `null` until then, so mainnet clients fail closed with `TrustNotPinned`.
+5. After the first deployment is approved and live, run `cargo xtask trust <network> --deploy-id <id>` to write `wire/trust/<network>.json`, and release the SDKs. The command requires the deployment to be `READY` and its manifest set to match `release.json` (threshold `quorumThreshold`, aliases the `hostedOperators` names). It takes the request key from the live replica, verified against that deployment's manifest. A network's file is `null` until then, so its clients fail closed with `TrustNotPinned`.
 
 ### Invariants enforced by the release commands
 
@@ -83,4 +83,4 @@ Keep-alive can be turned back on once Turnkey confirms the ingress idle timeout:
 - **Quorum key restore:** Rehearse provisioning the Turnkey-hosted Quorum key onto a fresh deployment and verify a previously encrypted UTXO still claims and sweeps.
 - **Operator (`manifestSet`) rotation:** Needs a new trust file and an SDK release. Update `hostedOperators` and `quorumThreshold` in `release.json` first, or `trust` refuses. Old clients refuse the new set and new clients refuse the old one, so cut over the deployment when the new SDKs are out.
 - **Emergency binary revocation:** Shut the affected Turnkey deployment down and do not provision it again. Clients cannot refuse an approved build on their own; a hard cut needs a Quorum key rotation.
-- **Quorum key rotation:** Changes derived viewing keys for all addresses and needs a new trust file; keep the previous enclave service running while recipients sweep existing UTXOs.
+- **Quorum key rotation:** Changes the request key and the derived keys of all addresses, and needs a new trust file; keep the previous enclave service running while recipients sweep existing UTXOs.

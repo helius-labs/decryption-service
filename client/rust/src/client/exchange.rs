@@ -1,28 +1,28 @@
 use base64::Engine;
-use qos_p256::encrypt::{P256EncryptPair, P256EncryptPublic};
 use serde::Deserialize;
 use spr_decryption_wire::constants::{
-    API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES, QOS_P256_PUBLIC_LEN,
-    SEC1_UNCOMPRESSED_LEN, SHA256_LEN,
+    API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES, SHA256_LEN,
 };
 use spr_decryption_wire::crypto::result_digest;
 use spr_decryption_wire::encoding::{decode_lower_hex_array, parse_strict_struct};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::frame::{FrameDomain, FramePublicKey, FrameSecretKey};
 use spr_decryption_wire::protocol::{
-    decrypt_message, encrypted_request_http_len, parse_canonical_operation_proof_payload,
-    parse_canonical_service_result, service_request_ref_digest_and_signed_len,
-    write_encrypted_request_jcs, write_service_request_ref_jcs, AppProof, DecryptItem,
-    DecryptedOutputs, EncryptedRequest, EncryptedResponse, OperationKind, ServiceOperationRef,
+    decrypt_message, encode_ed25519_signature, encrypted_request_http_len, export_message,
+    parse_canonical_operation_proof_payload, parse_canonical_service_result,
+    service_request_ref_digest_and_signed_len, write_encrypted_request_jcs,
+    write_service_request_ref_jcs, AppProof, DecryptItem, DecryptedOutputs, EncryptedRequest,
+    EncryptedResponse, IssuedKeys, KeyRecipient, Network, OperationKind, ServiceOperationRef,
     ServiceRequestRef, ServiceResult, ViewGrant, ADDRESS_LEN, SERVICE_PROOF_TYPE,
 };
-use spr_keypair::pubkey::PublicKey;
-use spr_keypair::x25519::X25519Pubkey;
-use spr_keypair::ShieldedAddress;
 
 use super::keys::grant_owner;
 use crate::attestation::BootProof;
-use crate::connection::{join, response_keypair, Session, Transport};
-use crate::{ClientError, OwnerSigner};
+use crate::connection::{join, Session, Transport};
+use crate::{ClientError, OwnerSigner, UserSeed};
+
+/// Builds what an owner signs for one operation.
+type Message = fn(&[u8; ADDRESS_LEN], Network, &[u8; SHA256_LEN]) -> Vec<u8>;
 
 /// The encrypted result in hex, with room for the proofs around it.
 const RESPONSE_HTTP_LIMIT: usize = MAX_ENCRYPTED_RESPONSE_BYTES as usize * 2 + 65_536 + 512 * 1024;
@@ -35,25 +35,35 @@ pub(crate) struct ExchangeClient<'a> {
     pub(crate) api_key: Option<&'a str>,
 }
 
-pub(super) fn fetch_address(
+/// One key per recipient, under the salt the enclave drew for this request.
+pub(crate) fn fetch_encryption_keys(
     client: ExchangeClient<'_>,
-    owner: &[u8; ADDRESS_LEN],
-) -> Result<ShieldedAddress, ClientError> {
-    let address = bs58::encode(owner).into_string();
-    let operation = ServiceOperationRef::PublicKeys { address: &address };
-    let ServiceResult::PublicKeys {
-        viewing_public_key,
-        nullifier_public_key,
-    } = exchange(client, operation, None)?.0
-    else {
-        return Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into());
+    recipients: &[KeyRecipient],
+) -> Result<(IssuedKeys, [u8; SHA256_LEN]), ClientError> {
+    let operation = ServiceOperationRef::EncryptionKeys { recipients };
+    match exchange(client, operation, None)? {
+        (ServiceResult::EncryptionKeys(issued), manifest_hash)
+            if issued.keys.len() == recipients.len() =>
+        {
+            Ok((issued, manifest_hash))
+        }
+        _ => Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into()),
+    }
+}
+
+pub(super) fn export_user_seed(
+    client: ExchangeClient<'_>,
+    owner: &dyn OwnerSigner,
+) -> Result<UserSeed, ClientError> {
+    let address = bs58::encode(owner.pubkey()).into_string();
+    let operation = ServiceOperationRef::Export {
+        owner: &address,
+        signature: None,
     };
-    Ok(ShieldedAddress {
-        signing_pubkey: PublicKey::from_ed25519(owner),
-        nullifier_pubkey: nullifier_public_key,
-        viewing_pubkey: X25519Pubkey::from_bytes(viewing_public_key)
-            .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?,
-    })
+    match exchange(client, operation, Some(owner))?.0 {
+        ServiceResult::Export(exported) => Ok(UserSeed::from_bytes(&exported.user_seed)),
+        _ => Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into()),
+    }
 }
 
 pub(super) fn decrypt_items_with(
@@ -79,21 +89,13 @@ pub(super) fn decrypt_items_with(
     };
     match exchange(client, operation, Some(signer))?.0 {
         ServiceResult::Decrypt(outputs) => Ok(outputs),
-        ServiceResult::PublicKeys { .. } => {
-            Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into())
-        }
+        _ => Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into()),
     }
 }
 
-fn seal_request(inner: &[u8], quorum_public_key: &[u8]) -> Result<String, ClientError> {
-    if quorum_public_key.len() != QOS_P256_PUBLIC_LEN {
-        return Err(TvcError::new(ErrorCode::InvalidPublicKey).into());
-    }
-    let quorum = P256EncryptPublic::from_bytes(&quorum_public_key[..SEC1_UNCOMPRESSED_LEN])
-        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
-    let ciphertext = quorum
-        .encrypt(inner)
-        .map_err(|_| TvcError::new(ErrorCode::InvalidPublicKey))?;
+fn seal_request(inner: &[u8], request_public_key: &[u8]) -> Result<String, ClientError> {
+    let ciphertext =
+        FramePublicKey::from_bytes(request_public_key)?.seal(FrameDomain::Request, inner)?;
     let encrypted = EncryptedRequest { ciphertext };
     let mut out = Vec::with_capacity(encrypted.ciphertext.len() * 2 + 32);
     write_encrypted_request_jcs(&mut out, &encrypted)?;
@@ -101,12 +103,12 @@ fn seal_request(inner: &[u8], quorum_public_key: &[u8]) -> Result<String, Client
 }
 
 fn open_service_result(
-    pair: &P256EncryptPair,
+    response_key: &FrameSecretKey,
     encrypted_result: &[u8],
 ) -> Result<ServiceResult, ClientError> {
-    let plaintext = pair
-        .decrypt(encrypted_result)
-        .map_err(|_| ClientError::InvalidEnvelope)?;
+    let plaintext = response_key
+        .open(FrameDomain::Response, encrypted_result)
+        .ok_or(ClientError::InvalidEnvelope)?;
     let plaintext = std::str::from_utf8(&plaintext)
         .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
     Ok(parse_canonical_service_result(plaintext)?)
@@ -137,7 +139,7 @@ fn bind_operation_proof(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WireBootProof {
+pub(crate) struct WireBootProof {
     aws_attestation_doc_b64: String,
     ephemeral_public_key_hex: String,
     qos_manifest_envelope_b64: String,
@@ -150,7 +152,13 @@ struct OperationAnswer {
     boot_proof: Option<WireBootProof>,
 }
 
-fn decode_boot_proof(wire: &WireBootProof) -> Option<BootProof> {
+/// An absent, null or undecodable Boot Proof is [`ErrorCode::BootProofUnverified`].
+pub(crate) fn decode_boot_proof(wire: Option<&WireBootProof>) -> Result<BootProof, TvcError> {
+    wire.and_then(decode_boot_proof_fields)
+        .ok_or(TvcError::new(ErrorCode::BootProofUnverified))
+}
+
+fn decode_boot_proof_fields(wire: &WireBootProof) -> Option<BootProof> {
     let base64 = base64::engine::general_purpose::STANDARD;
     Some(BootProof {
         attestation: base64.decode(&wire.aws_attestation_doc_b64).ok()?,
@@ -165,11 +173,7 @@ pub(crate) fn parse_operation_answer(
     let text =
         std::str::from_utf8(body).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
     let answer: OperationAnswer = parse_strict_struct(text)?;
-    let boot = answer
-        .boot_proof
-        .as_ref()
-        .and_then(decode_boot_proof)
-        .ok_or(TvcError::new(ErrorCode::BootProofUnverified))?;
+    let boot = decode_boot_proof(answer.boot_proof.as_ref())?;
     Ok((answer.response, boot))
 }
 
@@ -184,7 +188,8 @@ pub(crate) fn exchange(
     let trust = client.session.trust();
     let op_kind = operation.kind();
     // A fresh response key for every request: it is what makes `request_digest` unique.
-    let (pair, public) = response_keypair();
+    let response_key = FrameSecretKey::generate();
+    let public = response_key.public_key().to_bytes();
 
     let signature_bytes;
     let mut request = ServiceRequestRef {
@@ -200,19 +205,23 @@ pub(crate) fn exchange(
     }
 
     if let Some(signer) = signer {
-        let message = decrypt_message(&signer.pubkey(), trust.network, &digest);
-        signature_bytes = signer.sign_offchain(&message)?;
-        if let ServiceOperationRef::Decrypt {
-            signature: slot, ..
-        } = &mut request.operation
-        {
-            *slot = Some(&signature_bytes);
-        }
+        let (message, slot) = match &mut request.operation {
+            ServiceOperationRef::Decrypt { signature, .. } => {
+                (decrypt_message as Message, signature)
+            }
+            ServiceOperationRef::Export { signature, .. } => (export_message as Message, signature),
+            ServiceOperationRef::EncryptionKeys { .. } => {
+                return Err(ClientError::InvalidServiceConfig);
+            }
+        };
+        let message = message(&signer.pubkey(), trust.network, &digest);
+        signature_bytes = encode_ed25519_signature(&signer.sign_offchain(&message)?);
+        *slot = Some(&signature_bytes);
     }
 
     let mut inner = Vec::with_capacity(inner_len);
     write_service_request_ref_jcs(&mut inner, &request)?;
-    let wire = seal_request(&inner, &trust.quorum_public_key)?;
+    let wire = seal_request(&inner, &trust.request_public_key)?;
     if wire.len() as u64 > MAX_ENCRYPTED_REQUEST_BYTES {
         return Err(TvcError::new(ErrorCode::RequestTooLarge).into());
     }
@@ -238,6 +247,6 @@ pub(crate) fn exchange(
         &response.encrypted_result,
         op_kind,
     )?;
-    let result = open_service_result(&pair, &response.encrypted_result)?;
+    let result = open_service_result(&response_key, &response.encrypted_result)?;
     Ok((result, verified.manifest_hash))
 }

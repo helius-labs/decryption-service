@@ -18,6 +18,7 @@ use qos_p256::P256Pair;
 
 use crate::enclave::clock::NSM_MAX_STALENESS;
 use crate::enclave::{require_hosted_pivot, Service};
+use crate::ops::keys;
 use crate::tests::testing;
 
 // Synthetic v2 envelope serialized by qos_core 0.12.1's storage writer.
@@ -80,17 +81,19 @@ fn load_with_nsm(
 #[test]
 fn loads_hosted_qos_manifest_and_keys() {
     let service = load(0x11, ENVELOPE).unwrap();
-    let expected_quorum = P256Pair::from_master_seed(&[0x11; 32].into()).unwrap();
+    let quorum = P256Pair::from_master_seed(&[0x11; 32].into()).unwrap();
+    let service_seed = keys::service_seed(&quorum);
+    assert_eq!(service.service_seed, service_seed);
     assert_eq!(
-        service.quorum.public_key().to_bytes(),
-        expected_quorum.public_key().to_bytes()
+        service.request_key.public_key(),
+        keys::request_key(&service_seed).public_key()
     );
     let expected = P256Pair::from_master_seed(&[EPHEMERAL_SEED; 32].into()).unwrap();
     assert_eq!(
         service.ephemeral.public_key().to_bytes(),
         expected.public_key().to_bytes()
     );
-    assert!(service.boot_proof.is_some());
+    assert!(service.attested.is_some());
 }
 
 #[test]

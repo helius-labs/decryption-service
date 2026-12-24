@@ -1,15 +1,16 @@
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::SigningKey;
 use http::header::CONTENT_TYPE;
 use http::{Request, StatusCode};
 use qos_p256::P256Pair;
 use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::encoding::{jcs_serialize, parse_strict_json};
+use spr_decryption_wire::keys::{UserSeed, UtxoKey};
 use spr_decryption_wire::protocol::{
-    decrypt_message, service_request_digest, DecryptItem, DecryptLabel, DecryptedOutputs,
-    EncryptedRequest, Network, ServiceOperation, ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
+    decrypt_message, export_message, service_request_digest, DecryptItem, DecryptLabel,
+    DecryptedOutputs, EncryptedRequest, IssuedKeys, KeyRecipient, Network, ServiceOperation,
+    ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
 };
-use spr_keypair::viewing_key::random_salt;
-use spr_keypair::{NullifierKey, ViewingKey, X25519Pubkey};
+use spr_keypair::NullifierKey;
 use zeroize::Zeroizing;
 
 use crate::enclave::Service;
@@ -19,16 +20,15 @@ use crate::tests::testing;
 
 const NETWORK: Network = Network::Devnet;
 const RESPONSE_SECRET: [u8; 32] = [0x42; 32];
+/// The sender's owner tag in these tests.
+const TAG: [u8; 32] = [0x7a; 32];
 
 fn recipient_signer() -> SigningKey {
     SigningKey::from_bytes(&[5; 32])
 }
 
 fn response_public_key_bytes(secret: &[u8; 32]) -> Vec<u8> {
-    testing::response_key(secret)
-        .public_key()
-        .to_bytes()
-        .to_vec()
+    testing::response_key(secret).public_key().to_bytes()
 }
 
 fn other(network: Network) -> Network {
@@ -90,7 +90,7 @@ fn call(service: &Service, request: &ServiceRequest) -> Result<ServiceResult, Op
 fn decrypted(service: &Service, request: &ServiceRequest) -> DecryptedOutputs {
     match call(service, request).unwrap() {
         ServiceResult::Decrypt(outputs) => outputs,
-        ServiceResult::PublicKeys { .. } => panic!("expected a Decrypt result"),
+        other => panic!("expected a Decrypt result, got {other:?}"),
     }
 }
 
@@ -109,29 +109,52 @@ fn refused(service: &Service, request: &ServiceRequest) {
     );
 }
 
-fn public_keys(service: &Service, owner: &SigningKey) -> ServiceRequest {
-    request(
-        service,
-        ServiceOperation::PublicKeys {
-            address: base58(owner),
-        },
-    )
+fn recipient(owner: &SigningKey, tag: [u8; 32]) -> KeyRecipient {
+    KeyRecipient {
+        address: base58(owner),
+        tag,
+    }
+}
+
+fn encryption_keys(service: &Service, recipients: Vec<KeyRecipient>) -> ServiceRequest {
+    request(service, ServiceOperation::EncryptionKeys { recipients })
+}
+
+fn issued(service: &Service, recipients: Vec<KeyRecipient>) -> IssuedKeys {
+    match call(service, &encryption_keys(service, recipients)).unwrap() {
+        ServiceResult::EncryptionKeys(issued) => issued,
+        other => panic!("expected an EncryptionKeys result, got {other:?}"),
+    }
 }
 
 fn base58(owner: &SigningKey) -> String {
     bs58::encode(owner.verifying_key().to_bytes()).into_string()
 }
 
-/// The service viewing and nullifier public keys of `owner`.
-fn service_keys(service: &Service, owner: &SigningKey) -> ([u8; 33], [u8; 32]) {
-    let ServiceResult::PublicKeys {
-        viewing_public_key,
-        nullifier_public_key,
-    } = call(service, &public_keys(service, owner)).unwrap()
-    else {
-        panic!("expected a PublicKeys result");
+/// The nullifier public key a sender is given for `owner`.
+fn nullifier_public_key(service: &Service, owner: &SigningKey) -> [u8; 32] {
+    issued(service, vec![recipient(owner, TAG)]).keys[0].nullifier_public_key
+}
+
+/// An `Export` that `owner` signed for `network`.
+fn export(service: &Service, owner: &SigningKey, network: Network) -> ServiceRequest {
+    let mut request = request(
+        service,
+        ServiceOperation::Export {
+            owner: base58(owner),
+            signature: Vec::new(),
+        },
+    );
+    let message = export_message(
+        &owner.verifying_key().to_bytes(),
+        network,
+        &service_request_digest(&request).unwrap(),
+    );
+    let ServiceOperation::Export { signature, .. } = &mut request.operation else {
+        unreachable!()
     };
-    (viewing_public_key, nullifier_public_key)
+    *signature = testing::sign(owner, &message);
+    request
 }
 
 /// A `Decrypt` request for `items` that `owner` signed for `network`.
@@ -145,7 +168,7 @@ fn decrypt(
         service,
         ServiceOperation::Decrypt {
             signer: base58(owner),
-            signature: [0; 64],
+            signature: Vec::new(),
             items,
             grant: None,
         },
@@ -158,28 +181,36 @@ fn decrypt(
     let ServiceOperation::Decrypt { signature, .. } = &mut request.operation else {
         unreachable!()
     };
-    *signature = owner.sign(&message).to_bytes();
+    *signature = testing::sign(owner, &message);
     request
 }
 
-fn transfer_output(viewing_public_key: [u8; 33], plaintext: &[u8], slot: u32) -> DecryptItem {
-    let transaction = ViewingKey::new();
-    let salt = random_salt();
+/// What a sender does: asks the service for `owner`'s key and encrypts `plaintext` with it.
+fn transfer_output(
+    service: &Service,
+    owner: &SigningKey,
+    plaintext: &[u8],
+    slot: u32,
+) -> DecryptItem {
+    let issued = issued(service, vec![recipient(owner, TAG)]);
     DecryptItem {
-        ciphertext: transaction
-            .encrypt_slot(
-                &X25519Pubkey::from_bytes(viewing_public_key).unwrap(),
-                plaintext,
-                salt,
-                slot,
-            )
-            .unwrap(),
-        ephemeral_viewing_public_key: transaction.pubkey().as_bytes().to_vec(),
-        salt: salt.to_vec(),
+        ciphertext: UtxoKey::from_bytes(&issued.keys[0].utxo_key).encrypt(
+            plaintext,
+            &issued.salt,
+            slot,
+        ),
+        tag: TAG,
+        salt: issued.salt.to_vec(),
         slot_index: slot.into(),
         label: DecryptLabel::Transfer,
     }
 }
+
+#[path = "encryption_keys.rs"]
+mod encryption_keys;
+
+#[path = "export.rs"]
+mod export;
 
 #[path = "owner_authorization.rs"]
 mod owner_authorization;

@@ -1,11 +1,11 @@
-import { hostedService, owner, sameBytes, utxoFor } from "../src/lib.js";
+import { hostedService, owner, sameBytes, utxosFor } from "../src/lib.js";
 
 const service = hostedService();
-const keys = await service.keys(await owner());
+const signer = await owner();
+const keys = service.keys(signer);
 try {
   const plaintext = new TextEncoder().encode("ten usdc");
-  const opened = await keys.decrypt([utxoFor(keys.address().viewingPublicKey, plaintext, 0)]);
-  const utxo = opened[0];
+  const [utxo] = await keys.decrypt(await utxosFor(service, signer.address, [plaintext]));
   if (utxo === undefined || !sameBytes(utxo, plaintext)) process.exit(1);
   console.log(`ok plaintext=${new TextDecoder().decode(utxo)}`);
 } finally {

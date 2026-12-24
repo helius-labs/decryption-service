@@ -1,40 +1,79 @@
-//! `keys` fetches the public keys only. The first `Decrypt` returns both the
-//! plaintexts and the nullifier secret; requesting the secret before opening
-//! any UTXO sends one empty `Decrypt`.
+//! The keys of one send, and the keys that open an owner's UTXOs. The first `Decrypt` returns
+//! both the plaintexts and the nullifier secret; requesting the secret before opening any UTXO
+//! sends one empty `Decrypt`.
 
-use hkdf::Hkdf;
-use sha2::Sha256;
 use spr_decryption_wire::constants::SHA256_LEN;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::keys::UtxoKey;
 use spr_decryption_wire::protocol::{
-    accept_view_grant_window, view_grant_digest, view_grant_message, DecryptItem, DecryptLabel,
-    DecryptedOutputs, Network, ViewGrant, ADDRESS_LEN, ED25519_SIGNATURE_LEN, NULLIFIER_SECRET_LEN,
-    X25519_PUBLIC_KEY_LEN,
+    accept_view_grant_window, encode_ed25519_signature, view_grant_digest, view_grant_message,
+    DecryptItem, DecryptLabel, DecryptedOutputs, IssuedKeys, Network, ViewGrant, ADDRESS_LEN,
+    NULLIFIER_SECRET_LEN, SALT_LEN, TAG_LEN,
 };
 use spr_decryption_wire::trust::NetworkTrust;
-use spr_keypair::ShieldedAddress;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::exchange::{decrypt_items_with, ExchangeClient};
 use crate::{ClientError, OwnerSigner};
 
-const TX_KEY_LABEL: &[u8] = b"TSPP/decryption-service/tx_key/v1";
+/// A Solana address to send to, and the tag the sender publishes with the output: its own owner
+/// tag, or the output's view tag in an anonymous transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Recipient {
+    pub address: [u8; ADDRESS_LEN],
+    pub tag: [u8; TAG_LEN],
+}
+
+/// The keys of one transaction. The service never issues them again: use them once, and request
+/// new ones when the transaction is rebuilt.
+#[derive(Debug, Clone)]
+pub struct SendKeys {
+    /// Published as the transaction's salt.
+    pub salt: [u8; SALT_LEN],
+    /// In the order of the recipients asked for.
+    pub keys: Vec<RecipientKey>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecipientKey {
+    /// Encrypts the recipient's UTXOs, with [`SendKeys::salt`] and each output's slot index.
+    pub utxo_key: UtxoKey,
+    pub nullifier_public_key: [u8; SHA256_LEN],
+}
+
+impl From<IssuedKeys> for SendKeys {
+    fn from(issued: IssuedKeys) -> Self {
+        Self {
+            salt: issued.salt,
+            keys: issued
+                .keys
+                .iter()
+                .map(|keys| RecipientKey {
+                    utxo_key: UtxoKey::from_bytes(&keys.utxo_key),
+                    nullifier_public_key: keys.nullifier_public_key,
+                })
+                .collect(),
+        }
+    }
+}
 
 /// One UTXO the service can open.
 #[derive(Debug, Clone)]
 pub struct Utxo {
+    /// Without the tag that precedes it in a confidential output.
     pub ciphertext: Vec<u8>,
-    pub ephemeral_viewing_public_key: [u8; X25519_PUBLIC_KEY_LEN],
-    pub salt: Vec<u8>,
-    pub slot_index: u64,
-    pub label: DecryptLabel,
+    /// The tag its key was requested with.
+    pub tag: [u8; TAG_LEN],
+    /// The transaction's salt.
+    pub salt: [u8; SALT_LEN],
+    pub slot_index: u32,
 }
 
-/// Shielded keys whose UTXOs the service opens.
+/// Opens the UTXOs of one owner through the service.
 pub struct ServiceKeys<'a> {
     client: ExchangeClient<'a>,
     signer: &'a dyn OwnerSigner,
-    address: ShieldedAddress,
+    owner: [u8; ADDRESS_LEN],
     grant: Option<&'a ViewGrant>,
     secret: Option<Zeroizing<[u8; NULLIFIER_SECRET_LEN]>>,
 }
@@ -43,13 +82,13 @@ impl<'a> ServiceKeys<'a> {
     pub(super) fn new(
         client: ExchangeClient<'a>,
         signer: &'a dyn OwnerSigner,
-        address: ShieldedAddress,
+        owner: [u8; ADDRESS_LEN],
         grant: Option<&'a ViewGrant>,
     ) -> Self {
         Self {
             client,
             signer,
-            address,
+            owner,
             grant,
             secret: None,
         }
@@ -57,11 +96,15 @@ impl<'a> ServiceKeys<'a> {
 }
 
 impl ServiceKeys<'_> {
-    pub fn address(&self) -> ShieldedAddress {
-        self.address
+    /// The address whose UTXOs these keys open: the signer's, or the grant owner's.
+    pub fn owner(&self) -> [u8; ADDRESS_LEN] {
+        self.owner
     }
 
     /// Opens `utxos` in order. The reply also carries the nullifier secret.
+    ///
+    /// The cipher has no authentication tag: recompute each UTXO commitment from its plaintext
+    /// and discard those that do not match the chain.
     pub fn decrypt(&mut self, utxos: &[Utxo]) -> Result<Vec<Vec<u8>>, ClientError> {
         if utxos.is_empty() {
             return Ok(Vec::new());
@@ -70,10 +113,10 @@ impl ServiceKeys<'_> {
             .iter()
             .map(|utxo| DecryptItem {
                 ciphertext: utxo.ciphertext.clone(),
-                ephemeral_viewing_public_key: utxo.ephemeral_viewing_public_key.to_vec(),
-                salt: utxo.salt.clone(),
-                slot_index: utxo.slot_index,
-                label: utxo.label,
+                tag: utxo.tag,
+                salt: utxo.salt.to_vec(),
+                slot_index: utxo.slot_index.into(),
+                label: DecryptLabel::Transfer,
             })
             .collect();
         let mut outputs = self.open(&items)?;
@@ -92,17 +135,6 @@ impl ServiceKeys<'_> {
         let secret = outputs.nullifier_secret;
         self.store_secret(secret);
         Ok(secret)
-    }
-
-    /// HKDF seed the wallet uses for local transaction viewing keys.
-    pub fn transaction_viewing_seed(&mut self) -> Result<[u8; SHA256_LEN], ClientError> {
-        let mut secret = self.nullifier_secret()?;
-        let mut seed = [0u8; SHA256_LEN];
-        Hkdf::<Sha256>::new(None, &secret)
-            .expand(TX_KEY_LABEL, &mut seed)
-            .expect("32 bytes fits HKDF-SHA256");
-        secret.zeroize();
-        Ok(seed)
     }
 
     fn open(&self, items: &[DecryptItem]) -> Result<DecryptedOutputs, ClientError> {
@@ -153,10 +185,11 @@ impl SignViewGrant {
             network: self.network,
             not_before_ms: self.not_before_ms,
             expiry_ms: self.expiry_ms,
-            signature: [0; ED25519_SIGNATURE_LEN],
+            signature: Vec::new(),
         };
         let digest = view_grant_digest(&grant)?;
-        grant.signature = owner.sign_offchain(&view_grant_message(&owner.pubkey(), &digest))?;
+        let message = view_grant_message(&owner.pubkey(), &digest);
+        grant.signature = encode_ed25519_signature(&owner.sign_offchain(&message)?);
         Ok(grant)
     }
 }

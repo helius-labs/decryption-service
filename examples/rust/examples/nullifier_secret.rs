@@ -5,7 +5,7 @@ use decryption_service_rust_example::{hosted_client, owner};
 fn main() {
     let client = hosted_client();
     let owner = owner();
-    let mut keys = client.keys(&owner).expect("keys");
+    let mut keys = client.keys(&owner);
     let secret = keys.nullifier_secret().expect("nullifier secret");
     println!("ok nullifier_secret_len={}", secret.len());
 }

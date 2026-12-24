@@ -1,4 +1,4 @@
-//! Protocol conformance: canonical encoding, view-grant digest, P-256, QOS envelope, and pinned
+//! Protocol conformance: canonical encoding, view-grant digest, P-256, user keys, and pinned
 //! network trust (INV-09, INV-11, INV-12, INV-19, INV-20).
 
 use std::path::PathBuf;
@@ -180,6 +180,8 @@ fn network_trust_accepts_the_fixture_and_refuses_each_one_change_variant() {
             "duplicate_member_key",
             "bad_member_key",
             "bad_quorum_key",
+            "bad_request_key",
+            "short_request_key",
             "empty_namespace",
             "empty_alias",
             "mainnet_threshold_1",
@@ -288,7 +290,7 @@ fn the_view_grant_digest_and_message_are_pinned() {
     preimage.extend_from_slice(unsigned.as_bytes());
     assert_eq!(encode_lower_hex(&Sha256::digest(&preimage)), DIGEST);
     let mut resigned = grant.clone();
-    resigned.signature = [1; 64];
+    resigned.signature = vec![1; 65];
     assert_eq!(view_grant_digest(&resigned).unwrap(), digest);
 
     let message = view_grant_message(&owner, &digest);

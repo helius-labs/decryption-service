@@ -1,6 +1,7 @@
-import { ViewingKey } from "@heliuslabs/spr/keypair";
+import { sha256 } from "@noble/hashes/sha2";
 
-import { qosDecrypt, qosEncrypt } from "../../src/crypto/qos.js";
+import { openFrame, sealFrame } from "../../src/crypto/frame.js";
+import { decryptUtxo, UserSeed } from "../../src/crypto/user-keys.js";
 import { TVC_APP_PROOF_SCHEME } from "../../src/wire/constants.js";
 import { canonicalizeJsonValue, decodeLowerHex, encodeLowerHex } from "../../src/wire/encoding.js";
 import {
@@ -8,42 +9,88 @@ import {
   SERVICE_PROOF_TYPE,
   serviceRequestDigest,
   type ServiceRequest,
+  type ServiceResult,
 } from "../../src/wire/protocol.js";
 import { signP256Message } from "./p256.js";
 
 const te = new TextEncoder();
+const OPERATION_KINDS = {
+  EncryptionKeys: "ServiceEncryptionKeys",
+  Decrypt: "ServiceDecrypt",
+  Export: "ServiceExport",
+} as const;
+
+/** The user seed the test enclave derives for a base58 address. */
+export function testUserSeed(address: string): UserSeed {
+  return UserSeed.fromBytes(sha256(te.encode(`user-seed/${address}`)));
+}
+
+/** The request inside an encrypted request body. */
+export function openRequest(body: unknown, requestSecretKey: Uint8Array): ServiceRequest {
+  const { ciphertext } = JSON.parse(String(body)) as { ciphertext: string };
+  return JSON.parse(
+    new TextDecoder().decode(openFrame("request", requestSecretKey, decodeLowerHex(ciphertext))),
+  ) as ServiceRequest;
+}
+
+/** What the enclave answers, with a salt that is fixed instead of random. */
+export function resultOf({ operation }: ServiceRequest): ServiceResult {
+  switch (operation.type) {
+    case "EncryptionKeys": {
+      const salt = new Uint8Array(16).fill(0x5a);
+      return {
+        type: "EncryptionKeys",
+        salt: encodeLowerHex(salt),
+        keys: operation.recipients.map(({ address, tag }) => ({
+          utxo_key: encodeLowerHex(testUserSeed(address).utxoKey(decodeLowerHex(tag), salt)),
+          nullifier_public_key: "22".repeat(32),
+        })),
+      };
+    }
+    case "Decrypt": {
+      const seed = testUserSeed(operation.grant?.owner ?? operation.signer);
+      return {
+        type: "Decrypt",
+        nullifier_secret: encodeLowerHex(seed.nullifierSecret()),
+        plaintexts: operation.items.map((item) => {
+          const salt = decodeLowerHex(item.salt);
+          const utxoKey = seed.utxoKey(decodeLowerHex(item.tag), salt);
+          const slotIndex = Number(item.slot_index);
+          return encodeLowerHex(decryptUtxo(decodeLowerHex(item.ciphertext), { utxoKey, salt, slotIndex }));
+        }),
+      };
+    }
+    case "Export":
+      return { type: "Export", user_seed: encodeLowerHex(testUserSeed(operation.owner).toBytes()) };
+  }
+}
 
 /**
- * What a replica answers to one `PublicKeys` request body: the result sealed to
- * the request's response key (or to `sealTo`), under an App Proof for that request.
+ * What a replica answers to one request body: its result (or `result`) sealed to the request's
+ * response key (or to `sealTo`), under an App Proof for that request.
  */
-export function publicKeysReply(
+export function enclaveReply(
   body: unknown,
   replica: {
-    readonly quorumEncryptionSecret: Uint8Array;
+    readonly requestSecretKey: Uint8Array;
     readonly ephemeralPublicKey: string;
     readonly ephemeralSigningSecret: Uint8Array;
     readonly bootProof: unknown;
     readonly sealTo?: Uint8Array;
+    readonly result?: unknown;
   },
-): { readonly sealed: Uint8Array; readonly response: Response } {
-  const { ciphertext } = JSON.parse(String(body)) as { ciphertext: string };
-  const request = JSON.parse(
-    new TextDecoder().decode(qosDecrypt(replica.quorumEncryptionSecret, decodeLowerHex(ciphertext))),
-  ) as ServiceRequest;
-  const sealed = qosEncrypt(
+): { readonly request: ServiceRequest; readonly sealed: Uint8Array; readonly response: Response } {
+  const request = openRequest(body, replica.requestSecretKey);
+  const sealed = sealFrame(
+    "response",
     replica.sealTo ?? decodeLowerHex(request.client_response_public_key),
-    te.encode(canonicalizeJsonValue({
-      type: "PublicKeys",
-      viewing_public_key: encodeLowerHex(ViewingKey.generate().publicKey().toBytes()),
-      nullifier_public_key: "22".repeat(32),
-    })),
+    te.encode(canonicalizeJsonValue(replica.result ?? resultOf(request))),
   );
   const proofPayload = canonicalizeJsonValue({
     type: SERVICE_PROOF_TYPE,
     request_digest: encodeLowerHex(serviceRequestDigest(request)),
     result_digest: encodeLowerHex(resultDigest(sealed)),
-    operation: "ServicePublicKeys",
+    operation: OPERATION_KINDS[request.operation.type],
     timestampMs: "1750000000000",
   });
   const response = Response.json({
@@ -58,5 +105,5 @@ export function publicKeysReply(
     },
     bootProof: replica.bootProof,
   });
-  return { sealed, response };
+  return { request, sealed, response };
 }

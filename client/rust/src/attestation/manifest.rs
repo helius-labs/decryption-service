@@ -6,9 +6,9 @@ use qos_core::protocol::services::boot::manifest::{
 use qos_core::protocol::services::boot::QuorumMember;
 use spr_decryption_wire::constants::SHA256_LEN;
 use spr_decryption_wire::error::TvcError;
-use spr_decryption_wire::trust::{ManifestSetMember, NetworkTrust};
+use spr_decryption_wire::trust::ManifestSetMember;
 
-use super::unverified;
+use super::{unverified, ManifestTrust};
 
 /// A manifest the pinned operators approved: its hash and its own PCR0-3, which the Nitro
 /// attestation must carry.
@@ -19,7 +19,7 @@ pub(super) struct ApprovedManifest {
 
 pub(super) fn approved_manifest(
     envelope: &[u8],
-    trust: &NetworkTrust,
+    trust: ManifestTrust<'_>,
 ) -> Result<ApprovedManifest, TvcError> {
     let versioned =
         VersionedManifestEnvelope::try_from_slice_compat(envelope).map_err(|_| unverified())?;

@@ -235,3 +235,32 @@ fn times_out_on_stalled_headers_and_stalled_bodies() {
     let _ = done_tx.send(());
     server.join().unwrap();
 }
+
+/// Positive + negative (INV-28): the operator's `GET` sends no API key and keeps the byte cap.
+#[cfg(feature = "operator")]
+#[test]
+fn gets_without_an_api_key_and_within_the_cap() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let n = stream.read(&mut req).unwrap();
+            let request = std::str::from_utf8(&req[..n]).unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /v1/decryption/request-key http/1.1"));
+            assert!(!request.contains("x-api-key"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+        }
+    });
+    let transport = ReqwestTransport::new().unwrap();
+    let url = format!("http://{addr}/v1/decryption/request-key");
+    assert_eq!(transport.get(&url, 2).unwrap(), b"{}");
+    assert!(matches!(
+        transport.get(&url, 1),
+        Err(ClientError::ResponseTooLarge)
+    ));
+    server.join().unwrap();
+}

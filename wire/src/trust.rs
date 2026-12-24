@@ -1,5 +1,5 @@
 //! The pinned trust of one network: its QOS namespace, the operators who may
-//! approve a manifest, and the Quorum key. Compiled into both clients.
+//! approve a manifest, the Quorum key, and the request key. Compiled into both clients.
 
 use std::collections::HashSet;
 
@@ -11,6 +11,7 @@ use crate::constants::{
 use crate::crypto::parse_uncompressed_sec1;
 use crate::encoding::hex;
 use crate::error::{ErrorCode, TvcError};
+use crate::frame::FramePublicKey;
 use crate::protocol::Network;
 
 /// One manifest-set member: alias and QOS public key (`encrypt || sign`).
@@ -39,6 +40,9 @@ pub struct NetworkTrust {
     pub manifest_set: ManifestSet,
     #[serde(with = "hex")]
     pub quorum_public_key: Vec<u8>,
+    /// The ML-KEM-1024 key requests are encrypted to.
+    #[serde(with = "hex")]
+    pub request_public_key: Vec<u8>,
 }
 
 impl NetworkTrust {
@@ -53,6 +57,7 @@ impl NetworkTrust {
         let mut keys = HashSet::new();
         let valid = is_identifier(&self.namespace)
             && is_qos_public_key(&self.quorum_public_key)
+            && FramePublicKey::from_bytes(&self.request_public_key).is_ok()
             && set.threshold >= minimum
             && set.threshold as usize <= set.members.len()
             && set.members.iter().all(|member| {

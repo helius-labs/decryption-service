@@ -1,6 +1,7 @@
 import devnet from "../../../../wire/trust/devnet.json";
 import mainnet from "../../../../wire/trust/mainnet.json";
-import { parseQosP256Public } from "../crypto/qos.js";
+import { requireFramePublicKey } from "../crypto/frame.js";
+import { parseQosP256Public } from "../crypto/p256.js";
 import { MAX_IDENTIFIER_LEN, MIN_MAINNET_THRESHOLD } from "./constants.js";
 import { assertExactObjectKeys, decodeLowerHex } from "./encoding.js";
 import { DecryptionServiceError } from "./error.js";
@@ -14,7 +15,7 @@ type ManifestSetMember = {
 
 /**
  * The pinned trust of one network: its QOS namespace, the operators who may
- * approve a manifest, and the Quorum key requests are encrypted to.
+ * approve a manifest, the Quorum key, and the request key.
  */
 export type NetworkTrust = {
   readonly network: Network;
@@ -25,6 +26,8 @@ export type NetworkTrust = {
     readonly members: readonly ManifestSetMember[];
   };
   readonly quorumPublicKey: string;
+  /** The ML-KEM-1024 key requests are encrypted to. */
+  readonly requestPublicKey: string;
 };
 
 const PINNED: Readonly<Record<Network, unknown>> = { devnet, mainnet };
@@ -62,6 +65,7 @@ export function validateNetworkTrust(value: unknown): NetworkTrust {
     "namespace",
     "manifestSet",
     "quorumPublicKey",
+    "requestPublicKey",
   ]);
   requireShape(trust.manifestSet, ["threshold", "members"]);
   const { threshold, members } = trust.manifestSet;
@@ -70,6 +74,7 @@ export function validateNetworkTrust(value: unknown): NetworkTrust {
   const minimum = trust.network === "mainnet" ? MIN_MAINNET_THRESHOLD : 1;
   try {
     parseQosP256Public(decodeLowerHex(trust.quorumPublicKey));
+    requireFramePublicKey(decodeLowerHex(trust.requestPublicKey));
     for (const member of members) parseQosP256Public(decodeLowerHex(member.publicKey));
   } catch {
     throw new DecryptionServiceError("TrustInvalid");

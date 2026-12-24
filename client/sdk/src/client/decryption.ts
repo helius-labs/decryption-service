@@ -1,5 +1,3 @@
-import { ShieldedAddress, ShieldedPublicKey, type Bytes32 } from "@heliuslabs/spr";
-import { X25519PublicKey, type Bytes31 } from "@heliuslabs/spr/keypair";
 import { getAddressEncoder, type Address, type MessagePartialSigner } from "@solana/kit";
 
 import {
@@ -8,12 +6,17 @@ import {
   type DecryptionServiceTransport,
 } from "../connection/http.js";
 import { createAttestedSession, type DecryptionServiceSession } from "../connection/session.js";
+import { requireBytes, UserSeed } from "../crypto/user-keys.js";
 import {
+  MAX_KEY_RECIPIENTS,
   NULLIFIER_SECRET_LEN,
+  SALT_LEN,
   SHA256_LEN,
-  X25519_PUBLIC_KEY_LEN,
+  TAG_LEN,
+  USER_SEED_LEN,
+  UTXO_KEY_LEN,
 } from "../wire/constants.js";
-import { decodeLowerHex, encodeLowerHex, requireHex } from "../wire/encoding.js";
+import { assertExactObjectKeys, decodeLowerHex, encodeLowerHex, requireHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
 import {
   acceptViewGrantWindow,
@@ -22,6 +25,7 @@ import {
   viewGrantMessage,
   viewGrantWire,
   type DecryptItem,
+  type KeyRecipient,
   type Network,
   type ViewGrant,
 } from "../wire/protocol.js";
@@ -54,18 +58,48 @@ export type DecryptionServiceConfig = {
   readonly requestTimeoutMs?: number;
 };
 
+/** An address to send to, and the 32-byte tag the output publishes: the sender's owner tag, or an anonymous output's view tag. */
+export type EncryptionKeyRecipient = {
+  readonly address: Address;
+  readonly tag: Uint8Array;
+};
+
+/** The keys of one send. The caller wipes each `utxoKey`. */
+export type EncryptionKeys = {
+  /** 16 bytes, published as the transaction's salt. */
+  readonly salt: Uint8Array;
+  /** In the order of the recipients. */
+  readonly keys: readonly {
+    /** Encrypts the UTXOs of this recipient with `encryptUtxo`. */
+    readonly utxoKey: Uint8Array;
+    readonly nullifierPublicKey: Uint8Array;
+  }[];
+};
+
 export type DecryptionService = {
-  /** The shielded address a sender pays `owner` at before `owner` registers a wallet. */
-  address(owner: Address, options?: DecryptionServiceRequestOptions): Promise<ShieldedAddress>;
   /**
-   * Shielded keys for this service. `signer` is the owner, or a grantee named by `options.grant`.
-   * Fetches the public keys only. The signer authorizes each later Decrypt, and the first one
-   * also returns the nullifier secret.
+   * One UTXO key per recipient, under a salt the service draws. The service does not return a key
+   * twice: use one reply for one transaction, and request again to rebuild it. At most 16
+   * recipients, with no address and tag repeated.
    */
-  keys(
-    signer: MessagePartialSigner,
-    options?: DecryptionServiceRequestOptions & { readonly grant?: ViewGrant },
-  ): Promise<DecryptionServiceKeys>;
+  encryptionKeys(
+    recipients: readonly EncryptionKeyRecipient[],
+    options?: DecryptionServiceRequestOptions,
+  ): Promise<EncryptionKeys>;
+  /**
+   * Keys that read an address's UTXOs. `signer` is the owner, or a grantee named by `options.grant`.
+   * Sends nothing. The signer authorizes each later Decrypt, and the first one also returns the
+   * nullifier secret.
+   */
+  keys(signer: MessagePartialSigner, options?: { readonly grant?: ViewGrant }): DecryptionServiceKeys;
+  /**
+   * The owner's user seed, which reads and encrypts the address's UTXOs without the service. An
+   * export cannot be revoked, and a grantee cannot make one.
+   */
+  exportUserSeed(
+    owner: MessagePartialSigner,
+    options?: DecryptionServiceRequestOptions,
+  ): Promise<UserSeed>;
 };
 
 /** The owner signs a view grant of at most 30 minutes for `grantee` on `network`. */
@@ -91,11 +125,26 @@ export async function signViewGrant(
   );
   const scope = requestScope(options);
   try {
-    const signature = await signOffchainMessage(owner, message, scope.signal);
-    return { ...unsigned, signature: encodeLowerHex(signature) };
+    return { ...unsigned, signature: await signOffchainMessage(owner, message, scope.signal) };
   } finally {
     scope.dispose();
   }
+}
+
+/** The enclave's own recipient checks, so a bad list costs no request. */
+function keyRecipients(recipients: readonly EncryptionKeyRecipient[]): KeyRecipient[] {
+  const wire = recipients.map(({ address, tag }) => ({
+    address,
+    tag: encodeLowerHex(requireBytes(tag, TAG_LEN, "InvalidRecipients")),
+  }));
+  if (
+    wire.length === 0 ||
+    wire.length > MAX_KEY_RECIPIENTS ||
+    new Set(wire.map(({ address, tag }) => `${address}/${tag}`)).size !== wire.length
+  ) {
+    throw new DecryptionServiceError("InvalidRecipients");
+  }
+  return wire;
 }
 
 export function decryptionServiceFromSession(
@@ -114,17 +163,34 @@ export function decryptionServiceFromSession(
     }
   }
 
-  async function address(owner: Address, signal: AbortSignal): Promise<ShieldedAddress> {
-    const keys = await executeServiceCall(
-      session,
-      { type: "PublicKeys", address: owner },
-      signal,
-    );
-    return ShieldedAddress.fromPublicKeys(
-      ShieldedPublicKey.fromEd25519(new Uint8Array(addressEncoder.encode(owner)) as Bytes32),
-      requireHex(keys.nullifier_public_key, SHA256_LEN) as Bytes32,
-      X25519PublicKey.fromBytes(requireHex(keys.viewing_public_key, X25519_PUBLIC_KEY_LEN)),
-    );
+  async function encryptionKeys(
+    recipients: readonly KeyRecipient[],
+    signal: AbortSignal,
+  ): Promise<EncryptionKeys> {
+    const result = await executeServiceCall(session, { type: "EncryptionKeys", recipients }, signal);
+    if (!Array.isArray(result.keys) || result.keys.length !== recipients.length) {
+      throw new DecryptionServiceError("ReplyBindingMismatch");
+    }
+    return {
+      salt: requireHex(result.salt, SALT_LEN),
+      keys: result.keys.map((keys) => {
+        assertExactObjectKeys(keys, ["utxo_key", "nullifier_public_key"], "InvalidCanonicalJson");
+        return {
+          utxoKey: requireHex(keys.utxo_key, UTXO_KEY_LEN),
+          nullifierPublicKey: requireHex(keys.nullifier_public_key, SHA256_LEN),
+        };
+      }),
+    };
+  }
+
+  async function exportUserSeed(owner: MessagePartialSigner, signal: AbortSignal): Promise<UserSeed> {
+    const result = await executeServiceCall(session, { type: "Export", owner }, signal);
+    const seed = requireHex(result.user_seed, USER_SEED_LEN);
+    try {
+      return UserSeed.fromBytes(seed);
+    } finally {
+      seed.fill(0);
+    }
   }
 
   async function decryptItems(
@@ -133,7 +199,7 @@ export function decryptionServiceFromSession(
     signal: AbortSignal,
     grant: ViewGrant | undefined,
   ): Promise<OpenedUtxos> {
-    let secret: Bytes31 | undefined;
+    let secret: Uint8Array | undefined;
     try {
       const take = async (batch: readonly DecryptItem[]): Promise<readonly Uint8Array[]> => {
         const result = await executeServiceCall(
@@ -147,7 +213,7 @@ export function decryptionServiceFromSession(
           signal,
         );
         checkHexList(result.plaintexts, batch.length);
-        const next = requireHex(result.nullifier_secret, NULLIFIER_SECRET_LEN) as Bytes31;
+        const next = requireHex(result.nullifier_secret, NULLIFIER_SECRET_LEN);
         secret?.fill(0);
         secret = next;
         return result.plaintexts.map((plaintext) => decodeLowerHex(plaintext));
@@ -163,30 +229,31 @@ export function decryptionServiceFromSession(
   }
 
   return {
-    address(owner, options) {
-      return withinRequest(options, (signal) => address(owner, signal));
+    async encryptionKeys(recipients, options) {
+      const wire = keyRecipients(recipients);
+      return withinRequest(options, (signal) => encryptionKeys(wire, signal));
     },
     keys(signer, options) {
-      return withinRequest(options, async (signal) => {
-        const grant = options?.grant;
-        let owner: Address = signer.address;
-        if (grant !== undefined) {
-          owner = validateGrantIdentity(grant, signer.address);
-          validateGrant(grant, signer.address, session.trust);
-        }
-        const shielded = await address(owner, signal);
-        return new ServiceKeys(shielded, (items, context) =>
-          withinRequest(context, (batchSignal) => decryptItems(signer, items, batchSignal, grant)),
-        );
-      });
+      const grant = options?.grant;
+      let owner: Address = signer.address;
+      if (grant !== undefined) {
+        owner = validateGrantIdentity(grant, signer.address);
+        validateGrant(grant, signer.address, session.trust);
+      }
+      return new ServiceKeys(owner, (items, requestOptions) =>
+        withinRequest(requestOptions, (signal) => decryptItems(signer, items, signal, grant)),
+      );
+    },
+    exportUserSeed(owner, options) {
+      return withinRequest(options, (signal) => exportUserSeed(owner, signal));
     },
   };
 }
 
 /**
- * `keys` and `decrypt` against `config.endpoint`. Each request names the Quorum
- * key in the pinned trust, posts `POST /v1/decryption/operations`, and checks that
- * reply's Boot Proof together with its App Proof before opening the result.
+ * The service at `config.endpoint`. Each call encrypts its request to the request key in the
+ * pinned trust, posts it to `POST /v1/decryption/operations`, and checks that reply's Boot Proof
+ * together with its App Proof before opening the result.
  */
 export function createDecryptionService(
   config: DecryptionServiceConfig,

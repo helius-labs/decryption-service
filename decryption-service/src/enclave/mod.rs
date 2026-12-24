@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use qos_core::protocol::services::boot::manifest::{
     canonical_json_hash, ManifestEnvelopeV2, VersionedManifestEnvelope,
 };
@@ -18,23 +19,31 @@ use qos_core::{EPHEMERAL_KEY_FILE, MANIFEST_FILE, QUORUM_FILE};
 use qos_nsm::{Nsm, NsmProvider};
 use qos_p256::P256Pair;
 use serde_json::value::RawValue;
-use spr_decryption_wire::constants::SHA256_LEN;
-use zeroize::Zeroizing;
+use spr_decryption_wire::frame::FrameSecretKey;
 
 use crate::enclave::attestation::build_boot_proof;
 use crate::enclave::clock::{NsmClock, NSM_MAX_STALENESS};
 use crate::enclave::release::Release;
 use crate::http::limits::{ConcurrencyLimits, InFlightLimiter};
-use crate::ops::keys;
+use crate::ops::envelope::request_key_answer;
+use crate::ops::keys::{self, ServiceSeed};
 
-/// A running release: measured launch configuration, QOS keys, cached Quorum
-/// master seed, self-attested Nitro Boot Proof, NSM-anchored clock, and admission limits.
+/// What a replica answers with once it is attested. Both are fixed for its lifetime.
+pub(crate) struct Attested {
+    pub boot_proof: Box<RawValue>,
+    /// The body of the request-key route.
+    pub request_key_answer: Bytes,
+}
+
+/// A running release: measured launch configuration, the ephemeral key, the keys derived from
+/// the Quorum master seed, self-attested Nitro Boot Proof, NSM-anchored clock, and admission
+/// limits. The Quorum key itself is dropped once boot is done.
 pub struct Service {
     pub(crate) release: Release,
     pub(crate) ephemeral: P256Pair,
-    pub(crate) quorum: P256Pair,
-    pub(crate) master_seed: Zeroizing<[u8; SHA256_LEN]>,
-    pub(crate) boot_proof: Option<Arc<RawValue>>,
+    pub(crate) service_seed: ServiceSeed,
+    pub(crate) request_key: FrameSecretKey,
+    pub(crate) attested: Option<Arc<Attested>>,
     /// The Boot Proof's attestation timestamp, which every App Proof repeats.
     pub(crate) attestation_timestamp_ms: u64,
     pub(crate) clock: Arc<NsmClock>,
@@ -119,13 +128,24 @@ impl Service {
             clock_max_staleness,
         )?);
 
-        let master_seed = keys::master_seed(&quorum);
+        let service_seed = keys::service_seed(&quorum);
+        let request_key = keys::request_key(&service_seed);
+        let request_key_answer = request_key_answer(
+            &ephemeral,
+            boot_proof.attestation_timestamp_ms,
+            &request_key.public_key(),
+            &boot_proof.json,
+        )
+        .map_err(|_| io::Error::other("failed to sign the request key"))?;
         Ok(Self {
             release,
             ephemeral,
-            quorum,
-            master_seed,
-            boot_proof: Some(Arc::from(boot_proof.json)),
+            service_seed,
+            request_key,
+            attested: Some(Arc::new(Attested {
+                boot_proof: boot_proof.json,
+                request_key_answer,
+            })),
             attestation_timestamp_ms: boot_proof.attestation_timestamp_ms,
             clock,
             limits: InFlightLimiter::new(ConcurrencyLimits::default()),

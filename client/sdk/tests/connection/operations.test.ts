@@ -4,7 +4,7 @@
 import { p256 } from "@noble/curves/p256";
 import { describe, expect, it, vi } from "vitest";
 
-import { qosEncrypt } from "../../src/crypto/qos.js";
+import { sealFrame } from "../../src/crypto/frame.js";
 import {
   API_VERSION,
   MAX_ENCRYPTED_RESPONSE_BYTES,
@@ -14,6 +14,7 @@ import { canonicalizeJsonValue, encodeLowerHex } from "../../src/wire/encoding.j
 import { resultDigest, SERVICE_PROOF_TYPE } from "../../src/wire/protocol.js";
 import type { DecryptionServiceSession } from "../../src/connection/session.js";
 import { sealedExchangeJson, sendOperation, type Exchange } from "../../src/connection/operations.js";
+import { frameKeyPair } from "../support/frame.js";
 import { signP256Message } from "../support/p256.js";
 
 const bytes = (value: number) => new Uint8Array(32).fill(value);
@@ -21,6 +22,8 @@ const signing = bytes(1);
 const publicKey = (secret: Uint8Array) => encodeLowerHex(p256.getPublicKey(secret, false));
 const quorum = publicKey(bytes(2)) + publicKey(bytes(3));
 const ephemeral = publicKey(bytes(4)) + publicKey(signing);
+const responseKey = frameKeyPair("operations-response");
+const requestKey = frameKeyPair("operations-request");
 const text = new TextEncoder();
 const sealedExchange = (session: DecryptionServiceSession, exchange: Exchange) =>
   sealedExchangeJson<{ type: string }>(session, exchange, ["type"]);
@@ -29,12 +32,12 @@ function fixture() {
   const exchange: Exchange = {
     request: { version: API_VERSION },
     requestDigest: bytes(5),
-    responseSecret: bytes(6),
-    operation: "ServicePublicKeys",
+    responseSecret: responseKey.secretKey,
+    operation: "ServiceExport",
   };
-  const result = canonicalizeJsonValue({ type: "PublicKeys" });
-  const receiver = p256.getPublicKey(exchange.responseSecret, false);
-  const ciphertext = qosEncrypt(receiver, text.encode(result));
+  const result = canonicalizeJsonValue({ type: "Export" });
+  const receiver = responseKey.publicKey;
+  const ciphertext = sealFrame("response", receiver, text.encode(result));
   const payload = {
     type: SERVICE_PROOF_TYPE,
     request_digest: encodeLowerHex(exchange.requestDigest),
@@ -68,6 +71,7 @@ function fixture() {
       namespace: "fixture-namespace",
       manifestSet: { threshold: 1, members: [] },
       quorumPublicKey: quorum,
+      requestPublicKey: encodeLowerHex(requestKey.publicKey),
     },
     verifyReplyTrust,
   };
@@ -79,7 +83,7 @@ function fixture() {
     signText(canonicalizeJsonValue(nextPayload));
   }
   function replyWith(key: Uint8Array, plaintext: string) {
-    const encrypted = qosEncrypt(key, text.encode(plaintext));
+    const encrypted = sealFrame("response", key, text.encode(plaintext));
     response.encrypted_result = encodeLowerHex(encrypted);
     sign({ ...payload, result_digest: encodeLowerHex(resultDigest(encrypted)) });
   }
@@ -168,7 +172,7 @@ describe("operation transport", () => {
 describe("operation replies", () => {
   it("opens only a reply signed by the replica for this request and ciphertext", async () => {
     const f = fixture();
-    await expect(sealedExchange(f.session, f.exchange)).resolves.toEqual({ type: "PublicKeys" });
+    await expect(sealedExchange(f.session, f.exchange)).resolves.toEqual({ type: "Export" });
     expect(f.verifyReplyTrust).toHaveBeenCalledWith(f.proof, f.bootProof, undefined);
   });
 
@@ -299,7 +303,7 @@ describe("operation replies", () => {
     ).rejects.toMatchObject({ code: "ReplyBindingMismatch" });
 
     const wrongReceiver = fixture();
-    wrongReceiver.replyWith(p256.getPublicKey(bytes(7), false), wrongReceiver.result);
+    wrongReceiver.replyWith(requestKey.publicKey, wrongReceiver.result);
     await expect(
       sealedExchange(wrongReceiver.session, wrongReceiver.exchange),
     ).rejects.toMatchObject({ code: "InvalidEncryptedEnvelope" });

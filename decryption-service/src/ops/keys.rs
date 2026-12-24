@@ -1,41 +1,42 @@
-//! Deterministic HKDF-SHA256 derivation of the enclave master seed and per-address keys.
+//! What the enclave derives from the Quorum master seed. The keys below a user seed are in
+//! [`spr_decryption_wire::keys`], because an owner that exported its seed derives them too.
 
-use hkdf::Hkdf;
 use qos_p256::P256Pair;
-use sha2::Sha256;
-use spr_decryption_wire::constants::SHA256_LEN;
-use spr_decryption_wire::protocol::{ADDRESS_LEN, NULLIFIER_SECRET_LEN};
-use spr_keypair::{NullifierKey, ViewingKey};
+use spr_decryption_wire::frame::{FrameSecretKey, FRAME_KEY_SEED_LEN};
+use spr_decryption_wire::keys::{hkdf_sha3_512, UserSeed, USER_SEED_LEN};
+use spr_decryption_wire::protocol::ADDRESS_LEN;
+use spr_keypair::NullifierKey;
 use zeroize::Zeroizing;
 
-const VIEWING_KEY_LABEL: &[u8] = b"TSPP/decryption-service/view_key/x25519/v1";
-const NULLIFIER_KEY_LABEL: &[u8] = b"TSPP/decryption-service/nf_key/v1";
-const MASTER_SEED_LABEL: &[u8] = b"TSPP/decryption-service/seed/v1";
+use crate::error::OperationError;
 
-pub(crate) fn master_seed(quorum: &P256Pair) -> Zeroizing<[u8; SHA256_LEN]> {
-    let mut seed = Zeroizing::new([0u8; SHA256_LEN]);
-    Hkdf::<Sha256>::new(None, quorum.to_master_seed().as_slice())
-        .expand(MASTER_SEED_LABEL, seed.as_mut_slice())
-        .expect("32 bytes of output");
-    seed
+pub(crate) const SERVICE_SEED_LEN: usize = 32;
+
+const SERVICE_SEED_LABEL: &[u8] = b"TSPP/decryption-service/seed/v1";
+const REQUEST_KEY_LABEL: &[u8] = b"TSPP/decryption-service/request_key/v1";
+const USER_SEED_LABEL: &[u8] = b"TSPP/decryption-service/user_seed/v1";
+
+pub(crate) type ServiceSeed = Zeroizing<[u8; SERVICE_SEED_LEN]>;
+
+pub(crate) fn service_seed(quorum: &P256Pair) -> ServiceSeed {
+    hkdf_sha3_512(quorum.to_master_seed().as_slice(), &[SERVICE_SEED_LABEL])
 }
 
-pub(crate) struct ServiceKeys {
-    pub viewing: ViewingKey,
-    pub nullifier: NullifierKey,
+/// The key clients encrypt requests to. Every replica under one Quorum key has the same one.
+pub(crate) fn request_key(service_seed: &ServiceSeed) -> FrameSecretKey {
+    let seed: Zeroizing<[u8; FRAME_KEY_SEED_LEN]> =
+        hkdf_sha3_512(service_seed.as_slice(), &[REQUEST_KEY_LABEL]);
+    FrameSecretKey::from_seed(&seed)
 }
 
-/// HKDF-SHA256 over the master seed, one Expand per key with the address in `info`.
-pub(crate) fn derive(seed: &[u8; SHA256_LEN], address: &[u8; ADDRESS_LEN]) -> ServiceKeys {
-    let hkdf = Hkdf::<Sha256>::new(None, seed);
-    let mut viewing = Zeroizing::new([0u8; SHA256_LEN]);
-    hkdf.expand_multi_info(&[VIEWING_KEY_LABEL, address], viewing.as_mut_slice())
-        .expect("32 bytes of output");
-    let mut nullifier = Zeroizing::new([0u8; NULLIFIER_SECRET_LEN]);
-    hkdf.expand_multi_info(&[NULLIFIER_KEY_LABEL, address], nullifier.as_mut_slice())
-        .expect("31 bytes of output");
-    ServiceKeys {
-        viewing: ViewingKey::from_bytes(&viewing),
-        nullifier: NullifierKey::from_secret(*nullifier),
-    }
+pub(crate) fn user_seed(service_seed: &ServiceSeed, address: &[u8; ADDRESS_LEN]) -> UserSeed {
+    let seed: Zeroizing<[u8; USER_SEED_LEN]> =
+        hkdf_sha3_512(service_seed.as_slice(), &[USER_SEED_LABEL, address]);
+    UserSeed::from_bytes(&seed)
+}
+
+pub(crate) fn nullifier_public_key(user_seed: &UserSeed) -> Result<[u8; 32], OperationError> {
+    NullifierKey::from_secret(*user_seed.nullifier_secret())
+        .pubkey()
+        .map_err(|_| OperationError::Unavailable)
 }

@@ -3,37 +3,63 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use aes_gcm::aead::Aead;
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use hkdf::Hkdf;
+use ml_kem::DecapsulationKey1024;
 use p256::ecdsa::Signature;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::SecretKey;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
+use sha3::Sha3_512;
 
 use super::page::{page_encrypted_request_len, page_inner_json};
 use spr_decryption_wire::constants::{
     EMPTY_RECIPIENT_CIPHERTEXT_LEN, MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES,
-    QOS_ENVELOPE_OVERHEAD, QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, UTXOS_PER_SIGNATURE,
+    QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, UTXOS_PER_SIGNATURE,
 };
 use spr_decryption_wire::crypto::{
     public_key_uncompressed, result_digest, sign_p256_message, sign_p256_prehash,
     verify_p256_message, verify_p256_prehash,
 };
-use spr_decryption_wire::encoding::{
-    canonicalize_json_value, decode_lower_hex, encode_lower_hex, jcs_serialize,
-};
+use spr_decryption_wire::encoding::{canonicalize_json_value, encode_lower_hex, jcs_serialize};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::frame::{FrameSecretKey, FRAME_KEY_SEED_LEN, FRAME_OVERHEAD};
+use spr_decryption_wire::keys::UserSeed;
 use spr_decryption_wire::protocol::{
-    view_grant_digest, view_grant_message, Network, OperationKind, OperationProofPayload,
-    ViewGrant, NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
+    encode_ed25519_signature, view_grant_digest, view_grant_message, Network, OperationKind,
+    OperationProofPayload, ViewGrant, NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE,
 };
 use spr_decryption_wire::trust::{ManifestSet, ManifestSetMember, NetworkTrust};
 
-// The SDK reproduces this fixed envelope and qos_p256 decrypts it.
-const QOS_ENVELOPE: &str = concat!(
-    "b8eed57f215ff730803d234304155e35a882f0a6e145dee2c97429b1236cfa62107872a33c25537",
-    "cbf61930c324a75b0d7e0979d0df22fdb74b834294a0f69192f7704c41be1615225d4ee68452600",
-    "00005cd56a73bfd2a1f67113b8c52e2d69a9ead364f101fabe9d87a937b2d47204958014e7d39805",
-);
+/// The frame of [`spr_decryption_wire::frame`] with fixed encapsulation randomness, built here
+/// from the primitives so that the committed bytes do not come from the code they check.
+fn frame_with(
+    receiver_seed: &[u8; FRAME_KEY_SEED_LEN],
+    encapsulation_randomness: &[u8; 32],
+    info: &str,
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let receiver = DecapsulationKey1024::from_seed((*receiver_seed).into());
+    let (kem_ciphertext, shared_secret) = receiver
+        .encapsulation_key()
+        .encapsulate_deterministic(&(*encapsulation_randomness).into());
+    let mut okm = [0u8; 44];
+    Hkdf::<Sha3_512>::new(None, &shared_secret)
+        .expand(info.as_bytes(), &mut okm)
+        .expect("44 bytes of output");
+    let sealed = Aes256Gcm::new_from_slice(&okm[..32])
+        .expect("a 32-byte key")
+        .encrypt(Nonce::from_slice(&okm[32..]), plaintext)
+        .expect("fixture frame");
+    [kem_ciphertext.as_slice(), &sealed].concat()
+}
+
+/// 64 bytes of key generation seed for `label`.
+fn frame_key_seed(label: &str) -> [u8; FRAME_KEY_SEED_LEN] {
+    Sha512::digest(label.as_bytes()).into()
+}
 
 fn sha256_label(label: &str) -> [u8; 32] {
     Sha256::digest(label.as_bytes()).into()
@@ -80,7 +106,7 @@ fn p256_public(label: &str) -> Vec<u8> {
 
 /// One valid `NetworkTrust` and one-change variants of it that both clients must refuse with
 /// `error`: at parse for the unknown field, in `validate` for the rest.
-fn trust_fixture(quorum_public_key: Vec<u8>) -> Value {
+fn trust_fixture(quorum_public_key: Vec<u8>, request_public_key: Vec<u8>) -> Value {
     let valid = NetworkTrust {
         network: Network::Devnet,
         namespace: "fixture-namespace".into(),
@@ -98,6 +124,7 @@ fn trust_fixture(quorum_public_key: Vec<u8>) -> Value {
                 .collect(),
         },
         quorum_public_key,
+        request_public_key,
     };
     valid.validate().expect("the fixture trust is valid");
     // Uncompressed-point framing around (0, 0), which is not on the curve.
@@ -124,6 +151,13 @@ fn trust_fixture(quorum_public_key: Vec<u8>) -> Value {
             off_curve(&mut t.manifest_set.members[2].public_key)
         }),
         variant("bad_quorum_key", &|t| off_curve(&mut t.quorum_public_key)),
+        // The first coefficient is 4095, above the ML-KEM modulus.
+        variant("bad_request_key", &|t| {
+            t.request_public_key[..2].copy_from_slice(&[0xff, 0xff])
+        }),
+        variant("short_request_key", &|t| {
+            t.request_public_key.truncate(1567)
+        }),
         variant("empty_namespace", &|t| t.namespace.clear()),
         variant("empty_alias", &|t| t.manifest_set.members[0].alias.clear()),
         variant("mainnet_threshold_1", &|t| {
@@ -146,17 +180,17 @@ fn trust_fixture(quorum_public_key: Vec<u8>) -> Value {
 pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
     let client_sk = sha256_label("decryption-service-test-client-sk");
     let signing_sk = sha256_label("decryption-service-test-signing-sk");
-    let ephemeral_sk = sha256_label("decryption-service-test-ephemeral-sk");
-    let wrong_sk = sha256_label("decryption-service-test-wrong-sk");
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&sha256_label("decryption-service-test-nonce")[..12]);
+    let request_seed = frame_key_seed("decryption-service-test-request-key");
+    let wrong_seed = frame_key_seed("decryption-service-test-wrong-key");
+    let request_public = FrameSecretKey::from_seed(&request_seed)
+        .public_key()
+        .to_bytes();
 
     let client_key = SecretKey::from_slice(&client_sk).expect("test client scalar");
     let client_public = public_key_uncompressed(&client_key.public_key());
     let encryption_public = p256_public("decryption-service-test-encryption-sk");
     let signing_public = p256_public("decryption-service-test-signing-sk");
     let quorum = [encryption_public.as_slice(), signing_public.as_slice()].concat();
-    let envelope = decode_lower_hex(QOS_ENVELOPE)?;
 
     let mut files = BTreeMap::new();
     let mut insert = |name: &str, value: Value| {
@@ -228,27 +262,39 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
         }),
     );
 
+    let frame_plaintext = b"mlkem-frame-plaintext";
+    let randomness = sha256_label("decryption-service-test-encapsulation");
+    let frame = |info| frame_with(&request_seed, &randomness, info, frame_plaintext);
     insert(
-        "qos-borsh-envelope.json",
+        "mlkem-frame.json",
         json!({
-            "id": "qos-borsh-envelope",
-            "receiver_encryption_public": encode_lower_hex(&encryption_public),
-            "ephemeral_secret": encode_lower_hex(&ephemeral_sk),
-            "nonce": encode_lower_hex(&nonce),
-            "plaintext": encode_lower_hex(b"qos-envelope-plaintext"),
-            "envelope": encode_lower_hex(&envelope),
+            "id": "mlkem-frame",
+            "receiver_seed": encode_lower_hex(&request_seed),
+            "receiver_public_key": encode_lower_hex(&request_public),
+            "wrong_receiver_seed": encode_lower_hex(&wrong_seed),
+            "encapsulation_randomness": encode_lower_hex(&randomness),
+            "plaintext": encode_lower_hex(frame_plaintext),
+            "request_frame": encode_lower_hex(&frame("TSPP/decryption-service/request/v1")),
+            "response_frame": encode_lower_hex(&frame("TSPP/decryption-service/response/v1")),
         }),
     );
 
-    let mut truncated = envelope.clone();
-    truncated.truncate(envelope.len().saturating_sub(8));
+    let user_seed = UserSeed::from_bytes(&[1; 32]);
+    let (tag, salt, slot_index) = ([2; 32], [3; 16], 5);
+    let utxo_plaintext = b"ten usdc, and enough bytes to span two AES blocks";
+    let utxo_key = user_seed.utxo_key(&tag, &salt);
     insert(
-        "qos-negative.json",
+        "user-keys.json",
         json!({
-            "id": "qos-negative",
-            "truncated_envelope": encode_lower_hex(&truncated),
-            "wrong_receiver_secret": encode_lower_hex(&wrong_sk),
-            "envelope": encode_lower_hex(&envelope),
+            "id": "user-keys",
+            "user_seed": encode_lower_hex(user_seed.as_bytes()),
+            "nullifier_secret": encode_lower_hex(user_seed.nullifier_secret().as_slice()),
+            "tag": encode_lower_hex(&tag),
+            "salt": encode_lower_hex(&salt),
+            "slot_index": slot_index.to_string(),
+            "utxo_key": encode_lower_hex(utxo_key.as_bytes()),
+            "plaintext": encode_lower_hex(utxo_plaintext),
+            "ciphertext": encode_lower_hex(&utxo_key.encrypt(utxo_plaintext, &salt, slot_index)),
         }),
     );
 
@@ -301,7 +347,7 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
         network: Network::Mainnet,
         not_before_ms: 1_700_000_000_000,
         expiry_ms: 1_700_001_800_000,
-        signature: [0; 64],
+        signature: encode_ed25519_signature(&[0; 64]),
     };
     let view_grant_hash = view_grant_digest(&view_grant)?;
     insert(
@@ -318,7 +364,7 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
         }),
     );
 
-    insert("trust.json", trust_fixture(quorum));
+    insert("trust.json", trust_fixture(quorum, request_public));
 
     let page_inner = page_inner_json()?;
     insert(
@@ -326,13 +372,12 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
         json!({
             "utxos_per_signature": UTXOS_PER_SIGNATURE,
             "empty_recipient_ciphertext_len": EMPTY_RECIPIENT_CIPHERTEXT_LEN,
-            "qos_envelope_overhead": QOS_ENVELOPE_OVERHEAD,
+            "frame_overhead": FRAME_OVERHEAD,
             "page_inner_json_len": page_inner.len(),
             "empty_page_encrypted_request_bytes": page_encrypted_request_len()?,
             "max_encrypted_request_bytes": MAX_ENCRYPTED_REQUEST_BYTES,
             "max_encrypted_response_bytes": MAX_ENCRYPTED_RESPONSE_BYTES,
             "nullifier_secret_len": NULLIFIER_SECRET_LEN,
-            "x25519_public_key_len": X25519_PUBLIC_KEY_LEN,
         }),
     );
 

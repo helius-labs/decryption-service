@@ -13,6 +13,7 @@ use spr_decryption_wire::protocol::MAX_VIEW_GRANT_MS;
 
 use super::*;
 use crate::attestation::now_ms;
+use crate::attestation::tests::{manifest_under, operator, trust_pinning};
 use crate::client::exchange::parse_operation_answer;
 use crate::client::tests::{ReplyMutation, StubServer};
 
@@ -60,7 +61,7 @@ fn answer(boot_proof: serde_json::Value) -> Vec<u8> {
 }
 
 fn devnet() -> NetworkTrust {
-    pinned_trust(Network::Devnet).unwrap()
+    trust_pinning(&manifest_under(1, &[&operator(1)]))
 }
 
 fn code<T>(result: Result<T, ClientError>) -> ErrorCode {
@@ -94,27 +95,18 @@ fn rejects_an_endpoint_that_is_not_an_https_origin_and_an_unusable_api_key() {
 
 #[test]
 fn connect_takes_the_compiled_in_trust_and_refuses_a_network_without_one() {
-    let (transport, urls) = gate();
-    let client = OperationsClient::connect(
-        Network::Devnet,
-        "https://gate.example",
-        "test-key",
-        transport,
-    )
-    .expect("devnet is pinned");
-    assert_eq!(client.session.trust(), &devnet());
-
-    // `wire/trust/mainnet.json` is `null` until mainnet is pinned.
-    let (transport, mainnet_urls) = gate();
-    assert_eq!(
-        code(OperationsClient::connect(
-            Network::Mainnet,
-            "https://gate.example",
-            "test-key",
-            transport
-        )),
-        ErrorCode::TrustNotPinned
-    );
+    let mut seen = Vec::new();
+    for network in [Network::Devnet, Network::Mainnet] {
+        let (transport, urls) = gate();
+        let client =
+            OperationsClient::connect(network, "https://gate.example", "test-key", transport);
+        // `wire/trust/<network>.json` is `null` while the network is not pinned.
+        match pinned_trust(network) {
+            Ok(trust) => assert_eq!(client.unwrap().session.trust(), &trust),
+            Err(_) => assert_eq!(code(client), ErrorCode::TrustNotPinned),
+        }
+        seen.push(urls);
+    }
 
     let (transport, invalid_urls) = gate();
     let mut single_operator = devnet();
@@ -129,7 +121,8 @@ fn connect_takes_the_compiled_in_trust_and_refuses_a_network_without_one() {
         )),
         ErrorCode::TrustInvalid
     );
-    for urls in [urls, mainnet_urls, invalid_urls] {
+    seen.push(invalid_urls);
+    for urls in seen {
         assert!(urls.borrow().is_empty());
     }
 }
@@ -147,10 +140,12 @@ fn the_first_operation_checks_the_boot_proof() {
     let mut client = connect();
     client.session.root_der = qos_nsm::mock::MOCK_ROOT_CERT_DER.to_vec();
     assert!(client.transport.posts.borrow().is_empty());
-    assert_eq!(
-        client.address(&[7u8; 32]).unwrap().nullifier_pubkey,
-        [4u8; 32]
-    );
+    let recipient = Recipient {
+        address: [7; 32],
+        tag: [1; 32],
+    };
+    let issued = client.encryption_keys(&[recipient]).unwrap();
+    assert_eq!(issued.keys[0].nullifier_public_key, [4u8; 32]);
     assert_eq!(
         *client.transport.posts.borrow(),
         [(
@@ -162,14 +157,14 @@ fn the_first_operation_checks_the_boot_proof() {
     // The same replica under the AWS root every connected client trusts.
     let client = connect();
     assert_eq!(
-        code(client.address(&[7u8; 32])),
+        code(client.encryption_keys(&[recipient])),
         ErrorCode::BootProofUnverified
     );
     assert_eq!(client.transport.posts.borrow().len(), 1);
 }
 
 #[test]
-fn keys_for_refuses_an_invalid_grant_before_any_request() {
+fn keys_for_refuses_an_invalid_grant_and_sends_nothing() {
     struct Grantee;
     impl OwnerSigner for Grantee {
         fn pubkey(&self) -> [u8; 32] {
@@ -196,7 +191,7 @@ fn keys_for_refuses_an_invalid_grant_before_any_request() {
         network: Network::Devnet,
         not_before_ms: opened_ms,
         expiry_ms: opened_ms + MAX_VIEW_GRANT_MS,
-        signature: [0; 64],
+        signature: vec![0; 65],
     };
 
     type Edit = fn(&mut ViewGrant);
@@ -237,12 +232,43 @@ fn keys_for_refuses_an_invalid_grant_before_any_request() {
         assert!(urls.borrow().is_empty(), "{name}");
     }
 
-    // The unedited grant gets as far as asking the service for the owner's keys.
-    assert!(client.keys_for(&Grantee, &valid).is_err());
+    // The unedited grant names whose UTXOs the keys open. Nothing is sent until one is opened.
     assert_eq!(
-        urls.borrow().as_slice(),
-        ["POST https://gate.example/v1/decryption/operations"]
+        client.keys_for(&Grantee, &valid).unwrap().owner(),
+        [1u8; 32]
     );
+    assert_eq!(client.keys(&Grantee).owner(), Grantee.pubkey());
+    assert!(urls.borrow().is_empty());
+}
+
+#[test]
+fn a_recipient_list_the_service_would_refuse_is_not_sent() {
+    let recipient = |tag: u8| Recipient {
+        address: [7; 32],
+        tag: [tag; 32],
+    };
+    let (transport, urls) = gate();
+    let client = OperationsClient::connect_with_trust(
+        devnet(),
+        "https://gate.example",
+        "test-key",
+        transport,
+    )
+    .unwrap();
+    let too_many: Vec<Recipient> = (0..17).map(recipient).collect();
+    for recipients in [
+        &[][..],
+        &too_many,
+        &[recipient(1), recipient(2), recipient(1)],
+    ] {
+        assert_eq!(
+            code(client.encryption_keys(recipients)),
+            ErrorCode::InvalidRecipients
+        );
+    }
+    assert!(urls.borrow().is_empty());
+    assert!(client.encryption_keys(&too_many[..16]).is_err());
+    assert_eq!(urls.borrow().len(), 1);
 }
 
 #[test]
@@ -321,8 +347,8 @@ fn a_boot_proof_with_an_unknown_or_missing_field_is_not_parsed() {
 
 #[cfg(feature = "operator")]
 #[test]
-fn probe_owner_is_valid_non_weak_ed25519_key() {
+fn the_probe_address_is_a_valid_non_weak_ed25519_key() {
     let key =
-        ed25519_dalek::VerifyingKey::from_bytes(&crate::operator::PROBE_OWNER_ED25519).unwrap();
+        ed25519_dalek::VerifyingKey::from_bytes(&crate::operator::PROBE_ADDRESS_ED25519).unwrap();
     assert!(!key.is_weak());
 }

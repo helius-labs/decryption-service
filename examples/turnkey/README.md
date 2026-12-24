@@ -1,23 +1,25 @@
-# Confidential transfer with Turnkey
+# Receive and decrypt with Turnkey
 
-The example uses a Turnkey-managed Solana account to sign transactions and
-decrypt approvals. It deposits SOL, sends to the address's service keys,
-claims the UTXO, then sweeps it into the account's locally derived shielded
-wallet. The on-chain transfer publishes the recipient's Solana owner tag.
-The code verifies the recipient and the decryption service before depositing. The [spec](../../docs/spec.md) is that service.
+A Turnkey-managed Solana account approves decryption. The example asks the
+service for an encryption key for the account's address, as a sender does,
+encrypts a UTXO locally, then opens it and reads the nullifier secret under one
+approval the account signs through Turnkey. The [spec](../../docs/spec.md) is that service.
+
+Nothing goes on chain. The released SPR SDK builds outputs for viewing keys, not
+for the keys this service issues, so the deposit, transfer, and sweep return
+when an SPR SDK supports them.
 
 ## Devnet
 
-Run this example against a deployed enclave that matches the trust the SDK pins for its network.
+**The SDK has no devnet pin until devnet is redeployed with a request key.**
+Until then the example needs the `NetworkTrust` file of the enclave it runs
+against, and fails with `TrustNotPinned` without one.
 
-1. Create or select a funded Turnkey Solana account with no SPR registry record.
+1. Create or select a Turnkey Solana account. It needs no funds.
 2. Copy [`client.env.example`](client.env.example) to `.env` in this directory.
-   Fill in the wallet's Turnkey credentials and set `DECRYPTION_SERVICE_URL`
-   (plus `DECRYPTION_SERVICE_API_KEY` if distinct from `API_KEY`). Set
-   `EXAMPLE_ACCEPT_PUBLIC_RECIPIENT=1` to acknowledge that the owner tag will
-   be public.
-3. Set `API_KEY` for Helius RPC, indexer, and prover endpoints, or supply
-   all three `ZOLANA_*` URLs.
+   Fill in the account's Turnkey credentials and set `DECRYPTION_SERVICE_URL`
+   and `API_KEY` or `DECRYPTION_SERVICE_API_KEY`.
+3. Set `DECRYPTION_SERVICE_TRUST` to the path of the `NetworkTrust` JSON file.
 
 Run from the repository root.
 
@@ -26,7 +28,6 @@ just setup build-ts
 npx --yes pnpm@9.15.0 --filter decryption-service-typescript-client-example example
 ```
 
-The signer uses Turnkey raw Ed25519 signing for off-chain approvals and
-Turnkey Solana transaction signing for on-chain transactions. It verifies
-each signature against the expected account and bytes. The derivation
-signature used for the local shielded wallet is key material.
+The signer uses Turnkey raw Ed25519 signing for approvals and Turnkey Solana
+transaction signing for transactions, which this flow does not send. It verifies
+each signature against the expected account and bytes.

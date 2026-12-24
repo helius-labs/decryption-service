@@ -32,9 +32,14 @@ test-isolation:
       | grep -v -E 'cfg\(test\)\]$|#\[path = "(\.\./)+tests/|^--$' || true)"
     if [ -n "$bad" ]; then echo "test code in src/:"; echo "$bad"; exit 1; fi
 
-# Times one transfer, one indexer page, and one max-size Quorum envelope. Not part of `just ci`.
+# Times one transfer, one indexer page, and one max-size request frame. Not part of `just ci`.
 bench:
     cargo bench -p spr-decryption-service --bench decrypt --features bench
+
+# A private transfer on chain; `network` is `localnet` or `devnet`. Not part of `just ci`:
+# tests/README.md says what each network needs.
+test-e2e network="localnet":
+    cargo test --locked --manifest-path tests/e2e/Cargo.toml --test transfer {{network}} -- --ignored --nocapture
 
 regenerate-wire-fixtures:
     cargo test --locked -p spr-decryption-wire --test conformance regenerate_content_addressed_fixtures -- --ignored --exact

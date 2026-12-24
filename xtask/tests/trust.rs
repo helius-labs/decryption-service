@@ -2,9 +2,11 @@
 
 use std::fs;
 
+use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex};
+use spr_decryption_client::operator::AttestedRequestKey;
+use spr_decryption_wire::encoding::{decode_lower_hex, decode_lower_hex_array, encode_lower_hex};
 use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::NetworkTrust;
 
@@ -13,7 +15,9 @@ use crate::deploy::manifest::{Approved, TurnkeyDeployment};
 use crate::deploy::trust::read_trust;
 use crate::deploy::tvc::expected_pivot_args;
 
-const DEVNET_TRUST_JSON: &str = include_str!("../../wire/trust/devnet.json");
+/// A devnet pin as `trust` writes it, for the operators `release.json` names. Not the live pin,
+/// which is `null` between a change of the enclave's keys and the next `cargo xtask trust`.
+const DEVNET_TRUST_JSON: &str = include_str!("fixtures/devnet-trust.json");
 const RELEASE_ID: &str = "0123456789ab";
 
 pub(super) fn release_config() -> ReleaseConfig {
@@ -60,8 +64,7 @@ fn fixture_manifest() -> Value {
     envelope["manifest"].clone()
 }
 
-/// The fixture manifest carrying the devnet namespace, manifest set, and Quorum key of
-/// `devnet.json`, and the launch arguments `release` expects.
+/// The fixture manifest carrying the namespace, manifest set, and Quorum key of the devnet pin, and the launch arguments `release` expects.
 fn devnet_manifest(release: &ReleaseContext<'_>) -> Value {
     let trust = devnet_trust();
     let mut manifest = fixture_manifest();
@@ -97,6 +100,14 @@ fn encoded(manifest: &Value) -> Value {
 
 fn ready() -> (bool, String) {
     (true, "READY".into())
+}
+
+/// What the live replica proves when it runs the deployment being pinned.
+fn live(approved: &Approved) -> Result<AttestedRequestKey> {
+    Ok(AttestedRequestKey {
+        request_public_key: devnet_trust().request_public_key,
+        manifest_hash: decode_lower_hex_array(&approved.manifest_digest)?,
+    })
 }
 
 fn deployment(release: &ReleaseContext<'_>, manifest: &Value) -> TurnkeyDeployment {
@@ -301,6 +312,7 @@ fn trust_command_reproduces_devnet_json_from_the_manifest_and_release_json() {
             &ready(),
             "org",
             &key,
+            live,
             &path,
         )
         .unwrap();
@@ -316,6 +328,7 @@ fn trust_command_reproduces_devnet_json_from_the_manifest_and_release_json() {
             &ready(),
             "org",
             &key,
+            live,
             &path,
         )
         .unwrap();
@@ -338,6 +351,7 @@ fn trust_command_writes_nothing_for_a_manifest_that_fails_the_invariants() {
             &status,
             "org",
             &key,
+            live,
             &path,
         );
         assert!(!path.exists());
@@ -397,6 +411,7 @@ fn trust_command_writes_nothing_for_a_manifest_that_fails_the_invariants() {
             &ready(),
             "org",
             &key,
+            live,
             &path,
         )
         .unwrap();
@@ -408,4 +423,60 @@ fn trust_command_writes_nothing_for_a_manifest_that_fails_the_invariants() {
             .threshold,
         1
     );
+}
+
+/// The request key comes from the live replica, so nothing is pinned unless that replica runs the
+/// manifest of the deployment the operator named and its key is one.
+#[test]
+fn trust_command_pins_only_a_request_key_the_named_deployment_proved() {
+    let config = release_config();
+    let devnet = release(&config, Network::Devnet);
+    let manifest = devnet_manifest(&devnet);
+    let key = devnet_trust().quorum_public_key;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trust.json");
+    let refused = |request_key: &dyn Fn(&Approved) -> Result<AttestedRequestKey>| {
+        let result = devnet.write_trust(
+            &deployment(&devnet, &manifest),
+            "deployment",
+            &ready(),
+            "org",
+            &key,
+            request_key,
+            &path,
+        );
+        assert!(!path.exists());
+        result.unwrap_err().to_string()
+    };
+
+    assert!(refused(&|_| anyhow::bail!("unproven")).contains("unproven"));
+    let other_manifest = |approved: &Approved| {
+        Ok(AttestedRequestKey {
+            manifest_hash: [0; 32],
+            ..live(approved)?
+        })
+    };
+    assert!(refused(&other_manifest).contains("promote it first"));
+    let bad_key = |approved: &Approved| {
+        Ok(AttestedRequestKey {
+            request_public_key: vec![0xff; 1568],
+            ..live(approved)?
+        })
+    };
+    assert!(refused(&bad_key).contains("valid trust pin"));
+}
+
+/// Whatever `wire/trust` holds is what the release tooling and both clients read.
+#[test]
+fn the_committed_pins_are_absent_or_valid_for_release_json() {
+    let config = release_config();
+    let trust_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wire/trust");
+    for network in [Network::Devnet, Network::Mainnet] {
+        let trust = read_trust(&trust_dir.join(format!("{network}.json")), network).unwrap();
+        if let (Network::Devnet, Some(trust)) = (network, trust) {
+            release(&config, network)
+                .check_configured_operators(&trust.manifest_set)
+                .unwrap();
+        }
+    }
 }

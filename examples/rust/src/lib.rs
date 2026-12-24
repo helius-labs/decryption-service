@@ -5,10 +5,8 @@
 
 use ed25519_dalek::{Signer, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
 use spr_decryption_client::{
-    ClientError, Network, OperationsClient, OwnerSigner, ReqwestTransport, Utxo,
+    ClientError, Network, OperationsClient, OwnerSigner, Recipient, ReqwestTransport, Utxo,
 };
-use spr_decryption_wire::protocol::DecryptLabel;
-use spr_keypair::{random_salt, ShieldedAddress, ViewingKey};
 
 const DEMO_OWNER_SEED_BYTE: u8 = 7;
 
@@ -46,26 +44,38 @@ pub fn hosted_client() -> OperationsClient<ReqwestTransport> {
     .expect("devnet trust")
 }
 
-/// A deterministic owner key so repeated example runs derive the same service address.
+/// A deterministic owner key so repeated example runs use the same address.
 pub fn owner() -> Key {
     Key(ed25519_dalek::SigningKey::from_bytes(
         &[DEMO_OWNER_SEED_BYTE; PUBLIC_KEY_LENGTH],
     ))
 }
 
-/// One transfer UTXO encrypted to `address`.
-pub fn utxo_for(address: &ShieldedAddress, plaintext: &[u8], slot: u32) -> Utxo {
-    let sender = ViewingKey::new();
-    let salt = random_salt();
-    Utxo {
-        ciphertext: sender
-            .encrypt_slot(&address.viewing_pubkey, plaintext, salt, slot)
-            .expect("encrypt"),
-        ephemeral_viewing_public_key: *sender.pubkey().as_bytes(),
-        salt: salt.to_vec(),
-        slot_index: u64::from(slot),
-        label: DecryptLabel::Transfer,
-    }
+/// The UTXOs of one transaction to `address`, one per plaintext, encrypted as a sender does.
+pub fn send(
+    client: &OperationsClient<ReqwestTransport>,
+    address: [u8; PUBLIC_KEY_LENGTH],
+    plaintexts: &[&[u8]],
+) -> Vec<Utxo> {
+    // A real sender uses its own owner tag, or an anonymous output's view tag.
+    let recipient = Recipient {
+        address,
+        tag: [1; 32],
+    };
+    let issued = client
+        .encryption_keys(&[recipient])
+        .expect("encryption keys");
+    (0..)
+        .zip(plaintexts)
+        .map(|(slot_index, plaintext)| Utxo {
+            ciphertext: issued.keys[0]
+                .utxo_key
+                .encrypt(plaintext, &issued.salt, slot_index),
+            tag: recipient.tag,
+            salt: issued.salt,
+            slot_index,
+        })
+        .collect()
 }
 
 fn env(name: &str) -> String {
