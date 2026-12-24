@@ -2,7 +2,7 @@ pub(crate) mod exchange;
 mod keys;
 mod operations;
 
-pub use keys::{ServiceKeys, SignViewGrant, Utxo};
+pub use keys::{Recipient, RecipientKey, SendKeys, ServiceKeys, SignViewGrant, Utxo};
 pub use operations::OperationsClient;
 
 #[cfg(test)]

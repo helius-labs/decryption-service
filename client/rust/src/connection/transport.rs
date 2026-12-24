@@ -35,6 +35,13 @@ impl ReqwestTransport {
         Ok(Self { client })
     }
 
+    /// The request-key route, which only operators read, is not part of [`Transport`].
+    #[cfg(feature = "operator")]
+    pub(crate) fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
+        let response = self.client.get(url).send();
+        read(response.map_err(|_| ClientError::Transport)?, max_bytes)
+    }
+
     fn send(
         &self,
         url: &str,

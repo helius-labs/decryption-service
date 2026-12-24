@@ -1,5 +1,6 @@
 //! Enclave response-key privacy and replay binding tests (INV-05).
 
+use spr_decryption_wire::frame::FrameDomain;
 use spr_decryption_wire::protocol::EncryptedResponse;
 
 use super::*;
@@ -9,12 +10,11 @@ use crate::tests::testing::response_key;
 fn replay_keeps_the_signed_response_key_and_cannot_retarget_the_result() {
     let service = service();
     let owner = recipient_signer();
-    let (viewing, _) = service_keys(&service, &owner);
     let request = decrypt(
         &service,
         &owner,
         NETWORK,
-        vec![transfer_output(viewing, b"ten usdc", 0)],
+        vec![transfer_output(&service, &owner, b"ten usdc", 0)],
     );
     let other_secret = [0x43; 32];
     let body = jcs_serialize(&envelope(&service, &request)).unwrap();
@@ -23,8 +23,8 @@ fn replay_keeps_the_signed_response_key_and_cannot_retarget_the_result() {
         let response = execute(&service, body.as_bytes()).unwrap();
         let envelope: EncryptedResponse = parse_strict_json(&response).unwrap();
         assert!(response_key(&other_secret)
-            .decrypt(&envelope.encrypted_result)
-            .is_err());
+            .open(FrameDomain::Response, &envelope.encrypted_result)
+            .is_none());
         let ServiceResult::Decrypt(result) = open(&service, &request, &response) else {
             panic!("expected a Decrypt result");
         };
@@ -37,13 +37,14 @@ fn replay_keeps_the_signed_response_key_and_cannot_retarget_the_result() {
 }
 
 #[test]
-fn rejects_invalid_and_compressed_response_keys() {
+fn a_response_key_must_pass_the_fips_203_check() {
     let service = service();
-    let mut request = public_keys(&service, &recipient_signer());
-    let uncompressed = response_public_key_bytes(&RESPONSE_SECRET);
-    let mut compressed = vec![0x02 | (uncompressed[64] & 1)];
-    compressed.extend_from_slice(&uncompressed[1..33]);
-    for key in [compressed, vec![0; 65]] {
+    let mut request = encryption_keys(&service, vec![recipient(&recipient_signer(), TAG)]);
+    assert!(call(&service, &request).is_ok());
+    let valid = response_public_key_bytes(&RESPONSE_SECRET);
+    let mut above_the_modulus = valid.clone();
+    above_the_modulus[..2].fill(0xff);
+    for key in [above_the_modulus, valid[..1567].to_vec(), Vec::new()] {
         request.client_response_public_key = key;
         refused(&service, &request);
     }

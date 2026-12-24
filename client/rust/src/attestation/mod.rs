@@ -12,9 +12,28 @@ use qos_nsm::nitro::{
 };
 use spr_decryption_wire::constants::{MAX_CLOCK_SKEW_MS, QOS_P256_PUBLIC_LEN, SHA256_LEN};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-use spr_decryption_wire::trust::NetworkTrust;
+use spr_decryption_wire::trust::{ManifestSet, NetworkTrust};
 
 use self::manifest::approved_manifest;
+
+/// The part of a pin that a replica's manifest is checked against. An operator has it for a
+/// deployment before it has the request key, which only a verified replica can tell it.
+#[derive(Debug, Clone, Copy)]
+pub struct ManifestTrust<'a> {
+    pub namespace: &'a str,
+    pub manifest_set: &'a ManifestSet,
+    pub quorum_public_key: &'a [u8],
+}
+
+impl<'a> From<&'a NetworkTrust> for ManifestTrust<'a> {
+    fn from(trust: &'a NetworkTrust) -> Self {
+        Self {
+            namespace: &trust.namespace,
+            manifest_set: &trust.manifest_set,
+            quorum_public_key: &trust.quorum_public_key,
+        }
+    }
+}
 
 /// The Boot Proof a reply carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +60,7 @@ pub(crate) fn verify_boot_proof(
     root_der: &[u8],
     app_proof_public_key: &[u8],
     boot: &BootProof,
-    trust: &NetworkTrust,
+    trust: ManifestTrust<'_>,
     now_ms: u64,
 ) -> Result<VerifiedBoot, TvcError> {
     let manifest = approved_manifest(&boot.manifest_envelope, trust)?;

@@ -22,7 +22,7 @@ takes an operator UUID or its `name` from that file. No command writes release
 files to git.
 
 `wire/trust/<network>.json` is the trust both clients compile in: the QOS
-namespace, the manifest set, and the Quorum key. `stage` and `review` report
+namespace, the manifest set, the Quorum key, and the request key. `stage` and `review` report
 whether a deployment matches it; `promote` refuses one that does
 not, because pinned clients would reject its replies. While the file is `null`
 (no deployment pinned yet) the commands print a note and skip the trust gate
@@ -82,7 +82,7 @@ Run once `tvc deploy get-status --deploy-id "$id"` reports `READY`.
   manifest set, and Quorum public key to equal the pinned trust. Manifest-set
   members are compared as a set, so their order does not matter.
 - Runs `tvc app set-live-deploy`, unless `$id` is already live.
-- Sends an encrypted `PublicKeys` request to the app endpoint, verifies the
+- Sends an `EncryptionKeys` request, encrypted to the pinned request key, to the app endpoint, verifies the
   reply as a pinned client does (Boot Proof, App Proof, decrypted result), and
   requires the replica's manifest hash to be `$id`'s, retrying for 3 minutes
   while replicas roll over.
@@ -109,8 +109,8 @@ verifies live, in one command. Without `--operator-id` it uses the first
 `--deploy-id` to resume.
 
 With `--endpoint` (or `SPR_E2E_ENDPOINT`) it then runs the `hosted_operations`
-`PublicKeys` + `Decrypt` round-trip against that endpoint, with the API key in
-`HELIUS_API_KEY`.
+`EncryptionKeys` + `Decrypt` + `Export` round-trip against that endpoint, with the API key in
+`HELIUS_API_KEY`. It skips the round-trip while devnet has no pinned trust.
 
 CI runs this command for every push to `main` that changes the enclave: the
 `deploy-devnet` job of `publish-enclave-image.yml` follows the image build and
@@ -136,11 +136,14 @@ cargo xtask trust mainnet --deploy-id "$id"
 Requires `$id` to be `READY`, verifies its `ManifestV2` as `promote` does, and
 requires its manifest set to be the one `release.json` names: the threshold is
 `quorumThreshold` and the member aliases are the `hostedOperators` names. It
-then writes `wire/trust/<network>.json` from the manifest's namespace,
-manifest set, and Quorum public key.
+then fetches the request key from the app endpoint's
+`/v1/decryption/request-key`, verifies its Boot Proof and App Proof against that
+manifest, and requires the replica to run `$id`'s manifest, so `$id` must be the
+live deployment. It writes `wire/trust/<network>.json` from the manifest's
+namespace, manifest set, and Quorum public key, and that request key.
 
 Run it after the first deployment of a network is live, and whenever the
-operator set, its threshold, or the Quorum key changes. Commit the file and
+operator set, its threshold, the Quorum key, or the request key changes. Commit the file and
 release both SDKs: clients accept the deployment only once they ship it, and
 clients on the old pin stop accepting the network when the new deployment goes
 live.

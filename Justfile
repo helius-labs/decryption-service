@@ -32,7 +32,7 @@ test-isolation:
       | grep -v -E 'cfg\(test\)\]$|#\[path = "(\.\./)+tests/|^--$' || true)"
     if [ -n "$bad" ]; then echo "test code in src/:"; echo "$bad"; exit 1; fi
 
-# Times one transfer, one indexer page, and one max-size Quorum envelope. Not part of `just ci`.
+# Times one transfer, one indexer page, and one max-size request frame. Not part of `just ci`.
 bench:
     cargo bench -p spr-decryption-service --bench decrypt --features bench
 

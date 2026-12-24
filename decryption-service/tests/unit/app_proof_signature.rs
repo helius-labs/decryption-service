@@ -1,10 +1,10 @@
 //! Enclave App Proof low-S normalization and response size ceiling tests (INV-07, INV-08).
 
-use qos_p256::encrypt::P256EncryptPublic;
 use qos_p256::P256Pair;
 use spr_decryption_wire::constants::{API_VERSION, MAX_ENCRYPTED_RESPONSE_BYTES};
 use spr_decryption_wire::crypto::verify_p256_message;
 use spr_decryption_wire::error::ErrorCode;
+use spr_decryption_wire::frame::FrameSecretKey;
 use spr_decryption_wire::protocol::{ServiceRequest, ServiceResult};
 use zeroize::Zeroizing;
 
@@ -40,12 +40,12 @@ fn an_encrypted_result_must_fit_the_response_ceiling() {
         client_response_public_key: Vec::new(),
         operation: ServiceOperation::Decrypt {
             signer: "unused".into(),
-            signature: [0; 64],
+            signature: Vec::new(),
             items: Vec::new(),
             grant: None,
         },
     };
-    let response_key = P256EncryptPublic::from_bytes(&pair.public_key().to_bytes()[..65]).unwrap();
+    let response_key = FrameSecretKey::generate().public_key();
     let oversized = ServiceResult::Decrypt(DecryptedOutputs {
         nullifier_secret: [0; 31],
         plaintexts: vec![vec![0; MAX_ENCRYPTED_RESPONSE_BYTES as usize / 2]],

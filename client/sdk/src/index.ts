@@ -3,17 +3,19 @@ export {
   signViewGrant,
   type DecryptionService,
   type DecryptionServiceConfig,
+  type EncryptionKeys,
+  type EncryptionKeyRecipient,
 } from "./client/decryption.js";
 export {
-  MAX_VIEW_GRANT_MS,
-  type DecryptItem,
-  type DecryptLabel,
-  type Network,
-  type ViewGrant,
-} from "./wire/protocol.js";
+  decryptUtxo,
+  encryptUtxo,
+  UserSeed,
+  type UtxoCipherInput,
+} from "./crypto/user-keys.js";
+export { MAX_VIEW_GRANT_MS, type Network, type ViewGrant } from "./wire/protocol.js";
 export { pinnedTrust, type NetworkTrust } from "./wire/trust.js";
 export { decodeLowerHex, encodeLowerHex } from "./wire/encoding.js";
-export type { DecryptionServiceKeys } from "./client/keys.js";
+export type { DecryptionServiceKeys, EncryptedUtxo } from "./client/keys.js";
 export type {
   DecryptionServiceRequestOptions,
   DecryptionServiceTransport,

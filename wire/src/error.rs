@@ -32,6 +32,7 @@ error_codes! {
     InvalidHex,
     InvalidDecimal,
     InvalidPublicKey,
+    InvalidRecipients,
     InvalidSignature,
     HighSSignature,
     DerSignatureRejected,

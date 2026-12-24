@@ -2,7 +2,6 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ed25519_dalek::Signer as _;
 use spr_decryption_wire::protocol::{
     decrypt_message, service_request_digest, view_grant_digest, view_grant_message, DecryptItem,
     ViewGrant, MAX_VIEW_GRANT_MS,
@@ -10,8 +9,8 @@ use spr_decryption_wire::protocol::{
 use spr_keypair::NullifierKey;
 
 use super::{
-    base58, decrypted, refused, request, service, service_keys, transfer_output, Service,
-    ServiceOperation, ServiceRequest, SigningKey,
+    base58, decrypted, nullifier_public_key, refused, request, service, testing, transfer_output,
+    Service, ServiceOperation, ServiceRequest, SigningKey,
 };
 
 fn now_ms() -> u64 {
@@ -37,19 +36,18 @@ fn grant(
         network: service.release.network,
         not_before_ms,
         expiry_ms,
-        signature: [0; 64],
+        signature: Vec::new(),
     };
     grant.signature = sign(owner, &grant);
     grant
 }
 
-fn sign(owner: &SigningKey, grant: &ViewGrant) -> [u8; 64] {
-    owner
-        .sign(&view_grant_message(
-            &owner.verifying_key().to_bytes(),
-            &view_grant_digest(grant).unwrap(),
-        ))
-        .to_bytes()
+fn sign(owner: &SigningKey, grant: &ViewGrant) -> Vec<u8> {
+    let message = view_grant_message(
+        &owner.verifying_key().to_bytes(),
+        &view_grant_digest(grant).unwrap(),
+    );
+    testing::sign(owner, &message)
 }
 
 fn signed(
@@ -62,7 +60,7 @@ fn signed(
         service,
         ServiceOperation::Decrypt {
             signer: base58(signer),
-            signature: [0; 64],
+            signature: Vec::new(),
             items,
             grant: grant.map(Box::new),
         },
@@ -75,7 +73,7 @@ fn signed(
     let ServiceOperation::Decrypt { signature, .. } = &mut request.operation else {
         unreachable!("request is a Decrypt");
     };
-    *signature = signer.sign(&message).to_bytes();
+    *signature = testing::sign(signer, &message);
     request
 }
 
@@ -84,14 +82,14 @@ fn a_grantee_opens_the_owners_utxos_during_the_window() {
     let service = service();
     let owner = SigningKey::from_bytes(&[5; 32]);
     let grantee = SigningKey::from_bytes(&[9; 32]);
-    let (viewing, nullifier) = service_keys(&service, &owner);
+    let nullifier = nullifier_public_key(&service, &owner);
     let now = now_ms();
     let outputs = decrypted(
         &service,
         &signed(
             &service,
             &grantee,
-            vec![transfer_output(viewing, b"ten usdc", 0)],
+            vec![transfer_output(&service, &owner, b"ten usdc", 0)],
             Some(grant(
                 &service,
                 &owner,
@@ -115,8 +113,7 @@ fn a_grant_is_refused_outside_its_rules() {
     let service = service();
     let owner = SigningKey::from_bytes(&[5; 32]);
     let grantee = SigningKey::from_bytes(&[9; 32]);
-    let (viewing, _) = service_keys(&service, &owner);
-    let items = vec![transfer_output(viewing, b"ten usdc", 0)];
+    let items = vec![transfer_output(&service, &owner, b"ten usdc", 0)];
     let now = now_ms();
     let valid = grant(&service, &owner, &grantee, now - 60_000, now + 60_000);
 
@@ -151,11 +148,17 @@ fn a_grant_is_refused_outside_its_rules() {
     );
 
     let mut flipped = valid.clone();
-    flipped.signature[0] ^= 0xff;
-    refused(
-        &service,
-        &signed(&service, &grantee, items.clone(), Some(flipped)),
-    );
+    flipped.signature[1] ^= 0xff;
+    let mut other_scheme = valid.clone();
+    other_scheme.signature[0] = 1;
+    let mut without_scheme = valid.clone();
+    without_scheme.signature.remove(0);
+    for forged in [flipped, other_scheme, without_scheme] {
+        refused(
+            &service,
+            &signed(&service, &grantee, items.clone(), Some(forged)),
+        );
+    }
 
     // Not-yet-valid grant (future not_before_ms).
     refused(

@@ -1,15 +1,14 @@
-// Covers INV-05, INV-13, INV-18 (live hosted operations end-to-end UTXO decryption against the compiled-in
+// Covers INV-05, INV-13, INV-18 (live hosted operations: keys for a send, decryption, export; against the compiled-in
 // devnet trust, or the `NetworkTrust` file named by SPR_E2E_TRUST; gated by SPR_E2E_ENDPOINT and an API key).
 
 import { readFileSync } from "node:fs";
 import { generateKeyPairSigner } from "@solana/kit";
-import { ViewingKey } from "@heliuslabs/spr";
-import { randomSalt } from "@heliuslabs/spr/keypair";
 import { expect, it } from "vitest";
 
 import { createDecryptionService } from "../../src/client/decryption.js";
 import type { DecryptionServiceTransport } from "../../src/connection/http.js";
-import { qosDecrypt } from "../../src/crypto/qos.js";
+import { generateFrameKeyPair, openFrame } from "../../src/crypto/frame.js";
+import { encryptUtxo } from "../../src/crypto/user-keys.js";
 import { decodeLowerHex } from "../../src/wire/encoding.js";
 import type { NetworkTrust } from "../../src/wire/trust.js";
 
@@ -18,7 +17,7 @@ const apiKey = process.env["HELIUS_API_KEY"] ?? process.env["API_KEY"];
 const trustPath = process.env["SPR_E2E_TRUST"];
 
 it.skipIf(!endpoint || !apiKey)(
-  "opens one UTXO for its owner",
+  "opens one UTXO for its owner, through the service and with the exported seed",
   async () => {
     const seen: { body: string; text: string }[] = [];
     const transport: DecryptionServiceTransport = {
@@ -39,18 +38,16 @@ it.skipIf(!endpoint || !apiKey)(
     });
     const owner = await generateKeyPairSigner();
     const other = await generateKeyPairSigner();
-    const keys = await service.keys(owner);
-    const sender = ViewingKey.generate();
+    const keys = service.keys(owner);
     try {
-      const salt = randomSalt();
+      const tag = crypto.getRandomValues(new Uint8Array(32));
+      const { salt, keys: [issued] } = await service.encryptionKeys([{ address: owner.address, tag }]);
       const plaintext = new TextEncoder().encode("ten usdc");
       const request = {
-        ciphertext: sender.encryptSlot(keys.address().viewingPublicKey, plaintext, salt, 0),
-        viewingPublicKey: keys.address().viewingPublicKey,
-        txViewingPublicKey: sender.publicKey(),
+        ciphertext: encryptUtxo(plaintext, { utxoKey: issued!.utxoKey, salt, slotIndex: 0 }),
+        tag,
         salt,
         slotIndex: 0,
-        label: "transfer" as const,
       };
       expect(await keys.decrypt([request])).toEqual([plaintext]);
 
@@ -64,11 +61,16 @@ it.skipIf(!endpoint || !apiKey)(
       const first = sealedResult(decrypt.text);
       const second = sealedResult(againText);
       expect(second.requestDigest).toEqual(first.requestDigest);
-      const stranger = crypto.getRandomValues(new Uint8Array(32));
-      expect(() => qosDecrypt(stranger, first.sealed)).toThrow();
-      expect(() => qosDecrypt(stranger, second.sealed)).toThrow();
+      const stranger = generateFrameKeyPair().secretKey;
+      expect(() => openFrame("response", stranger, first.sealed)).toThrow();
+      expect(() => openFrame("response", stranger, second.sealed)).toThrow();
 
-      const otherKeys = await service.keys(other);
+      const seed = await service.exportUserSeed(owner);
+      expect(seed.utxoKey(tag, salt)).toEqual(issued!.utxoKey);
+      expect(seed.nullifierSecret()).toEqual(await keys.nullifierSecret());
+      seed.destroy();
+
+      const otherKeys = service.keys(other);
       try {
         const wrong = await otherKeys.decrypt([request]);
         expect(wrong).not.toEqual([plaintext]);
@@ -77,7 +79,6 @@ it.skipIf(!endpoint || !apiKey)(
       }
     } finally {
       keys.destroy();
-      sender.destroy();
     }
   },
   60_000,

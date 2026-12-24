@@ -1,41 +1,45 @@
-// Covers INV-04 (decrypt digest & Solana off-chain message parity) and INV-09 (view-grant digest & 30-minute window).
+// Covers INV-04 (decrypt and export digest & Solana off-chain message parity) and INV-09 (view-grant digest & 30-minute window).
 
+import { sha256 } from "@noble/hashes/sha2";
 import { describe, expect, it } from "vitest";
 
-import { encodeLowerHex } from "../../src/wire/encoding.js";
+import { canonicalizeJsonValue, encodeLowerHex } from "../../src/wire/encoding.js";
 import {
   acceptViewGrantWindow,
   decryptMessage,
+  encodeEd25519Signature,
+  exportMessage,
   MAX_VIEW_GRANT_MS,
   serviceRequestDigest,
+  serviceRequestDigestAndSignedLen,
   type ServiceRequest,
 } from "../../src/wire/protocol.js";
 
 // The same request and vectors as `wire/tests/unit/decryption_request_binding.rs`.
 const request: ServiceRequest = {
   version: 1,
-  client_response_public_key: "04".repeat(65),
+  client_response_public_key: "04".repeat(1568),
   operation: {
     type: "Decrypt",
     signer: "11111111111111111111111111111111",
-    signature: "00".repeat(64),
+    signature: "00".repeat(65),
     items: [{
       ciphertext: "010203",
-      ephemeral_viewing_public_key: "04".repeat(33),
+      tag: "04".repeat(32),
       salt: "00".repeat(16),
       slot_index: "0",
       label: "Transfer",
     }],
   },
 };
-const DIGEST = "1e2ed50c7764cae581de096e4d2a605a8cadf63a2989c07190cb6ec3be235da4";
+const DIGEST = "a84e755c990ac8f0b0ee25f9ed305f3745b18d68eb880bd87dad7582ee4071ac";
 const MESSAGE =
   "ff736f6c616e61206f6666636861696e005be1ef179167714826436f2f8f69579bd2bd3f7b3ad3cf18e4a0b6a1a0700e27000107070707070707070707070707070707070707070707070707070707070707076b00545350502f64656372797074696f6e2d736572766963652f646563727970742f76312f6d61696e6e65742f30393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039";
 
 describe("the decryption service's request", () => {
   it("has the digest the enclave computes, whatever its signature", () => {
     expect(encodeLowerHex(serviceRequestDigest(request))).toBe(DIGEST);
-    const signed = { ...request, operation: { ...request.operation, signature: "01".repeat(64) } };
+    const signed = { ...request, operation: { ...request.operation, signature: "01".repeat(65) } };
     expect(encodeLowerHex(serviceRequestDigest(signed))).toBe(DIGEST);
   });
 
@@ -51,11 +55,11 @@ describe("the decryption service's request", () => {
       network: "devnet" as const,
       not_before_ms: "1000",
       expiry_ms: "2000",
-      signature: "ab".repeat(64),
+      signature: "ab".repeat(65),
     };
     const withGrant = { ...request, operation: { ...request.operation, grant } };
     expect(encodeLowerHex(serviceRequestDigest(withGrant))).not.toBe(DIGEST);
-    const resigned = { ...withGrant, operation: { ...withGrant.operation, grant: { ...grant, signature: "cd".repeat(64) } } };
+    const resigned = { ...withGrant, operation: { ...withGrant.operation, grant: { ...grant, signature: "cd".repeat(65) } } };
     expect(encodeLowerHex(serviceRequestDigest(resigned))).not.toBe(encodeLowerHex(serviceRequestDigest(withGrant)));
   });
 
@@ -67,9 +71,51 @@ describe("the decryption service's request", () => {
   });
 
   it("binds the response key and rejects invalid Unicode before hashing", () => {
-    const other = { ...request, client_response_public_key: "05".repeat(65) };
+    const other = { ...request, client_response_public_key: "05".repeat(1568) };
     expect(encodeLowerHex(serviceRequestDigest(other))).not.toBe(DIGEST);
     const lone = { ...request, operation: { ...request.operation, signer: "\ud800" } };
     expect(() => serviceRequestDigest(lone)).toThrow("InvalidCanonicalJson");
+  });
+
+  it("has the enclave's Export digest, whatever its signature", () => {
+    const exported = (owner: string, signature: string): ServiceRequest => ({
+      ...request,
+      operation: { type: "Export", owner, signature: signature.repeat(65) },
+    });
+    const digest = encodeLowerHex(serviceRequestDigest(exported("owner", "00")));
+    expect(digest).toBe("f25a06837bbc3d05e63156b2fabf914bb62abe6cab057e2269ca045ba401d5cd");
+    expect(encodeLowerHex(serviceRequestDigest(exported("owner", "01")))).toBe(digest);
+    expect(encodeLowerHex(serviceRequestDigest(exported("other", "00")))).not.toBe(digest);
+  });
+
+  it("signs an Export under its own label", () => {
+    const [signer, digest] = [new Uint8Array(32).fill(7), new Uint8Array(32).fill(9)];
+    const label = "TSPP/decryption-service/export/v1";
+    const te = new TextEncoder();
+    const message = encodeLowerHex(exportMessage(signer, "devnet", digest));
+    const prefix = Uint8Array.from([0xff, ...te.encode("solana offchain"), 0, ...sha256(te.encode(label))]);
+    expect(message.startsWith(encodeLowerHex(prefix))).toBe(true);
+    expect(message.endsWith(encodeLowerHex(te.encode(`${label}/devnet/${"09".repeat(32)}`)))).toBe(true);
+    expect(message).not.toBe(encodeLowerHex(decryptMessage(signer, "devnet", digest)));
+    expect(message).not.toBe(encodeLowerHex(exportMessage(signer, "mainnet", digest)));
+  });
+
+  it("measures the signed request before anyone signs it", () => {
+    const operations: ServiceRequest["operation"][] = [
+      request.operation,
+      { type: "Export", owner: "owner", signature: "00".repeat(65) },
+      { type: "EncryptionKeys", recipients: [{ address: "address", tag: "04".repeat(32) }] },
+    ];
+    for (const operation of operations) {
+      const each = { ...request, operation };
+      expect(serviceRequestDigestAndSignedLen(each).signedInnerBytes).toBe(canonicalizeJsonValue(each).length);
+    }
+  });
+
+  it("carries an Ed25519 signature behind its scheme byte", () => {
+    expect(encodeEd25519Signature(new Uint8Array(64).fill(7))).toBe("00" + "07".repeat(64));
+    for (const length of [0, 63, 65]) {
+      expect(() => encodeEd25519Signature(new Uint8Array(length))).toThrow("InvalidSignature");
+    }
   });
 });

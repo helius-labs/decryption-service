@@ -4,27 +4,28 @@ use sha2::{Digest, Sha256};
 
 use crate::encoding::{encode_lower_hex, jcs_serialize};
 use crate::protocol::{
-    accept_view_grant_window, decrypt_message, parse_canonical_service_request,
-    service_request_digest, DecryptItem, DecryptLabel, Network, ServiceOperation, ServiceRequest,
-    MAX_VIEW_GRANT_MS,
+    accept_view_grant_window, decode_ed25519_signature, decrypt_message, encode_ed25519_signature,
+    export_message, parse_canonical_service_request, service_request_digest,
+    service_request_ref_digest_and_signed_len, DecryptItem, DecryptLabel, KeyRecipient, Network,
+    ServiceOperation, ServiceOperationRef, ServiceRequest, ServiceRequestRef, MAX_VIEW_GRANT_MS,
 };
 
 fn request(operation: ServiceOperation) -> ServiceRequest {
     ServiceRequest {
         version: 1,
-        client_response_public_key: vec![4; 65],
+        client_response_public_key: vec![4; 1568],
         operation,
     }
 }
 
-fn decrypt(signature: [u8; 64], slot_index: u64) -> ServiceOperation {
+fn decrypt(signature: Vec<u8>, slot_index: u64) -> ServiceOperation {
     ServiceOperation::Decrypt {
         signer: "11111111111111111111111111111111".to_owned(),
         signature,
         grant: None,
         items: vec![DecryptItem {
             ciphertext: vec![1, 2, 3],
-            ephemeral_viewing_public_key: vec![4; 33],
+            tag: [4; 32],
             salt: vec![0; 16],
             slot_index,
             label: DecryptLabel::Transfer,
@@ -65,32 +66,35 @@ fn the_decrypt_message_is_a_solana_offchain_message() {
 
 #[test]
 fn the_request_digest_covers_everything_but_the_signature() {
-    let digest = service_request_digest(&request(decrypt([0; 64], 0))).unwrap();
+    let digest = service_request_digest(&request(decrypt(vec![0; 65], 0))).unwrap();
     // The TypeScript client checks the same vector.
     assert_eq!(
         encode_lower_hex(&digest),
-        "1e2ed50c7764cae581de096e4d2a605a8cadf63a2989c07190cb6ec3be235da4"
+        "a84e755c990ac8f0b0ee25f9ed305f3745b18d68eb880bd87dad7582ee4071ac"
     );
     assert_eq!(
         digest,
-        service_request_digest(&request(decrypt([1; 64], 0))).unwrap()
+        service_request_digest(&request(decrypt(vec![1; 65], 0))).unwrap()
     );
     assert_ne!(
         digest,
-        service_request_digest(&request(decrypt([0; 64], 1))).unwrap()
+        service_request_digest(&request(decrypt(vec![0; 65], 1))).unwrap()
     );
-    let mut other_key = request(decrypt([0; 64], 0));
-    other_key.client_response_public_key = vec![5; 65];
+    let mut other_key = request(decrypt(vec![0; 65], 0));
+    other_key.client_response_public_key = vec![5; 1568];
     assert_ne!(digest, service_request_digest(&other_key).unwrap());
-    let mut other_version = request(decrypt([0; 64], 0));
+    let mut other_version = request(decrypt(vec![0; 65], 0));
     other_version.version = 2;
     assert_ne!(digest, service_request_digest(&other_version).unwrap());
 }
 
 #[test]
 fn a_request_parses_strictly() {
-    let request = request(ServiceOperation::PublicKeys {
-        address: "11111111111111111111111111111111".to_owned(),
+    let request = request(ServiceOperation::EncryptionKeys {
+        recipients: vec![KeyRecipient {
+            address: "11111111111111111111111111111111".to_owned(),
+            tag: [4; 32],
+        }],
     });
     let json = jcs_serialize(&request).unwrap();
     assert_eq!(parse_canonical_service_request(&json).unwrap().0, request);
@@ -112,15 +116,20 @@ fn the_view_grant_window_is_half_open_and_at_most_thirty_minutes() {
 
 #[test]
 fn decrypt_items_reject_prerelease_fields() {
-    let request = request(decrypt([0; 64], 0));
+    let request = request(decrypt(vec![0; 65], 0));
     let mut wire = serde_json::to_value(&request).unwrap();
-    wire["operation"]["items"][0]["viewing_public_key"] = serde_json::json!("04".repeat(33));
-    assert!(parse_canonical_service_request(&wire.to_string()).is_err());
+    for field in ["viewing_public_key", "ephemeral_viewing_public_key"] {
+        let mut wire = wire.clone();
+        wire["operation"]["items"][0][field] = serde_json::json!("04".repeat(33));
+        assert!(parse_canonical_service_request(&jcs_serialize(&wire).unwrap()).is_err());
+    }
+    wire["operation"]["items"][0]["label"] = serde_json::json!("RingDeposit");
+    assert!(parse_canonical_service_request(&jcs_serialize(&wire).unwrap()).is_err());
 }
 
 #[test]
 fn a_request_refuses_the_fields_removed_from_the_wire() {
-    let request = request(decrypt([0; 64], 0));
+    let request = request(decrypt(vec![0; 65], 0));
     let mut with_kdf = serde_json::to_value(&request).unwrap();
     with_kdf["operation"]["items"][0]["kdf"] = serde_json::json!("HkdfSha256Ctr");
     assert!(parse_canonical_service_request(&jcs_serialize(&with_kdf).unwrap()).is_err());
@@ -136,4 +145,80 @@ fn a_request_refuses_the_fields_removed_from_the_wire() {
             "{field}"
         );
     }
+}
+
+/// Each owner message has its own application domain, so no signature carries over.
+#[test]
+fn the_export_message_names_its_own_domain_and_network() {
+    let message = export_message(&[7; 32], Network::Devnet, &[9; 32]);
+    let payload = format!(
+        "TSPP/decryption-service/export/v1/devnet/{}",
+        "09".repeat(32)
+    );
+    let mut expected = b"\xffsolana offchain\0".to_vec();
+    expected.extend_from_slice(&Sha256::digest(b"TSPP/decryption-service/export/v1"));
+    expected.extend_from_slice(&[0, 1]);
+    expected.extend_from_slice(&[7; 32]);
+    expected.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    expected.extend_from_slice(payload.as_bytes());
+    assert_eq!(message, expected);
+    assert_ne!(
+        message,
+        export_message(&[7; 32], Network::Mainnet, &[9; 32])
+    );
+    assert_ne!(
+        message,
+        decrypt_message(&[7; 32], Network::Devnet, &[9; 32])
+    );
+}
+
+#[test]
+fn an_export_digest_leaves_out_the_signature_and_covers_the_owner() {
+    let export = |owner: &str, signature: u8| {
+        request(ServiceOperation::Export {
+            owner: owner.to_owned(),
+            signature: vec![signature; 65],
+        })
+    };
+    let digest = service_request_digest(&export("owner", 0)).unwrap();
+    // The TypeScript client checks the same vector.
+    assert_eq!(
+        encode_lower_hex(&digest),
+        "f25a06837bbc3d05e63156b2fabf914bb62abe6cab057e2269ca045ba401d5cd"
+    );
+    assert_eq!(digest, service_request_digest(&export("owner", 1)).unwrap());
+    assert_ne!(digest, service_request_digest(&export("other", 0)).unwrap());
+
+    // What the enclave hashes from the bytes it parsed, and what the client sizes before signing.
+    let signed = export("owner", 1);
+    let json = jcs_serialize(&signed).unwrap();
+    assert_eq!(parse_canonical_service_request(&json).unwrap().1, digest);
+    let unsigned = ServiceRequestRef {
+        version: 1,
+        client_response_public_key: &signed.client_response_public_key,
+        operation: ServiceOperationRef::Export {
+            owner: "owner",
+            signature: None,
+        },
+    };
+    assert_eq!(
+        service_request_ref_digest_and_signed_len(&unsigned).unwrap(),
+        (digest, json.len())
+    );
+}
+
+#[test]
+fn an_owner_signature_is_the_ed25519_scheme_byte_and_64_bytes() {
+    let signature = [7; 64];
+    let encoded = encode_ed25519_signature(&signature);
+    assert_eq!(encoded.len(), 65);
+    assert_eq!(encoded[0], 0);
+    assert_eq!(decode_ed25519_signature(&encoded).unwrap(), &signature);
+
+    let mut other_scheme = encoded.clone();
+    other_scheme[0] = 1;
+    for refused in [&[][..], &[0], &signature, &encoded[..64], &other_scheme] {
+        assert!(decode_ed25519_signature(refused).is_err());
+    }
+    assert!(decode_ed25519_signature(&[encoded.as_slice(), &[0]].concat()).is_err());
 }

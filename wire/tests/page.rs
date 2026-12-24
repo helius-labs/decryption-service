@@ -2,23 +2,23 @@
 
 use spr_decryption_wire::constants::{
     API_VERSION, EMPTY_RECIPIENT_CIPHERTEXT_LEN, QOS_P256_PUBLIC_LEN, RAW_P256_SIGNATURE_LEN,
-    SEC1_UNCOMPRESSED_LEN, TVC_APP_PROOF_SCHEME, UTXOS_PER_SIGNATURE,
+    TVC_APP_PROOF_SCHEME, UTXOS_PER_SIGNATURE,
 };
 use spr_decryption_wire::encoding::jcs_serialize;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
+use spr_decryption_wire::frame::{frame_len, FRAME_PUBLIC_KEY_LEN};
 use spr_decryption_wire::protocol::{
-    encrypted_request_http_len, max_inner_len, parse_canonical_service_request, qos_frame_len,
-    AppProof, DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedResponse, OperationKind,
+    encrypted_request_http_len, max_inner_len, parse_canonical_service_request, AppProof,
+    DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedResponse, KeyRecipient, OperationKind,
     OperationProofPayload, ServiceOperation, ServiceRequest, ServiceResult, NULLIFIER_SECRET_LEN,
-    SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
+    OWNER_SIGNATURE_LEN, SALT_LEN, SERVICE_PROOF_TYPE, TAG_LEN,
 };
-use spr_keypair::constants::{BLINDING_LEN, SALT_LEN};
-use spr_keypair::x25519::X25519_PUBKEY_LEN as SPR_X25519_PUBLIC_KEY_LEN;
+use spr_keypair::constants::{BLINDING_LEN, SALT_LEN as SPR_SALT_LEN};
 
 #[test]
 fn key_lengths_match_spr_keypair() {
     assert_eq!(NULLIFIER_SECRET_LEN, BLINDING_LEN);
-    assert_eq!(X25519_PUBLIC_KEY_LEN, SPR_X25519_PUBLIC_KEY_LEN);
+    assert_eq!(SALT_LEN, SPR_SALT_LEN);
 }
 
 /// Longest base58 encoding of a 32-byte Solana address.
@@ -30,17 +30,17 @@ const MAX_BASE58_ADDRESS_LEN: usize = 44;
 pub fn page_decrypt_request() -> ServiceRequest {
     let item = DecryptItem {
         ciphertext: vec![0; EMPTY_RECIPIENT_CIPHERTEXT_LEN],
-        ephemeral_viewing_public_key: vec![0x04; X25519_PUBLIC_KEY_LEN],
+        tag: [0; TAG_LEN],
         salt: vec![0; SALT_LEN],
         slot_index: u64::MAX,
         label: DecryptLabel::Transfer,
     };
     ServiceRequest {
         version: API_VERSION,
-        client_response_public_key: vec![0x04; SEC1_UNCOMPRESSED_LEN],
+        client_response_public_key: vec![0x04; FRAME_PUBLIC_KEY_LEN],
         operation: ServiceOperation::Decrypt {
             signer: "1".repeat(MAX_BASE58_ADDRESS_LEN),
-            signature: [0; 64],
+            signature: vec![0; OWNER_SIGNATURE_LEN],
             items: vec![item; UTXOS_PER_SIGNATURE],
             grant: None,
         },
@@ -74,7 +74,7 @@ fn page_encrypted_response_len() -> Result<usize, TvcError> {
         timestamp_ms: u64::MAX,
     })?;
     let response = EncryptedResponse {
-        encrypted_result: vec![0; qos_frame_len(result.len())],
+        encrypted_result: vec![0; frame_len(result.len())],
         tvc_app_proof: AppProof {
             scheme: TVC_APP_PROOF_SCHEME.to_owned(),
             public_key: vec![0x04; QOS_P256_PUBLIC_LEN],
@@ -94,13 +94,13 @@ fn an_empty_page_fits_under_the_cap_and_the_reply_is_smaller() {
     let request = page_encrypted_request_len().unwrap();
     let response = page_encrypted_response_len().unwrap();
     let reply = jcs_serialize(&page_decrypt_result()).unwrap();
-    assert_eq!(request, 631_041, "the empty-page measurement moved");
+    assert_eq!(request, 586_031, "the empty-page measurement moved");
     assert!(request < MAX_ENCRYPTED_REQUEST_BYTES as usize);
     assert!(
         response <= request,
         "page reply {response} exceeds the request body {request}"
     );
-    assert!(qos_frame_len(reply.len()) as u64 <= MAX_ENCRYPTED_RESPONSE_BYTES);
+    assert!(frame_len(reply.len()) as u64 <= MAX_ENCRYPTED_RESPONSE_BYTES);
 }
 
 #[test]
@@ -139,18 +139,20 @@ fn the_inner_cap_admits_every_request_whose_body_fits() {
     use spr_decryption_wire::constants::MAX_ENCRYPTED_REQUEST_BYTES;
 
     let cap = MAX_ENCRYPTED_REQUEST_BYTES as usize;
+    let padded = |address_len| ServiceOperation::EncryptionKeys {
+        recipients: vec![KeyRecipient {
+            address: "1".repeat(address_len),
+            tag: [0; TAG_LEN],
+        }],
+    };
     let request = |inner_len: usize| {
         let mut request = ServiceRequest {
             version: API_VERSION,
-            client_response_public_key: vec![0x04; SEC1_UNCOMPRESSED_LEN],
-            operation: ServiceOperation::PublicKeys {
-                address: String::new(),
-            },
+            client_response_public_key: vec![0x04; FRAME_PUBLIC_KEY_LEN],
+            operation: padded(0),
         };
         let padding = inner_len - jcs_serialize(&request).unwrap().len();
-        request.operation = ServiceOperation::PublicKeys {
-            address: "1".repeat(padding),
-        };
+        request.operation = padded(padding);
         let inner = jcs_serialize(&request).unwrap();
         assert_eq!(inner.len(), inner_len);
         inner

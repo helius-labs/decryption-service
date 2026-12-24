@@ -1,4 +1,4 @@
-//! Enclave HTTP surface (`/health`, `/v1/decryption/operations`) and body ceiling tests (INV-07, INV-08, INV-22, INV-25).
+//! Enclave HTTP surface (`/health`, `/v1/decryption/operations`, `/v1/decryption/request-key`) and body ceiling tests (INV-07, INV-08, INV-22, INV-25).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -125,6 +125,10 @@ async fn every_other_request_gets_a_generic_json_error() {
             not_allowed,
         ),
         (request("POST", "/health", json, Vec::new()), not_allowed),
+        (
+            request("POST", "/v1/decryption/request-key", json, Vec::new()),
+            not_allowed,
+        ),
         (request("GET", "/v1/unknown", "", Vec::new()), not_found),
         (request("POST", "/", json, Vec::new()), not_found),
         (
@@ -138,6 +142,10 @@ async fn every_other_request_gets_a_generic_json_error() {
         ),
         (
             request("GET", "/health", "", b"x".to_vec()),
+            (StatusCode::PAYLOAD_TOO_LARGE, "RequestTooLarge"),
+        ),
+        (
+            request("GET", "/v1/decryption/request-key", "", b"x".to_vec()),
             (StatusCode::PAYLOAD_TOO_LARGE, "RequestTooLarge"),
         ),
     ];

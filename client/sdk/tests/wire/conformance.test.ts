@@ -1,4 +1,4 @@
-// Covers INV-09, INV-11, INV-12, INV-18 (cross-runtime canonical wire, view-grant digest, P-256, QOS envelope, and App Proof payload conformance).
+// Covers INV-09, INV-11, INV-12, INV-18 (cross-runtime canonical wire, view-grant digest, P-256, QOS public key, and App Proof payload conformance).
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -23,22 +23,16 @@ import {
 import {
   MAX_ENCRYPTED_REQUEST_BYTES,
   MAX_ENCRYPTED_RESPONSE_BYTES,
+  FRAME_OVERHEAD,
   NULLIFIER_SECRET_LEN,
-  QOS_ENVELOPE_OVERHEAD,
-  X25519_PUBLIC_KEY_LEN,
 } from "../../src/wire/constants.js";
 import { DecryptionServiceError } from "../../src/wire/error.js";
 import {
+  parseQosP256Public,
   parseUncompressedSec1,
   verifyP256Message,
   verifyP256Prehash,
 } from "../../src/crypto/p256.js";
-import {
-  parseQosP256Public,
-  qosDecrypt,
-  qosEncryptWith,
-} from "../../src/crypto/qos.js";
-import { secret } from "../support/p256.js";
 
 const fixturesDir = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -79,11 +73,10 @@ describe("content-addressed fixtures", () => {
 describe("page limit", () => {
   it("matches the encoded indexer page", () => {
     const page = readJson("page-limit.json");
-    expect(page.qos_envelope_overhead).toBe(QOS_ENVELOPE_OVERHEAD);
+    expect(page.frame_overhead).toBe(FRAME_OVERHEAD);
     expect(page.max_encrypted_request_bytes).toBe(MAX_ENCRYPTED_REQUEST_BYTES);
     expect(page.max_encrypted_response_bytes).toBe(MAX_ENCRYPTED_RESPONSE_BYTES);
     expect(page.nullifier_secret_len).toBe(NULLIFIER_SECRET_LEN);
-    expect(page.x25519_public_key_len).toBe(X25519_PUBLIC_KEY_LEN);
   });
 });
 
@@ -161,33 +154,11 @@ describe("P-256 signatures", () => {
   });
 });
 
-describe("QOS envelope", () => {
-  it("parses the 130-byte public key and matches the Borsh envelope", () => {
-    const pub = readJson("qos-p256-public.json");
-    const parsed = parseQosP256Public(decodeLowerHex(String(pub.public_key)));
-    expect(encodeLowerHex(parsed.encryption)).toBe(pub.encryption_sec1);
-    const envelope = readJson("qos-borsh-envelope.json");
-    const produced = qosEncryptWith(
-      decodeLowerHex(String(envelope.receiver_encryption_public)),
-      decodeLowerHex(String(envelope.plaintext)),
-      decodeLowerHex(String(envelope.ephemeral_secret)),
-      decodeLowerHex(String(envelope.nonce)),
-    );
-    expect(encodeLowerHex(produced)).toBe(envelope.envelope);
-  });
-
-  it("rejects truncated ciphertext and the wrong receiver key", () => {
-    const positive = readJson("qos-borsh-envelope.json");
-    const fixture = readJson("qos-negative.json");
-    const envelope = decodeLowerHex(String(fixture.envelope));
-    const truncated = decodeLowerHex(String(fixture.truncated_envelope));
-    const wrong = decodeLowerHex(String(fixture.wrong_receiver_secret));
-    // The receiver secret `wire/tests/fixtures/mod.rs` sealed the envelope to.
-    const receiver = secret("decryption-service-test-encryption-sk");
-    expect(encodeLowerHex(qosDecrypt(receiver, envelope))).toBe(positive.plaintext);
-    expect(() => qosDecrypt(wrong, envelope)).toThrowError(/InvalidEncryptedEnvelope/);
-    expect(() => qosDecrypt(receiver, truncated)).toThrowError(/InvalidEncryptedEnvelope/);
-  });
+it("splits the shared 130-byte QOS public key", () => {
+  const pub = readJson("qos-p256-public.json");
+  const parsed = parseQosP256Public(decodeLowerHex(String(pub.public_key)));
+  expect(encodeLowerHex(parsed.encryption)).toBe(pub.encryption_sec1);
+  expect(encodeLowerHex(parsed.signing)).toBe(pub.signing_sec1);
 });
 
 describe("JSON reject", () => {
@@ -257,7 +228,7 @@ it("matches the Rust view-grant digest and off-chain message", () => {
     message: string;
   };
   expect(encodeLowerHex(viewGrantDigest(grant))).toBe(digest);
-  expect(encodeLowerHex(viewGrantDigest({ ...grant, signature: "ab".repeat(64) }))).toBe(digest);
+  expect(encodeLowerHex(viewGrantDigest({ ...grant, signature: "ab".repeat(65) }))).toBe(digest);
   expect(
     encodeLowerHex(viewGrantMessage(decodeLowerHex(owner_public_key), decodeLowerHex(digest))),
   ).toBe(message);

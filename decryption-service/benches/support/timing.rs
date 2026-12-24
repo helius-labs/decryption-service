@@ -1,73 +1,67 @@
 //! Inputs for the decrypt bench. Compiled only with the `bench` feature, which
 //! the enclave binary does not enable.
 
-use qos_p256::P256Pair;
-use spr_decryption_wire::constants::{API_VERSION, QOS_ENVELOPE_OVERHEAD, SEC1_UNCOMPRESSED_LEN};
+use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::encoding::jcs_serialize;
+use spr_decryption_wire::frame::{FrameDomain, FrameSecretKey, FRAME_PUBLIC_KEY_LEN};
+use spr_decryption_wire::keys::UserSeed;
 use spr_decryption_wire::protocol::{
     max_inner_len, DecryptItem, DecryptLabel, EncryptedRequest, ServiceOperation, ServiceRequest,
-    X25519_PUBLIC_KEY_LEN,
+    OWNER_SIGNATURE_LEN, SALT_LEN, TAG_LEN,
 };
-use spr_keypair::constants::SALT_LEN;
-use spr_keypair::viewing_key::Salt;
-use spr_keypair::ViewingKey;
 
 use crate::ops::cipher::open_ciphertexts;
 use crate::ops::envelope::open_envelope;
 
-/// One transfer ciphertext, repeated `count` times, under the key that opens it.
+/// One transfer ciphertext, repeated `count` times, under the seed that opens it.
 pub struct TransferBatch {
-    viewing: ViewingKey,
+    user_seed: UserSeed,
     items: Vec<DecryptItem>,
 }
 
 impl TransferBatch {
     pub fn new(count: usize) -> Self {
-        let viewing = ViewingKey::new();
-        let sender = ViewingKey::new();
-        let salt: Salt = [1; 16];
-        let ciphertext = sender
-            .encrypt_slot(&viewing.pubkey(), b"amount", salt, 0)
-            .expect("bench ciphertext");
+        let user_seed = UserSeed::from_bytes(&[3; 32]);
+        let (tag, salt) = ([2; TAG_LEN], [1; SALT_LEN]);
         let item = DecryptItem {
-            ciphertext,
-            ephemeral_viewing_public_key: sender.pubkey().as_bytes().to_vec(),
+            ciphertext: user_seed.utxo_key(&tag, &salt).encrypt(b"amount", &salt, 0),
+            tag,
             salt: salt.to_vec(),
             slot_index: 0,
             label: DecryptLabel::Transfer,
         };
         Self {
-            viewing,
+            user_seed,
             items: vec![item; count],
         }
     }
 
     pub fn open(&self) -> usize {
-        open_ciphertexts(&self.viewing, &self.items)
+        open_ciphertexts(&self.user_seed, &self.items)
             .expect("bench open")
             .len()
     }
 }
 
-/// A QOS envelope at the encrypted body cap.
+/// A request frame at the encrypted body cap.
 pub struct MaxEnvelope {
-    quorum: P256Pair,
+    request_key: FrameSecretKey,
     body: Vec<u8>,
 }
 
 impl MaxEnvelope {
     pub fn page() -> Self {
-        let quorum = P256Pair::from_master_seed(&[7; 32].into()).expect("bench quorum");
+        let request_key = FrameSecretKey::from_seed(&[7; 64]);
         let mut request = ServiceRequest {
             version: API_VERSION,
-            client_response_public_key: vec![0x04; SEC1_UNCOMPRESSED_LEN],
+            client_response_public_key: vec![0x04; FRAME_PUBLIC_KEY_LEN],
             operation: ServiceOperation::Decrypt {
                 signer: "1".repeat(44),
-                signature: [0; 64],
+                signature: vec![0; OWNER_SIGNATURE_LEN],
                 grant: None,
                 items: vec![DecryptItem {
                     ciphertext: Vec::new(),
-                    ephemeral_viewing_public_key: vec![0x04; X25519_PUBLIC_KEY_LEN],
+                    tag: [0; TAG_LEN],
                     salt: vec![0; SALT_LEN],
                     slot_index: 0,
                     label: DecryptLabel::Transfer,
@@ -81,23 +75,23 @@ impl MaxEnvelope {
         };
         items[0].ciphertext.extend(std::iter::repeat_n(0, extra));
         let plaintext = jcs_serialize(&request).expect("max request");
-        let ciphertext = quorum
+        let ciphertext = request_key
             .public_key()
-            .encrypt(plaintext.as_bytes())
+            .seal(FrameDomain::Request, plaintext.as_bytes())
             .expect("bench envelope");
-        assert_eq!(ciphertext.len(), plaintext.len() + QOS_ENVELOPE_OVERHEAD);
         let body = jcs_serialize(&EncryptedRequest { ciphertext }).expect("bench request");
         Self {
-            quorum,
+            request_key,
             body: body.into_bytes(),
         }
     }
 
     pub fn open(&self) -> usize {
-        let (request, _digest) = open_envelope(&self.quorum, &self.body).expect("bench decrypt");
+        let (request, _digest) =
+            open_envelope(&self.request_key, &self.body).expect("bench decrypt");
         match request.operation {
             ServiceOperation::Decrypt { items, .. } => items.len(),
-            ServiceOperation::PublicKeys { .. } => 0,
+            _ => 0,
         }
     }
 }

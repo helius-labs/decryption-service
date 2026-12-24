@@ -5,15 +5,31 @@ use super::*;
 #[test]
 fn replicas_under_the_same_quorum_key_derive_the_same_keys() {
     let owner = recipient_signer();
-    let keys = service_keys(&service(), &owner);
-    assert_eq!(service_keys(&service(), &owner), keys);
-    assert_ne!(service_keys(&service_with_quorum_seed(2), &owner), keys);
+    let (first, second, other) = (service(), service(), service_with_quorum_seed(2));
+    let request_key = |service: &Service| service.request_key.public_key();
+    assert_eq!(request_key(&first), request_key(&second));
+    assert_ne!(request_key(&first), request_key(&other));
+
+    let nullifier = nullifier_public_key(&first, &owner);
+    assert_eq!(nullifier_public_key(&second, &owner), nullifier);
+    assert_ne!(nullifier_public_key(&other, &owner), nullifier);
+
+    // A UTXO encrypted with a key one replica issued opens on another, and only under the same
+    // Quorum key.
+    let items = vec![transfer_output(&first, &owner, b"ten usdc", 0)];
+    let opened = |service: &Service| {
+        decrypted(service, &decrypt(service, &owner, NETWORK, items.clone()))
+            .plaintexts
+            .clone()
+    };
+    assert_eq!(opened(&second), [b"ten usdc".to_vec()]);
+    assert_ne!(opened(&other), [b"ten usdc".to_vec()]);
 }
 
 #[test]
 fn a_request_is_bound_to_the_quorum_key() {
     let service = service();
-    let base = public_keys(&service, &recipient_signer());
+    let base = encryption_keys(&service, vec![recipient(&recipient_signer(), TAG)]);
     assert!(call(&service, &base).is_ok());
 
     // The signed request names its version, and the digest a signer approves covers it.
@@ -60,7 +76,7 @@ fn a_request_is_bound_to_the_quorum_key() {
 #[tokio::test]
 async fn the_router_serves_operations() {
     let service = std::sync::Arc::new(testing::with_boot_proof(service()));
-    let request = public_keys(&service, &recipient_signer());
+    let request = encryption_keys(&service, vec![recipient(&recipient_signer(), TAG)]);
     let body = jcs_serialize(&envelope(&service, &request)).unwrap();
     let response = testing::send(
         &service,
@@ -74,5 +90,5 @@ async fn the_router_serves_operations() {
     let parsed: serde_json::Value = parse_strict_json(&testing::body(response).await).unwrap();
     let response_json = serde_json::to_string(&parsed["response"]).unwrap();
     let result = open(&service, &request, &response_json);
-    assert!(matches!(result, ServiceResult::PublicKeys { .. }));
+    assert!(matches!(result, ServiceResult::EncryptionKeys(_)));
 }

@@ -8,21 +8,22 @@ use http::{Request, Response};
 use http_body_util::{BodyExt as _, Full};
 use qos_nsm::types::{NsmErrorCode, NsmRequest, NsmResponse};
 use qos_nsm::{nitro, NsmProvider};
-use qos_p256::{encrypt::P256EncryptPair, P256Pair, P256Public};
+use qos_p256::{P256Pair, P256Public};
 use serde_json::value::RawValue;
 use spr_decryption_wire::crypto::{result_digest, verify_p256_message};
 use spr_decryption_wire::encoding::parse_strict_json;
+use spr_decryption_wire::frame::{FrameDomain, FrameSecretKey};
 use spr_decryption_wire::protocol::{
-    EncryptedRequest, EncryptedResponse, Network, OperationProofPayload,
+    encode_ed25519_signature, EncryptedRequest, EncryptedResponse, Network, OperationProofPayload,
 };
 use zeroize::Zeroizing;
 
 use crate::enclave::clock::{NsmClock, NSM_MAX_STALENESS};
-use crate::enclave::Service;
+use crate::enclave::{Attested, Service};
 use crate::http::handle_request;
 use crate::http::limits::{ConcurrencyLimits, InFlightLimiter};
 use crate::http::response::ResponseBody;
-use crate::ops::keys;
+use crate::ops::{envelope, keys};
 use crate::Release;
 
 pub type TestBody = Full<Bytes>;
@@ -70,12 +71,13 @@ pub fn unattested_service(release: Release, ephemeral: P256Pair, quorum: P256Pai
         Instant::now(),
         NSM_MAX_STALENESS,
     );
+    let service_seed = keys::service_seed(&quorum);
     Service {
-        master_seed: keys::master_seed(&quorum),
+        request_key: keys::request_key(&service_seed),
+        service_seed,
         release,
         ephemeral,
-        quorum,
-        boot_proof: None,
+        attested: None,
         attestation_timestamp_ms: 0,
         clock: Arc::new(clock.unwrap()),
         limits: InFlightLimiter::new(ConcurrencyLimits::default()),
@@ -83,8 +85,23 @@ pub fn unattested_service(release: Release, ephemeral: P256Pair, quorum: P256Pai
 }
 
 /// `service` with `null` standing in for the Boot Proof.
-pub fn with_boot_proof(mut service: Service) -> Service {
-    service.boot_proof = Some(Arc::from(RawValue::from_string("null".to_owned()).unwrap()));
+pub fn with_boot_proof(service: Service) -> Service {
+    attested_by(service, "null")
+}
+
+pub fn attested_by(mut service: Service, boot_proof: &str) -> Service {
+    let boot_proof = RawValue::from_string(boot_proof.to_owned()).unwrap();
+    let request_key_answer = envelope::request_key_answer(
+        &service.ephemeral,
+        service.attestation_timestamp_ms,
+        &service.request_key.public_key(),
+        &boot_proof,
+    )
+    .unwrap();
+    service.attested = Some(Arc::new(Attested {
+        boot_proof,
+        request_key_answer,
+    }));
     service
 }
 
@@ -92,13 +109,13 @@ pub fn service(release: Release, ephemeral: P256Pair, quorum: P256Pair) -> Servi
     with_boot_proof(unattested_service(release, ephemeral, quorum))
 }
 
-/// `plaintext` encrypted to the running Quorum key, as a client sends it.
+/// `plaintext` encrypted to the running request key, as a client sends it.
 pub fn encrypt_request(service: &Service, plaintext: &str) -> EncryptedRequest {
     EncryptedRequest {
         ciphertext: service
-            .quorum
+            .request_key
             .public_key()
-            .encrypt(plaintext.as_bytes())
+            .seal(FrameDomain::Request, plaintext.as_bytes())
             .expect("encrypt"),
     }
 }
@@ -126,13 +143,19 @@ pub fn open_response(
         result_digest(&response.encrypted_result)
     );
     let plaintext = response_key(response_secret)
-        .decrypt(&response.encrypted_result)
+        .open(FrameDomain::Response, &response.encrypted_result)
         .expect("result");
     (payload, plaintext)
 }
 
-pub fn response_key(secret: &[u8; 32]) -> P256EncryptPair {
-    P256EncryptPair::from_bytes(&Zeroizing::new(secret.to_vec())).expect("response key")
+pub fn response_key(secret: &[u8; 32]) -> FrameSecretKey {
+    FrameSecretKey::from_seed(&[*secret, *secret].concat().try_into().unwrap())
+}
+
+/// `owner`'s signature over `message`, behind its scheme byte.
+pub fn sign(owner: &ed25519_dalek::SigningKey, message: &[u8]) -> Vec<u8> {
+    use ed25519_dalek::Signer as _;
+    encode_ed25519_signature(&owner.sign(message).to_bytes())
 }
 
 pub async fn body(response: Response<ResponseBody>) -> String {

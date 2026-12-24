@@ -1,84 +1,32 @@
-import {
-  SOL_MINT,
-  Wallet,
-  buildDepositTransaction,
-  buildTransferTransaction,
-  syncWallet,
-} from "@heliuslabs/spr";
-import { isWalletRegistered } from "@heliuslabs/spr/wallet";
+import { encryptUtxo } from "@heliuslabs/spr-decryption-service";
 
-import { expectBalance, localWalletKeys, sendAndConfirmFactory, serviceSpendKeys, setup } from "./setup.js";
-
-const AMOUNT = 3_000_000n;
+import { setup } from "./setup.js";
 
 async function main(): Promise<void> {
-  const { zolana, service, sender, recipient } = await setup();
-  if (await isWalletRegistered({ rpc: zolana, owner: recipient.address })) {
-    throw new Error("the example requires a recipient without a registry record");
-  }
-  const serviceKeys = await service.keys(recipient);
-  let keys: Awaited<ReturnType<typeof localWalletKeys>> | undefined;
-  let spendKeys: Awaited<ReturnType<typeof serviceSpendKeys>> | undefined;
+  const { service, owner } = await setup();
+
+  // The sender's side: a key for the owner's address, which needs no signature from the owner.
+  const plaintext = new TextEncoder().encode("ten usdc");
+  const tag = crypto.getRandomValues(new Uint8Array(32));
+  const { salt, keys: issued } = await service.encryptionKeys([{ address: owner.address, tag }]);
+  const { utxoKey } = issued[0]!;
+  const ciphertext = encryptUtxo(plaintext, { utxoKey, salt, slotIndex: 0 });
+  utxoKey.fill(0);
+
+  // The owner's side: Turnkey signs one decrypt approval, which also yields the nullifier secret.
+  const keys = service.keys(owner);
   try {
-    keys = await localWalletKeys(sender, zolana.proofService);
-    const send = sendAndConfirmFactory(zolana, sender);
-
-    const wallet = new Wallet({ identity: keys.address() });
-    // The local wallet keeps what earlier runs swept into it, so the final check is relative.
-    await syncWallet({ client: zolana, wallet, keys });
-    const before = wallet.balance(SOL_MINT);
-    const deposit = await buildDepositTransaction({
-      client: zolana,
-      feePayer: sender.address,
-      recipient: keys.address(),
-      amount: AMOUNT,
-    });
-    const depositTx = await send(deposit);
-    await syncWallet({ client: zolana, wallet, keys, config: { requireSlot: depositTx.slot } });
-
-    const transfer = await buildTransferTransaction({
-      client: zolana,
-      wallet,
-      keys,
-      feePayer: sender.address,
-      recipient: serviceKeys.address(),
-      amount: AMOUNT,
-    });
-    const transferTx = await send(transfer);
-
-    // The recipient signs, the service decrypts, the SDK keeps what matches its commitment.
-    const received = new Wallet({ identity: serviceKeys.address() });
-    await syncWallet({
-      client: zolana,
-      wallet: received,
-      keys: serviceKeys,
-      config: { requireSlot: transferTx.slot },
-    });
-    expectBalance("receive", received.balance(SOL_MINT), AMOUNT, 1);
-
-    spendKeys = await serviceSpendKeys(serviceKeys, zolana.proofService);
-    const sweep = await buildTransferTransaction({
-      client: zolana,
-      wallet: received,
-      keys: spendKeys,
-      feePayer: sender.address,
-      recipient: keys.address(),
-      amount: AMOUNT,
-    });
-    const sweepTx = await send(sweep);
-    const own = new Wallet({ identity: keys.address() });
-    await syncWallet({
-      client: zolana,
-      wallet: own,
-      keys,
-      config: { requireSlot: sweepTx.slot },
-    });
-    expectBalance("sweep", own.balance(SOL_MINT), before.amount + AMOUNT, before.utxos.length + 1);
-    console.log(`sweep recipient=${recipient.address} private_balance=${AMOUNT} tx=${sweepTx.signature}`);
+    const [opened] = await keys.decrypt([{ ciphertext, tag, salt, slotIndex: 0 }]);
+    if (opened === undefined || !Buffer.from(opened).equals(plaintext)) {
+      throw new Error("the service returned a different plaintext");
+    }
+    const secret = await keys.nullifierSecret();
+    console.log(
+      `ok owner=${owner.address} plaintext=${new TextDecoder().decode(opened)} nullifier_secret_len=${secret.length}`,
+    );
+    secret.fill(0);
   } finally {
-    spendKeys?.destroy();
-    serviceKeys.destroy();
-    keys?.destroy();
+    keys.destroy();
   }
 }
 

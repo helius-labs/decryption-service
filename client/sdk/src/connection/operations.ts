@@ -1,10 +1,11 @@
-import { verifyP256Message } from "../crypto/p256.js";
-import { parseQosP256Public, qosDecrypt, qosEncrypt } from "../crypto/qos.js";
+import { openFrame, sealFrame } from "../crypto/frame.js";
+import { parseQosP256Public, verifyP256Message } from "../crypto/p256.js";
 import { parseBootProof, type AppProofWire, type BootProofWire } from "../attestation/boot-proof.js";
 import {
+  FRAME_OVERHEAD,
+  FRAME_PUBLIC_KEY_LEN,
   MAX_ENCRYPTED_REQUEST_BYTES,
   MAX_ENCRYPTED_RESPONSE_BYTES,
-  QOS_ENVELOPE_OVERHEAD,
   QOS_P256_PUBLIC_LEN,
   TVC_APP_PROOF_KEYS,
   TVC_APP_PROOF_SCHEME,
@@ -141,7 +142,7 @@ function checkRequestSize(bytes: number): void {
  */
 export function checkSignedRequestByteSize(signedInnerBytes: number): void {
   const wrapperBytes = te.encode(canonicalizeJsonValue(encryptedRequest(""))).length;
-  checkRequestSize(wrapperBytes + 2 * (signedInnerBytes + QOS_ENVELOPE_OVERHEAD));
+  checkRequestSize(wrapperBytes + 2 * (signedInnerBytes + FRAME_OVERHEAD));
 }
 
 async function verifyOperationProof(
@@ -186,7 +187,7 @@ async function verifyOperationProof(
 }
 
 /**
- * Encrypts the request to the Quorum key, sends it, and opens the answer once
+ * Encrypts the request to the pinned request key, sends it, and opens the answer once
  * its App Proof and Boot Proof authenticate this request and its result. The
  * reply must be canonical JSON carrying exactly `exactKeys`.
  */
@@ -197,11 +198,9 @@ export async function sealedExchangeJson<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   signal?.throwIfAborted();
-  const quorum = parseQosP256Public(
-    requireHex(session.trust.quorumPublicKey, QOS_P256_PUBLIC_LEN),
-  );
-  const ciphertext = qosEncrypt(
-    quorum.encryption,
+  const ciphertext = sealFrame(
+    "request",
+    requireHex(session.trust.requestPublicKey, FRAME_PUBLIC_KEY_LEN),
     te.encode(canonicalizeJsonValue(exchange.request)),
   );
   const body = canonicalizeJsonValue(encryptedRequest(encodeLowerHex(ciphertext)));
@@ -224,10 +223,13 @@ export async function sealedExchangeJson<T>(
   const encryptedResult = requireHex(response.encrypted_result);
   await verifyOperationProof(session, exchange, response, encryptedResult, bootProof, signal);
   let plaintext: string;
+  const opened = openFrame("response", exchange.responseSecret, encryptedResult);
   try {
-    plaintext = td.decode(qosDecrypt(exchange.responseSecret, encryptedResult));
+    plaintext = td.decode(opened);
   } catch {
     throw new DecryptionServiceError("InvalidEncryptedEnvelope");
+  } finally {
+    opened.fill(0);
   }
   return parseCanonicalJson<T>(plaintext, exactKeys);
 }

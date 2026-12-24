@@ -15,7 +15,6 @@ use base64::Engine;
 use ed25519_dalek::Signer;
 use p256::ecdsa::SigningKey;
 use qos_core::protocol::services::boot::manifest::ManifestV2;
-use qos_p256::encrypt::{P256EncryptPair, P256EncryptPublic};
 use serde_json::{json, Value};
 use spr_decryption_wire::constants::{
     API_VERSION, MAX_ENCRYPTED_RESPONSE_BYTES, QOS_P256_PUBLIC_LEN, TVC_APP_PROOF_SCHEME,
@@ -25,19 +24,22 @@ use spr_decryption_wire::encoding::{
     canonicalize_json_value, encode_lower_hex, jcs_serialize, parse_strict_json,
 };
 use spr_decryption_wire::error::ErrorCode;
+use spr_decryption_wire::frame::{FrameDomain, FramePublicKey, FrameSecretKey};
 use spr_decryption_wire::protocol::{
-    parse_canonical_service_request, service_request_digest, view_grant_digest, view_grant_message,
-    AppProof, DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedRequest, EncryptedResponse,
-    Network, OperationKind, ServiceOperation, ServiceResult, ViewGrant, MAX_VIEW_GRANT_MS,
-    NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE, X25519_PUBLIC_KEY_LEN,
+    decode_ed25519_signature, export_message, parse_canonical_service_request,
+    service_request_digest, view_grant_digest, view_grant_message, AppProof, DecryptItem,
+    DecryptLabel, DecryptedOutputs, EncryptedRequest, EncryptedResponse, ExportedSeed, IssuedKeys,
+    KeyRecipient, Network, RecipientKeys, ServiceOperation, ServiceResult, ViewGrant,
+    MAX_VIEW_GRANT_MS, NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE,
 };
-use spr_keypair::x25519::X25519Pubkey;
 
-use super::exchange::{decrypt_items_with, exchange, fetch_address, ExchangeClient};
+use super::exchange::{
+    decrypt_items_with, export_user_seed, fetch_encryption_keys, ExchangeClient,
+};
 use super::keys::{grant_owner, ServiceKeys, SignViewGrant, Utxo};
 use crate::attestation::tests::{
-    approved, manifest_under, mock_root_session, operator, replica_key, trust_pinning, Claims,
-    ATTESTED_MS,
+    approved, manifest_under, mock_root_session, operator, replica_key, request_key, trust_pinning,
+    Claims, ATTESTED_MS,
 };
 use crate::attestation::{aws_root_der, BootProof};
 use crate::connection::{Session, Transport};
@@ -98,7 +100,9 @@ fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
         .verifying_key()
         .verify_strict(
             &view_grant_message(&owner.pubkey(), &digest),
-            &ed25519_dalek::Signature::from_bytes(&grant.signature),
+            &ed25519_dalek::Signature::from_bytes(
+                decode_ed25519_signature(&grant.signature).unwrap(),
+            ),
         )
         .expect("owner signature");
 
@@ -212,18 +216,23 @@ pub(super) enum ReplyMutation {
     EnvelopeWrongReceiver,
     PlaintextNonCanonicalJson,
     PlaintextWrongResultVariant,
+    PlaintextMissingKey,
+    PlaintextExtraKey,
 }
+
+/// The owner, signature and request digest of one `Export`.
+type SignedExport = (String, Vec<u8>, [u8; 32]);
 
 pub(super) struct StubServer {
     pub(super) trust: NetworkTrust,
     manifest: ManifestV2,
-    quorum: P256EncryptPair,
     replica_signing_secret: [u8; 32],
     replica_public: [u8; QOS_P256_PUBLIC_LEN],
     mutation: ReplyMutation,
     /// The URL and API key of each POST, `None` for one sent without a key.
     pub(super) posts: RefCell<Vec<(String, Option<String>)>>,
     batch_sizes: RefCell<Vec<usize>>,
+    exports: RefCell<Vec<SignedExport>>,
     /// How many plaintexts each successive `Decrypt` reply adds to or drops from its batch.
     plaintext_deltas: RefCell<VecDeque<isize>>,
     /// The Boot Proof served with each reply.
@@ -233,12 +242,11 @@ pub(super) struct StubServer {
 impl StubServer {
     /// A replica whose manifest one operator approved, and the trust that pins it.
     pub(super) fn new(mutation: ReplyMutation) -> Self {
-        let quorum = P256EncryptPair::generate();
         let quorum_sign = SigningKey::from_slice(&[7u8; 32])
             .unwrap()
             .verifying_key()
             .to_encoded_point(false);
-        let quorum_public = [&quorum.public_key().to_bytes(), quorum_sign.as_bytes()].concat();
+        let quorum_public = [quorum_sign.as_bytes(), quorum_sign.as_bytes()].concat();
 
         let replica_signing_secret = [8u8; 32];
         let replica_public = replica_key(&replica_signing_secret);
@@ -255,12 +263,12 @@ impl StubServer {
         Self {
             trust: trust_pinning(&manifest),
             manifest,
-            quorum,
             replica_signing_secret,
             replica_public,
             mutation,
             posts: RefCell::new(Vec::new()),
             batch_sizes: RefCell::new(Vec::new()),
+            exports: RefCell::new(Vec::new()),
             plaintext_deltas: RefCell::new(VecDeque::new()),
             boot,
         }
@@ -311,23 +319,44 @@ impl StubServer {
 
     fn reply(&self, body: &str) -> Vec<u8> {
         let wire: EncryptedRequest = parse_strict_json(body).unwrap();
-        let plain = self.quorum.decrypt(&wire.ciphertext).unwrap();
+        let plain = request_key()
+            .open(FrameDomain::Request, &wire.ciphertext)
+            .unwrap();
         let req = parse_canonical_service_request(std::str::from_utf8(&plain).unwrap())
             .unwrap()
             .0;
         let req_digest = service_request_digest(&req).unwrap();
 
         let result_struct = match (&req.operation, self.mutation) {
-            (ServiceOperation::PublicKeys { .. }, ReplyMutation::PlaintextWrongResultVariant) => {
-                ServiceResult::Decrypt(DecryptedOutputs {
-                    plaintexts: Vec::new(),
-                    nullifier_secret: [9u8; NULLIFIER_SECRET_LEN],
+            (
+                ServiceOperation::EncryptionKeys { .. } | ServiceOperation::Export { .. },
+                ReplyMutation::PlaintextWrongResultVariant,
+            ) => ServiceResult::Decrypt(DecryptedOutputs {
+                plaintexts: Vec::new(),
+                nullifier_secret: [9u8; NULLIFIER_SECRET_LEN],
+            }),
+            (ServiceOperation::EncryptionKeys { recipients }, mutation) => {
+                let count = match mutation {
+                    ReplyMutation::PlaintextMissingKey => recipients.len() - 1,
+                    ReplyMutation::PlaintextExtraKey => recipients.len() + 1,
+                    _ => recipients.len(),
+                };
+                ServiceResult::EncryptionKeys(IssuedKeys {
+                    salt: [3; 16],
+                    keys: (0..count)
+                        .map(|index| RecipientKeys {
+                            utxo_key: [index as u8; 32],
+                            nullifier_public_key: [4; 32],
+                        })
+                        .collect(),
                 })
             }
-            (ServiceOperation::PublicKeys { .. }, _) => ServiceResult::PublicKeys {
-                viewing_public_key: *X25519Pubkey::from_u([3u8; 32]).unwrap().as_bytes(),
-                nullifier_public_key: [4u8; 32],
-            },
+            (ServiceOperation::Export { owner, signature }, _) => {
+                self.exports
+                    .borrow_mut()
+                    .push((owner.clone(), signature.clone(), req_digest));
+                ServiceResult::Export(ExportedSeed { user_seed: [5; 32] })
+            }
             (ServiceOperation::Decrypt { items, .. }, _) => {
                 self.batch_sizes.borrow_mut().push(items.len());
                 let mut plaintexts: Vec<Vec<u8>> =
@@ -348,20 +377,19 @@ impl StubServer {
         }
 
         let receiver_key = match self.mutation {
-            ReplyMutation::EnvelopeWrongReceiver => P256EncryptPair::generate().public_key(),
-            _ => P256EncryptPublic::from_bytes(&req.client_response_public_key).unwrap(),
+            ReplyMutation::EnvelopeWrongReceiver => FrameSecretKey::generate().public_key(),
+            _ => FramePublicKey::from_bytes(&req.client_response_public_key).unwrap(),
         };
-        let mut encrypted_result = receiver_key.encrypt(plaintext.as_bytes()).unwrap();
+        let mut encrypted_result = receiver_key
+            .seal(FrameDomain::Response, plaintext.as_bytes())
+            .unwrap();
         let signed_result_digest = result_digest(&encrypted_result);
 
         let mut payload: Value = json!({
             "type": SERVICE_PROOF_TYPE,
             "request_digest": encode_lower_hex(&req_digest),
             "result_digest": encode_lower_hex(&signed_result_digest),
-            "operation": match req.operation.kind() {
-                OperationKind::ServicePublicKeys => "ServicePublicKeys",
-                OperationKind::ServiceDecrypt => "ServiceDecrypt",
-            },
+            "operation": req.operation.kind().as_str(),
             "timestampMs": ATTESTED_MS.to_string(),
         });
         match self.mutation {
@@ -429,17 +457,15 @@ impl Transport for StubServer {
 
 #[test]
 fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
-    let owner = Key::from_seed(11).pubkey();
-
-    // Positive control: untouched reply opens and yields the expected address.
+    // Positive control: an untouched reply opens and yields the keys.
     let ok_server = StubServer::new(ReplyMutation::None);
     let ok_session = ok_server.session();
-    let address = fetch_address(ok_server.client(&ok_session), &owner).expect("valid reply opens");
-    assert_eq!(
-        address.viewing_pubkey,
-        X25519Pubkey::from_u([3u8; 32]).unwrap()
-    );
-    assert_eq!(address.nullifier_pubkey, [4u8; 32]);
+    let (issued, _) =
+        fetch_encryption_keys(ok_server.client(&ok_session), &recipients()).expect("valid reply");
+    assert_eq!(issued.salt, [3; 16]);
+    assert_eq!(issued.keys.len(), 2);
+    assert_eq!(issued.keys[1].utxo_key, [1; 32]);
+    assert_eq!(issued.keys[1].nullifier_public_key, [4; 32]);
 
     let protocol_cases = [
         (ReplyMutation::ProofType, ErrorCode::ReplyBindingMismatch),
@@ -500,12 +526,20 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
             ReplyMutation::PlaintextWrongResultVariant,
             ErrorCode::ReplyBindingMismatch,
         ),
+        (
+            ReplyMutation::PlaintextMissingKey,
+            ErrorCode::ReplyBindingMismatch,
+        ),
+        (
+            ReplyMutation::PlaintextExtraKey,
+            ErrorCode::ReplyBindingMismatch,
+        ),
     ];
     for (mutation, expected) in protocol_cases {
         let server = StubServer::new(mutation);
         let session = server.session();
-        let err =
-            fetch_address(server.client(&session), &owner).expect_err("tampered reply must fail");
+        let err = fetch_encryption_keys(server.client(&session), &recipients())
+            .expect_err("tampered reply must fail");
         assert_eq!(code(err), expected);
     }
 
@@ -514,7 +548,7 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
     let oversized = StubServer::new(ReplyMutation::ResponseOversizedEncryptedResult);
     let oversized_session = oversized.session();
     assert!(matches!(
-        fetch_address(oversized.client(&oversized_session), &owner),
+        fetch_encryption_keys(oversized.client(&oversized_session), &recipients()),
         Err(ClientError::ResponseTooLarge)
     ));
 
@@ -522,9 +556,88 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
     let wrong_receiver = StubServer::new(ReplyMutation::EnvelopeWrongReceiver);
     let wrong_receiver_session = wrong_receiver.session();
     assert!(matches!(
-        fetch_address(wrong_receiver.client(&wrong_receiver_session), &owner),
+        fetch_encryption_keys(
+            wrong_receiver.client(&wrong_receiver_session),
+            &recipients()
+        ),
         Err(ClientError::InvalidEnvelope)
     ));
+}
+
+fn recipients() -> [KeyRecipient; 2] {
+    [1, 2].map(|tag| KeyRecipient {
+        address: bs58::encode(Key::from_seed(11).pubkey()).into_string(),
+        tag: [tag; 32],
+    })
+}
+
+/// A client whose pin names another request key cannot reach the service: the request does not
+/// open there, and nothing falls back to another key.
+#[test]
+fn a_request_opens_only_with_the_pinned_request_key() {
+    struct Capture(RefCell<Vec<u8>>);
+    impl Transport for Capture {
+        fn post(&self, _: &str, body: &str, _: usize) -> Result<Vec<u8>, ClientError> {
+            let request: EncryptedRequest = parse_strict_json(body).unwrap();
+            *self.0.borrow_mut() = request.ciphertext;
+            Err(ClientError::Transport)
+        }
+        fn post_with_api_key(
+            &self,
+            url: &str,
+            _: &str,
+            body: &str,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, ClientError> {
+            self.post(url, body, max_bytes)
+        }
+    }
+
+    let other_key = FrameSecretKey::generate();
+    let mut trust = target();
+    trust.request_public_key = other_key.public_key().to_bytes();
+    let session = mock_root_session(trust, || NOW_MS);
+    let transport = Capture(RefCell::default());
+    let client = ExchangeClient {
+        session: &session,
+        transport: &transport,
+        api_key: None,
+    };
+    assert!(fetch_encryption_keys(client, &recipients()).is_err());
+    let frame = transport.0.borrow();
+    assert!(request_key().open(FrameDomain::Request, &frame).is_none());
+    assert!(other_key.open(FrameDomain::Request, &frame).is_some());
+}
+
+#[test]
+fn an_export_is_signed_once_over_the_export_message() {
+    let server = StubServer::new(ReplyMutation::None);
+    let session = server.session();
+    let owner = counting(12);
+    let seed = export_user_seed(server.client(&session), &owner).unwrap();
+    assert_eq!(seed.as_bytes(), &[5; 32]);
+    assert_eq!((server.posts(), owner.signs.get()), (1, 1));
+
+    let exports = server.exports.borrow();
+    let (address, signature, digest) = &exports[0];
+    assert_eq!(address, &bs58::encode(owner.pubkey()).into_string());
+    let message = export_message(&owner.pubkey(), Network::Devnet, digest);
+    owner
+        .inner
+        .0
+        .verifying_key()
+        .verify_strict(
+            &message,
+            &ed25519_dalek::Signature::from_bytes(decode_ed25519_signature(signature).unwrap()),
+        )
+        .expect("an Export signature");
+
+    let wrong = StubServer::new(ReplyMutation::PlaintextWrongResultVariant);
+    let session = wrong.session();
+    assert_eq!(
+        code(export_user_seed(wrong.client(&session), &owner).unwrap_err()),
+        ErrorCode::ReplyBindingMismatch
+    );
 }
 
 struct CountingSigner {
@@ -546,10 +659,9 @@ impl OwnerSigner for CountingSigner {
 fn utxo_with_payload(tag: u8, len: usize) -> Utxo {
     Utxo {
         ciphertext: vec![tag; len],
-        ephemeral_viewing_public_key: [2u8; X25519_PUBLIC_KEY_LEN],
-        salt: vec![3u8; 16],
-        slot_index: u64::from(tag),
-        label: DecryptLabel::Transfer,
+        tag: [2; 32],
+        salt: [3; 16],
+        slot_index: u32::from(tag),
     }
 }
 
@@ -563,8 +675,7 @@ fn service_keys_splits_batches_before_signing_and_preserves_order() {
     let session = server.session();
     let signer = counting(12);
     let client = server.client(&session);
-    let address = fetch_address(client, &signer.pubkey()).unwrap();
-    let mut keys = ServiceKeys::new(client, &signer, address, None);
+    let mut keys = ServiceKeys::new(client, &signer, signer.pubkey(), None);
     let utxos: Vec<Utxo> = (1..=4)
         .map(|tag| utxo_with_payload(tag, QUARTER_OVER))
         .collect();
@@ -582,9 +693,6 @@ fn service_keys_splits_batches_before_signing_and_preserves_order() {
         keys.nullifier_secret().unwrap(),
         [9u8; NULLIFIER_SECRET_LEN]
     );
-    let seed_a = keys.transaction_viewing_seed().unwrap();
-    let seed_b = keys.transaction_viewing_seed().unwrap();
-    assert_eq!(seed_a, seed_b);
     assert_eq!(server.posts(), posts_before);
     assert_eq!(signer.signs.get(), 2);
 
@@ -613,8 +721,7 @@ fn a_reply_with_the_wrong_number_of_plaintexts_is_refused() {
         let session = server.session();
         let signer = counting(12);
         let client = server.client(&session);
-        let address = fetch_address(client, &signer.pubkey()).unwrap();
-        let mut keys = ServiceKeys::new(client, &signer, address, None);
+        let mut keys = ServiceKeys::new(client, &signer, signer.pubkey(), None);
 
         server.plaintext_deltas.borrow_mut().push_back(delta);
         let err = keys.decrypt(&utxos).expect_err("miscounted reply");
@@ -637,8 +744,7 @@ fn a_reply_with_the_wrong_number_of_plaintexts_is_refused() {
     let session = server.session();
     let signer = counting(12);
     let client = server.client(&session);
-    let address = fetch_address(client, &signer.pubkey()).unwrap();
-    let mut keys = ServiceKeys::new(client, &signer, address, None);
+    let mut keys = ServiceKeys::new(client, &signer, signer.pubkey(), None);
     server.plaintext_deltas.borrow_mut().extend([-1, 1]);
     let err = keys.decrypt(&utxos).expect_err("offsetting halves");
     assert_eq!(code(err), ErrorCode::ReplyBindingMismatch);
@@ -717,7 +823,7 @@ fn an_invalid_grant_sends_nothing_and_prompts_no_signature() {
 fn utxo_item() -> DecryptItem {
     DecryptItem {
         ciphertext: vec![1; 50],
-        ephemeral_viewing_public_key: vec![2; X25519_PUBLIC_KEY_LEN],
+        tag: [2; 32],
         salt: vec![3; 16],
         slot_index: 0,
         label: DecryptLabel::Transfer,
@@ -726,19 +832,15 @@ fn utxo_item() -> DecryptItem {
 
 #[test]
 fn a_reply_is_opened_only_when_its_boot_proof_verifies_under_the_session_trust() {
-    let owner = Key::from_seed(11).pubkey();
     let refused = |server: &StubServer, session: &Session, name: &str| {
-        let error = fetch_address(server.client(session), &owner).expect_err(name);
+        let error = fetch_encryption_keys(server.client(session), &recipients()).expect_err(name);
         assert_eq!(code(error), ErrorCode::BootProofUnverified, "{name}");
     };
 
     let server = StubServer::new(ReplyMutation::None);
     let session = server.session();
     // A verified reply comes with the hash of the manifest the replica runs.
-    let address = bs58::encode(owner).into_string();
-    let operation =
-        spr_decryption_wire::protocol::ServiceOperationRef::PublicKeys { address: &address };
-    let (_, manifest_hash) = exchange(server.client(&session), operation, None).unwrap();
+    let (_, manifest_hash) = fetch_encryption_keys(server.client(&session), &recipients()).unwrap();
     assert_eq!(
         manifest_hash,
         qos_core::protocol::services::boot::manifest::canonical_json_hash(&server.manifest)
@@ -814,4 +916,127 @@ fn the_operator_probe_verifies_the_endpoint_and_returns_the_manifest_it_runs() {
         Err(ClientError::InvalidServiceConfig)
     ));
     assert_eq!(server.posts(), 3);
+}
+
+#[cfg(feature = "operator")]
+mod request_key_route {
+    use qos_core::protocol::services::boot::manifest::canonical_json_hash;
+    use spr_decryption_wire::protocol::REQUEST_KEY_PROOF_TYPE;
+
+    use super::*;
+    use crate::operator::{verify_request_key, AttestedRequestKey};
+
+    /// A request-key answer in which `payload` is signed by the replica of `server`.
+    fn answer(server: &StubServer, payload: &str) -> Value {
+        let boot = &server.boot;
+        let base64 = base64::engine::general_purpose::STANDARD;
+        json!({
+            "appProof": server.sign_proof(payload),
+            "bootProof": {
+                "awsAttestationDocB64": base64.encode(&boot.attestation),
+                "ephemeralPublicKeyHex": encode_lower_hex(&boot.ephemeral_public_key),
+                "qosManifestEnvelopeB64": base64.encode(&boot.manifest_envelope),
+            },
+        })
+    }
+
+    fn payload(r#type: &str, request_public_key: &[u8]) -> String {
+        canonicalize_json_value(&json!({
+            "type": r#type,
+            "request_public_key": encode_lower_hex(request_public_key),
+            "timestampMs": ATTESTED_MS.to_string(),
+        }))
+        .unwrap()
+    }
+
+    fn verify(server: &StubServer, answer: &Value) -> Result<AttestedRequestKey, ClientError> {
+        verify_request_key(
+            qos_nsm::mock::MOCK_ROOT_CERT_DER,
+            answer.to_string().as_bytes(),
+            (&server.trust).into(),
+            NOW_MS,
+        )
+    }
+
+    #[test]
+    fn an_operator_accepts_only_a_key_the_attested_replica_signed() {
+        let key = request_key().public_key().to_bytes();
+        let valid = payload(REQUEST_KEY_PROOF_TYPE, &key);
+        let server = StubServer::new(ReplyMutation::None);
+        assert_eq!(
+            verify(&server, &answer(&server, &valid)).unwrap(),
+            AttestedRequestKey {
+                request_public_key: key.clone(),
+                manifest_hash: canonical_json_hash(&server.manifest),
+            }
+        );
+
+        let refused = |answer: &Value, expected: ErrorCode, name: &str| {
+            let error = verify(&server, answer).expect_err(name);
+            assert_eq!(code(error), expected, "{name}");
+        };
+        refused(
+            &answer(&server, &payload(SERVICE_PROOF_TYPE, &key)),
+            ErrorCode::ReplyBindingMismatch,
+            "a payload of another type",
+        );
+        let mut above_the_modulus = key.clone();
+        above_the_modulus[..2].fill(0xff);
+        for bad in [&above_the_modulus[..], &key[1..], &[]] {
+            refused(
+                &answer(&server, &payload(REQUEST_KEY_PROOF_TYPE, bad)),
+                ErrorCode::InvalidPublicKey,
+                "a key that fails the FIPS 203 check",
+            );
+        }
+        refused(
+            &answer(&server, &format!(" {valid}")),
+            ErrorCode::InvalidCanonicalJson,
+            "a payload that is not canonical",
+        );
+        // An edge or network attacker swaps the key and keeps the signature.
+        let other = FrameSecretKey::generate().public_key().to_bytes();
+        let mut swapped = answer(&server, &valid);
+        swapped["appProof"]["proof_payload"] = payload(REQUEST_KEY_PROOF_TYPE, &other).into();
+        refused(&swapped, ErrorCode::InvalidSignature, "a swapped key");
+        let mut no_boot_proof = answer(&server, &valid);
+        no_boot_proof["bootProof"] = Value::Null;
+        refused(
+            &no_boot_proof,
+            ErrorCode::BootProofUnverified,
+            "no Boot Proof",
+        );
+        let mut extra = answer(&server, &valid);
+        extra["extra"] = json!(1);
+        refused(&extra, ErrorCode::UnknownJsonField, "an unknown field");
+
+        for (mutation, expected) in [
+            (
+                ReplyMutation::ProofWrongScheme,
+                ErrorCode::TurnkeyEvidenceInvalid,
+            ),
+            (
+                ReplyMutation::ProofHighSSignature,
+                ErrorCode::HighSSignature,
+            ),
+        ] {
+            let server = StubServer::new(mutation);
+            let error = verify(&server, &answer(&server, &valid)).unwrap_err();
+            assert_eq!(code(error), expected);
+        }
+
+        // Another deployment's operators, and the real AWS root the mock chain does not reach.
+        let mut other_set = StubServer::new(ReplyMutation::None);
+        other_set.trust.manifest_set.members[0].public_key = operator(2).1.pub_key;
+        let error = verify(&other_set, &answer(&other_set, &valid)).unwrap_err();
+        assert_eq!(code(error), ErrorCode::BootProofUnverified);
+        let error = verify_request_key(
+            &aws_root_der().unwrap(),
+            answer(&server, &valid).to_string().as_bytes(),
+            (&server.trust).into(),
+            NOW_MS,
+        )
+        .unwrap_err();
+        assert_eq!(code(error), ErrorCode::BootProofUnverified);
+    }
 }
