@@ -120,7 +120,7 @@ Public hosts are `https://devnet.helius-rpc.com` and `https://mainnet.helius-rpc
 1. JSON objects reject unknown and duplicate fields.
 2. Hashed and signed objects are RFC 8785 canonical JSON (JCS).
 3. Byte fields are lowercase hex without `0x`. `u64` fields are canonical decimal strings. Solana addresses are base58.
-4. `H(domain, bytes)` is `SHA-256(domain || 0x00 || bytes)`.
+4. `H(domain, bytes)` is `SHA3-256(domain || 0x00 || bytes)`.
 5. An encrypted frame is an ML-KEM-1024 encapsulation followed by AES-256-GCM:
 
    ```text
@@ -247,11 +247,11 @@ An owner or grantee signature is a typed signature as in [SIMD-0759](https://git
 The signed message is a Solana off-chain message v0 with one signer:
 
 
-| Message    | Application domain                                 | Payload                                                                      |
-| ---------- | -------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Decrypt    | `SHA-256("TSPP/decryption-service/decrypt/v1")`    | `TSPP/decryption-service/decrypt/v1/<network>/<hex request_digest>`          |
-| View grant | `SHA-256("TSPP/decryption-service/view-grant/v1")` | `TSPP/decryption-service/view-grant/v1/<hex view_grant_digest>`              |
-| Export     | `SHA-256("TSPP/decryption-service/export/v1")`     | `<warning> TSPP/decryption-service/export/v1/<network>/<hex request_digest>` |
+| Message    | Application domain                                  | Payload                                                                      |
+| ---------- | --------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Decrypt    | `SHA3-256("TSPP/decryption-service/decrypt/v1")`    | `TSPP/decryption-service/decrypt/v1/<network>/<hex request_digest>`          |
+| View grant | `SHA3-256("TSPP/decryption-service/view-grant/v1")` | `TSPP/decryption-service/view-grant/v1/<hex view_grant_digest>`              |
+| Export     | `SHA3-256("TSPP/decryption-service/export/v1")`     | `<warning> TSPP/decryption-service/export/v1/<network>/<hex request_digest>` |
 
 `<warning>` is:
 
@@ -515,7 +515,7 @@ At startup the service refuses to run unless:
 3. `pivot.debug_mode` is false and `pivot.env` is empty.
 4. Its command line equals `pivot.args` exactly: `--host`, `--port`, `--network`, `--security-domain-id`, `--release-id`, and optionally `--request-key-hash`.
 5. The Nitro Secure Module returns an attestation document whose `user_data` is the manifest hash, whose `public_key` is the ephemeral public key, with no `nonce` and a positive `timestamp`.
-6. The SHA-256 of the request public key it derives equals `--request-key-hash`, if that argument is set.
+6. The SHA3-256 of the request public key it derives equals `--request-key-hash`, if that argument is set.
 
 The service then serializes its Boot Proof and signs the `RequestKeyProofPayload`. Both last for the life of the replica, as do `service_seed` and the request key.
 
