@@ -17,8 +17,8 @@ hex = "=0.4.3"
 hkdf = "=0.12.4"
 ml-kem = { version = "=0.3.8", features = ["getrandom", "zeroize"] }
 p256 = { version = "=0.13.2", default-features = false, features = ["arithmetic", "ecdsa", "std"] }
-serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = { version = "=1.0.150" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.151" }
 sha2 = { version = "=0.10.9" }
 sha3 = "=0.10.9"
 zeroize = { version = "=1.9.0", features = ["zeroize_derive"] }
