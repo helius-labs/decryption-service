@@ -11,15 +11,12 @@ when an SPR SDK supports them.
 
 ## Devnet
 
-**The SDK has no devnet pin until devnet is redeployed with a request key.**
-Until then the example needs the `NetworkTrust` file of the enclave it runs
-against, and fails with `TrustNotPinned` without one.
-
 1. Create or select a Turnkey Solana account. It needs no funds.
 2. Copy [`client.env.example`](client.env.example) to `.env` in this directory.
    Fill in the account's Turnkey credentials and set `DECRYPTION_SERVICE_URL`
    and `API_KEY` or `DECRYPTION_SERVICE_API_KEY`.
-3. Set `DECRYPTION_SERVICE_TRUST` to the path of the `NetworkTrust` JSON file.
+3. To run against a deployment other than the SDK's devnet pin, set
+   `DECRYPTION_SERVICE_TRUST` to the path of its `NetworkTrust` JSON file.
 
 Run from the repository root.
 

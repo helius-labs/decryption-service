@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Requests and replies are encrypted with ML-KEM-1024 and AES-256-GCM instead of the P-256 QOS envelope. `NetworkTrust` carries the enclave's `requestPublicKey`, and a key that FIPS 203 refuses is `TrustInvalid`. Each request carries a fresh ML-KEM response key. The deployed devnet enclave has no request key, so devnet has no pin until it is redeployed: `network: "devnet"` without `trust` fails with `TrustNotPinned`, as mainnet does.
+Requests and replies are encrypted with ML-KEM-1024 and AES-256-GCM instead of the P-256 QOS envelope. `NetworkTrust` carries the enclave's `requestPublicKey`, and a key that FIPS 203 refuses is `TrustInvalid`. Each request carries a fresh ML-KEM response key. Devnet is pinned; `network: "mainnet"` without `trust` fails with `TrustNotPinned`.
 
 UTXOs are encrypted under AES keys the enclave issues instead of a viewing key. `encryptionKeys(recipients)` replaces `address` and returns a salt and, per (address, tag), the UTXO key and the nullifier public key; a bad recipient list is `InvalidRecipients`. `encryptUtxo` and `decryptUtxo` are the UTXO cipher. `exportUserSeeds(owner)` returns a `UserSeed` per seed version, which derives the address's keys without the service. `keys(signer)` returns without a request and is no longer a promise; an invalid grant throws. Its result has `decrypt`, `nullifierSecrets`, and `destroy`: `address`, `viewingPublicKeys`, `derive`, and `transactionKeys` are removed. `decrypt` takes `EncryptedUtxo` (`ciphertext`, `tag`, `salt`, `slotIndex`); a malformed one is `InvalidUtxo`. The `DecryptItem` and `DecryptLabel` types and the `@heliuslabs/spr` peer dependency are removed, so the keys no longer plug into the SPR wallet and transaction builders.
 

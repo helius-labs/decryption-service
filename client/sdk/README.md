@@ -36,7 +36,7 @@ Requests are encrypted to the ML-KEM-1024 request key in the pinned trust, and e
 
 The client is built from a network, which selects a pinned `NetworkTrust` compiled into the package: the QOS namespace, the manifest set (operator keys and threshold), the Quorum key, and the ML-KEM request key.
 
-**Neither network is pinned in this version.** The devnet deployment predates the request key, so [wire/trust/devnet.json](../../wire/trust/devnet.json) stays `null` until devnet is redeployed, and [wire/trust/mainnet.json](../../wire/trust/mainnet.json) is `null` until mainnet is bootstrapped. Without a pin, `createDecryptionService` and `pinnedTrust(network)` fail with `TrustNotPinned`. Pass `trust` to use your own `NetworkTrust`; it must be for the same `network`.
+**Only devnet is pinned in this version**, in [wire/trust/devnet.json](../../wire/trust/devnet.json). [wire/trust/mainnet.json](../../wire/trust/mainnet.json) is `null` until mainnet is bootstrapped. Without a pin, `createDecryptionService` and `pinnedTrust(network)` fail with `TrustNotPinned`. Pass `trust` to use your own `NetworkTrust`; it must be for the same `network`.
 
 There is no policy URL and nothing is fetched besides the operation itself. Before opening a reply the client checks that a threshold of the pinned operators approved the replica's QOS manifest for the pinned namespace and Quorum key, then has `verifyWithQosPolicy` from `@turnkey/crypto` check the AWS Nitro attestation against that manifest's hash and PCR0-3, then checks that the App Proof binds this request and result. Any Boot Proof failure is `BootProofUnverified`.
 

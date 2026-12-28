@@ -69,4 +69,4 @@ Rust and TypeScript check the committed bytes.
 
 [`trust/<network>.json`](trust) holds each network's `NetworkTrust`. Both clients
 compile these files in, and `cargo xtask trust` writes them. `null` means the
-network is not pinned yet. Devnet is `null` until its enclave serves a request key.
+network is not pinned yet.
