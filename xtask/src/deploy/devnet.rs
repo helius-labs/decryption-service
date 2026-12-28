@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Result};
 use xshell::{cmd, Shell};
 
+use super::trust::read_trust;
 use super::tvc::{approve_hosted_deployment, deployment_status, provision_hosted_share, wait_for};
 use crate::cli::{DevnetArgs, PromoteArgs};
 use crate::config::ReleaseContext;
@@ -46,11 +47,19 @@ impl ReleaseContext<'_> {
             .clone()
             .or_else(|| env::var("SPR_E2E_ENDPOINT").ok().filter(|v| !v.is_empty()));
         if let Some(endpoint) = endpoint {
+            // The round-trip connects with the compiled-in trust, which is this file.
+            if read_trust(&self.trust_path(), self.network)?.is_none() {
+                println!(
+                    "note: round-trip against {endpoint} skipped: {} is not pinned",
+                    self.network
+                );
+                return Ok(());
+            }
             ensure!(
                 env::var_os("HELIUS_API_KEY").is_some() || env::var_os("API_KEY").is_some(),
                 "devnet endpoint {endpoint} was provided, but HELIUS_API_KEY is unset"
             );
-            println!("running synthetic PublicKeys + Decrypt round-trip against {endpoint}...");
+            println!("running synthetic EncryptionKeys + Decrypt + Export round-trip against {endpoint}...");
             let sh = Shell::new()?;
             cmd!(
                 sh,

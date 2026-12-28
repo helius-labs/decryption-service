@@ -6,23 +6,15 @@ use super::*;
 fn a_decrypt_needs_the_owner_signature_over_this_request_and_network() {
     let service = service();
     let owner = recipient_signer();
-    let (viewing, _) = service_keys(&service, &owner);
-    let items = vec![transfer_output(viewing, b"ten usdc", 0)];
-    let valid = decrypt(&service, &owner, NETWORK, items.clone());
+    let items = vec![transfer_output(&service, &owner, b"ten usdc", 0)];
+    let valid = decrypt(&owner, NETWORK, items.clone());
     assert!(call(&service, &valid).is_ok());
 
-    refused(
-        &service,
-        &decrypt(&service, &owner, other(NETWORK), items.clone()),
-    );
+    refused(&service, &decrypt(&owner, other(NETWORK), items.clone()));
 
     let mainnet = service_with_quorum_seed_and_network(1, Network::Mainnet);
-    assert!(call(
-        &mainnet,
-        &decrypt(&mainnet, &owner, Network::Mainnet, items.clone())
-    )
-    .is_ok());
-    refused(&mainnet, &decrypt(&mainnet, &owner, Network::Devnet, items));
+    assert!(call(&mainnet, &decrypt(&owner, Network::Mainnet, items.clone())).is_ok());
+    refused(&mainnet, &decrypt(&owner, Network::Devnet, items));
 
     type Edit = fn(&mut ServiceRequest);
     let edits: [(&str, Edit); 8] = [
@@ -36,21 +28,22 @@ fn a_decrypt_needs_the_owner_signature_over_this_request_and_network() {
             let ServiceOperation::Decrypt { signature, .. } = &mut request.operation else {
                 unreachable!()
             };
-            signature[0] ^= 1;
+            signature[1] ^= 1;
+        }),
+        ("signature scheme", |request| {
+            let ServiceOperation::Decrypt { signature, .. } = &mut request.operation else {
+                unreachable!()
+            };
+            signature[0] = 1;
         }),
         ("ciphertext", |request| {
             request_items(request)[0].ciphertext[0] ^= 1
         }),
-        ("ephemeral viewing key", |request| {
-            request_items(request)[0].ephemeral_viewing_public_key[1] ^= 1;
-        }),
+        ("tag", |request| request_items(request)[0].tag[0] ^= 1),
         ("salt", |request| request_items(request)[0].salt[0] ^= 1),
         ("slot", |request| request_items(request)[0].slot_index = 1),
-        ("cipher label", |request| {
-            request_items(request)[0].label = DecryptLabel::RingDeposit
-        }),
         ("response key", |request| {
-            request.client_response_public_key[1] ^= 1
+            request.client_response_public_key = response_public_key_bytes(&[0x43; 32])
         }),
     ];
     let digest = service_request_digest(&valid).unwrap();
@@ -59,7 +52,7 @@ fn a_decrypt_needs_the_owner_signature_over_this_request_and_network() {
         edit(&mut request);
         assert_eq!(
             service_request_digest(&request).unwrap() == digest,
-            field == "signature",
+            field.starts_with("signature"),
             "{field}"
         );
         assert_eq!(
@@ -74,14 +67,12 @@ fn a_decrypt_needs_the_owner_signature_over_this_request_and_network() {
 fn a_signature_binds_the_batch_order_and_length() {
     let service = service();
     let owner = recipient_signer();
-    let (viewing, _) = service_keys(&service, &owner);
     let request = decrypt(
-        &service,
         &owner,
         NETWORK,
         vec![
-            transfer_output(viewing, b"first", 0),
-            transfer_output(viewing, b"second", 1),
+            transfer_output(&service, &owner, b"first", 0),
+            transfer_output(&service, &owner, b"second", 1),
         ],
     );
     let mut reordered = request.clone();
@@ -106,17 +97,31 @@ fn request_items(request: &mut ServiceRequest) -> &mut [DecryptItem] {
 fn even_an_empty_batch_requires_the_owners_signature() {
     let service = service();
     let owner = recipient_signer();
-    let mut request = decrypt(&service, &owner, NETWORK, Vec::new());
+    let mut request = decrypt(&owner, NETWORK, Vec::new());
     let message = decrypt_message(
         &owner.verifying_key().to_bytes(),
         NETWORK,
         &service_request_digest(&request).unwrap(),
     );
     let stranger = SigningKey::from_bytes(&[9; 32]);
-    let forged = stranger.sign(&message).to_bytes();
-    let mut noncanonical = owner.sign(&message).to_bytes();
-    noncanonical[32..].fill(0xff);
-    for invalid in [[0; 64], forged, noncanonical] {
+    let valid = testing::sign(&owner, &message);
+    let forged = testing::sign(&stranger, &message);
+    let mut noncanonical = valid.clone();
+    noncanonical[33..].fill(0xff);
+    // Only `0x00 || signature[64]` is a signature: no bare Ed25519, other scheme or length.
+    let without_scheme = valid[1..].to_vec();
+    let other_scheme = [&[1], &valid[1..]].concat();
+    let longer = [valid.as_slice(), &[0]].concat();
+    for invalid in [
+        Vec::new(),
+        vec![0; 65],
+        forged,
+        noncanonical,
+        without_scheme,
+        other_scheme,
+        valid[..64].to_vec(),
+        longer,
+    ] {
         let ServiceOperation::Decrypt { signature, .. } = &mut request.operation else {
             unreachable!()
         };
@@ -126,7 +131,7 @@ fn even_an_empty_batch_requires_the_owners_signature() {
 }
 
 #[test]
-fn only_an_address_a_key_can_sign_for_has_service_keys() {
+fn only_an_address_a_key_can_sign_for_has_keys() {
     let service = service();
     let off_curve = (0u8..=255)
         .map(|byte| [byte; 32])
@@ -152,17 +157,24 @@ fn only_an_address_a_key_can_sign_for_has_service_keys() {
         "not base58!".to_owned(),
     ] {
         for operation in [
-            ServiceOperation::PublicKeys {
-                address: address.clone(),
+            ServiceOperation::EncryptionKeys {
+                recipients: vec![KeyRecipient {
+                    address: address.clone(),
+                    tag: TAG,
+                }],
+            },
+            ServiceOperation::Export {
+                owner: address.clone(),
+                signature: vec![0; 65],
             },
             ServiceOperation::Decrypt {
                 signer: address,
-                signature: [0; 64],
+                signature: vec![0; 65],
                 items: Vec::new(),
                 grant: None,
             },
         ] {
-            refused(&service, &request(&service, operation));
+            refused(&service, &request(operation));
         }
     }
 }

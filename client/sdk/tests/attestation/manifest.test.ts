@@ -44,6 +44,7 @@ function trustFor(envelope: Envelope): NetworkTrust {
       members: manifestSet.members.map((member) => ({ alias: member.alias, publicKey: member.pubKey })),
     },
     quorumPublicKey: namespace.quorumKey,
+    requestPublicKey: "",
   };
 }
 

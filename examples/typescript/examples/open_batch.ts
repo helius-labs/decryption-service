@@ -1,15 +1,12 @@
-import { hostedService, owner, sameBytes, utxoFor } from "../src/lib.js";
+import { hostedService, owner, sameBytes, utxosFor } from "../src/lib.js";
 
 const service = hostedService();
-const keys = await service.keys(await owner());
+const signer = await owner();
+const keys = service.keys(signer);
 try {
   const first = new TextEncoder().encode("ten usdc");
   const second = new TextEncoder().encode("two sol");
-  const viewing = keys.address().viewingPublicKey;
-  const opened = await keys.decrypt([
-    utxoFor(viewing, first, 0),
-    utxoFor(viewing, second, 1),
-  ]);
+  const opened = await keys.decrypt(await utxosFor(service, signer.address, [first, second]));
   const [openedFirst, openedSecond] = opened;
   if (
     openedFirst === undefined ||

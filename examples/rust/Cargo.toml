@@ -9,6 +9,4 @@ rust-version = "1.98"
 
 [dependencies]
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std"] }
-spr-keypair.workspace = true
 spr-decryption-client = { path = "../../client/rust" }
-spr-decryption-wire = { path = "../../wire" }

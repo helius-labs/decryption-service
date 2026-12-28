@@ -6,9 +6,9 @@ use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visi
 use serde::ser::Serialize;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use sha3::{Digest, Sha3_256};
 
-use crate::constants::SHA256_LEN;
+use crate::constants::SHA3_256_LEN;
 use crate::error::{ErrorCode, TvcError};
 
 const LOWER_HEX: [u8; 256] = {
@@ -433,17 +433,17 @@ impl Write for MatchWriter<'_> {
     }
 }
 
-pub(crate) struct HashWriter(Sha256);
+pub(crate) struct HashWriter(Sha3_256);
 
 impl HashWriter {
     pub(crate) fn new(domain: &[u8]) -> Self {
-        let mut sha = Sha256::new();
+        let mut sha = Sha3_256::new();
         sha.update(domain);
         sha.update([0u8]);
         Self(sha)
     }
 
-    pub(crate) fn finalize(self) -> [u8; SHA256_LEN] {
+    pub(crate) fn finalize(self) -> [u8; SHA3_256_LEN] {
         self.0.finalize().into()
     }
 }

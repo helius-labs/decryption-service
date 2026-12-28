@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::SigningKey;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use http::{Request, StatusCode};
 use qos_core::{EPHEMERAL_KEY_FILE, MANIFEST_FILE, QUORUM_FILE};
@@ -17,11 +17,14 @@ use qos_nsm::mock::{MockNsm, MOCK_ATTESTATION_DOC_TIMESTAMP, MOCK_SECONDS_SINCE_
 use qos_nsm::types::{NsmErrorCode, NsmRequest, NsmResponse};
 use qos_nsm::{nitro, NsmProvider};
 use qos_p256::P256Pair;
-use spr_decryption_wire::constants::API_VERSION;
+use spr_decryption_wire::constants::{API_VERSION, TVC_APP_PROOF_SCHEME};
+use spr_decryption_wire::crypto::verify_p256_message;
 use spr_decryption_wire::encoding::{encode_lower_hex, jcs_serialize, parse_strict_json};
+use spr_decryption_wire::frame::FramePublicKey;
 use spr_decryption_wire::protocol::{
-    decrypt_message, service_request_digest, view_grant_digest, view_grant_message,
-    EncryptedResponse, ServiceOperation, ServiceRequest, ViewGrant,
+    decrypt_message, parse_canonical_request_key_proof_payload, service_request_digest,
+    view_grant_digest, view_grant_message, AppProof, EncryptedResponse, KeyRecipient,
+    ServiceOperation, ServiceRequest, ViewGrant,
 };
 
 use crate::enclave::clock::{NsmClock, NSM_MAX_STALENESS};
@@ -71,16 +74,18 @@ fn base58(key: &SigningKey) -> String {
     bs58::encode(key.verifying_key().to_bytes()).into_string()
 }
 
-pub(super) fn public_keys_body(service: &Service, response_secret: &[u8; 32]) -> String {
+pub(super) fn encryption_keys_body(service: &Service, response_secret: &[u8; 32]) -> String {
     let owner = SigningKey::from_bytes(&[7; 32]);
     let request = ServiceRequest {
         version: API_VERSION,
         client_response_public_key: testing::response_key(response_secret)
             .public_key()
-            .to_bytes()
-            .to_vec(),
-        operation: ServiceOperation::PublicKeys {
-            address: base58(&owner),
+            .to_bytes(),
+        operation: ServiceOperation::EncryptionKeys {
+            recipients: vec![KeyRecipient {
+                address: base58(&owner),
+                tag: [0; 32],
+            }],
         },
     };
     let plaintext = jcs_serialize(&request).unwrap();
@@ -109,11 +114,10 @@ fn decrypt_body_signed_by(
         version: API_VERSION,
         client_response_public_key: testing::response_key(response_secret)
             .public_key()
-            .to_bytes()
-            .to_vec(),
+            .to_bytes(),
         operation: ServiceOperation::Decrypt {
             signer: base58(signer),
-            signature: [0; 64],
+            signature: Vec::new(),
             items: Vec::new(),
             grant: grant.map(Box::new),
         },
@@ -127,7 +131,7 @@ fn decrypt_body_signed_by(
     let ServiceOperation::Decrypt { signature, .. } = &mut request.operation else {
         unreachable!();
     };
-    *signature = key.sign(&message).to_bytes();
+    *signature = testing::sign(key, &message);
     let plaintext = jcs_serialize(&request).unwrap();
     let encrypted = testing::encrypt_request(service, &plaintext);
     jcs_serialize(&encrypted).unwrap()
@@ -146,14 +150,13 @@ fn signed_grant(
         network: service.release.network,
         not_before_ms,
         expiry_ms,
-        signature: [0; 64],
+        signature: Vec::new(),
     };
-    grant.signature = owner
-        .sign(&view_grant_message(
-            &owner.verifying_key().to_bytes(),
-            &view_grant_digest(&grant).unwrap(),
-        ))
-        .to_bytes();
+    let message = view_grant_message(
+        &owner.verifying_key().to_bytes(),
+        &view_grant_digest(&grant).unwrap(),
+    );
+    grant.signature = testing::sign(owner, &message);
     grant
 }
 
@@ -163,7 +166,7 @@ async fn decryption_operations_bundles_verified_self_attested_boot_proof() {
     let root_ca = nsm.attestation_root_ca_der();
     let service = Arc::new(attested_service(nsm, NSM_MAX_STALENESS));
     let response_secret = [0x99; 32];
-    let body = public_keys_body(&service, &response_secret);
+    let body = encryption_keys_body(&service, &response_secret);
 
     let response = testing::send(
         &service,
@@ -258,7 +261,7 @@ async fn the_app_proof_carries_the_boot_proof_attestation_timestamp() {
         &service,
         Request::post("/v1/decryption/operations")
             .header(CONTENT_TYPE, "application/json")
-            .body(testing::bytes_body(public_keys_body(
+            .body(testing::bytes_body(encryption_keys_body(
                 &service,
                 &response_secret,
             )))
@@ -284,6 +287,71 @@ async fn the_app_proof_carries_the_boot_proof_attestation_timestamp() {
     assert_eq!(payload.timestamp_ms, doc.timestamp);
 }
 
+/// What an operator pins: the key this replica opens requests with, signed by its attested
+/// ephemeral key, in bytes that do not change while it runs.
+#[tokio::test]
+async fn the_request_key_route_returns_the_key_under_the_replicas_proofs() {
+    let service = Arc::new(attested_service(
+        Arc::new(MockNsm::new()),
+        NSM_MAX_STALENESS,
+    ));
+    let get = || async {
+        let response = testing::send(
+            &service,
+            Request::get("/v1/decryption/request-key")
+                .body(testing::empty_body())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        testing::body(response).await
+    };
+    let text = get().await;
+    assert_eq!(get().await, text);
+
+    let answer: serde_json::Value = parse_strict_json(&text).unwrap();
+    assert_eq!(answer.as_object().unwrap().len(), 2);
+    let boot_proof: serde_json::Value =
+        serde_json::from_str(service.attested.as_ref().unwrap().boot_proof.get()).unwrap();
+    assert_eq!(answer["bootProof"], boot_proof);
+
+    let proof: AppProof = serde_json::from_value(answer["appProof"].clone()).unwrap();
+    assert_eq!(proof.scheme, TVC_APP_PROOF_SCHEME);
+    assert_eq!(proof.public_key, service.ephemeral.public_key().to_bytes());
+    verify_p256_message(
+        &proof.public_key[65..],
+        proof.proof_payload.as_bytes(),
+        &proof.signature,
+    )
+    .unwrap();
+    let payload = parse_canonical_request_key_proof_payload(&proof.proof_payload).unwrap();
+    assert_eq!(payload.r#type, "spr.decryption_service.request_key.v1");
+    assert_eq!(payload.timestamp_ms, MOCK_ATTESTATION_DOC_TIMESTAMP);
+
+    // A request sealed to the published key opens.
+    let request_key = FramePublicKey::from_bytes(&payload.request_public_key).unwrap();
+    assert_eq!(request_key, service.request_key.public_key());
+}
+
+#[tokio::test]
+async fn an_unattested_service_has_no_request_key_to_show() {
+    let service = Arc::new(testing::unattested_service(
+        testing::release(),
+        P256Pair::generate().unwrap(),
+        P256Pair::generate().unwrap(),
+    ));
+    // The missing Boot Proof is found before the body is looked at.
+    for body in [testing::empty_body(), testing::bytes_body("x")] {
+        let request = Request::get("/v1/decryption/request-key")
+            .body(body)
+            .unwrap();
+        let response = testing::send(&service, request).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(testing::body(response).await, r#"{"error":"Unavailable"}"#);
+    }
+}
+
 #[tokio::test]
 async fn unattested_service_fails_closed_on_decryption_operations() {
     let quorum = P256Pair::generate().unwrap();
@@ -293,7 +361,7 @@ async fn unattested_service_fails_closed_on_decryption_operations() {
         ephemeral,
         quorum,
     ));
-    let body = public_keys_body(&service, &[0x77; 32]);
+    let body = encryption_keys_body(&service, &[0x77; 32]);
 
     let hosted = testing::send(
         &service,
@@ -618,7 +686,7 @@ async fn concurrency_limits_isolate_projects_and_enforce_global_cap() {
             })
             .unwrap(),
     );
-    let body = public_keys_body(&service, &[0x88; 32]);
+    let body = encryption_keys_body(&service, &[0x88; 32]);
 
     // Saturate project-a's per-project cap (2).
     let p_a1 = service.limits.try_acquire(Some("project-a")).unwrap();
@@ -695,7 +763,7 @@ async fn malformed_or_duplicate_project_id_header_is_refused() {
         Arc::new(MockNsm::new()),
         NSM_MAX_STALENESS,
     ));
-    let body = public_keys_body(&service, &[0x42; 32]);
+    let body = encryption_keys_body(&service, &[0x42; 32]);
 
     let too_long = "a".repeat(65);
     for invalid in ["", "bad_underscore", "has space", "bad/slash", &too_long] {

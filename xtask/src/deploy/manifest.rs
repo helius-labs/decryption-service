@@ -8,7 +8,7 @@ use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::{ManifestSet, ManifestSetMember};
 use turnkey_client::generated::external::data::v1::TvcDeployment;
 
-use super::tvc::{expected_pivot_args, Descriptor};
+use super::tvc::{expected_pivot_args, Descriptor, REQUEST_KEY_HASH_ARG};
 use crate::config::{app_config, lower_hex, ReleaseContext, SHA256_HEX_LEN, SHORT_SHA_HEX_LEN};
 use crate::tools::Credentials;
 
@@ -106,15 +106,16 @@ impl TurnkeyDeployment {
             "deployment image does not belong to the configured repository"
         );
         let manifest = self.decode_manifest()?;
-        let release_id = manifest
-            .pivot
-            .args
-            .windows(2)
-            .find(|pair| pair[0] == "--release-id")
-            .map(|pair| pair[1].as_str())
+        let arg = |name| {
+            let mut pairs = manifest.pivot.args.windows(2);
+            pairs
+                .find(|pair| pair[0] == name)
+                .map(|pair| pair[1].as_str())
+        };
+        let release_id = arg("--release-id")
             .filter(|id| lower_hex(id, SHORT_SHA_HEX_LEN))
             .context("deployment manifest is missing a valid --release-id launch argument")?;
-        let expected_args = expected_pivot_args(release, release_id);
+        let expected_args = expected_pivot_args(release, release_id, arg(REQUEST_KEY_HASH_ARG));
         self.verify_common(
             release,
             deploy_id,

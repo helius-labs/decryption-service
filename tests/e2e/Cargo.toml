@@ -1,0 +1,46 @@
+# Its own workspace: the unmerged SPR branch below must not enter the enclave's lockfile.
+[workspace]
+resolver = "3"
+
+[package]
+name = "decryption-service-e2e"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.98.0"
+license = "AGPL-3.0-only"
+publish = false
+
+[dev-dependencies]
+anyhow = "1"
+base64 = "0.22"
+borsh = "1"
+ed25519-dalek = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = "1"
+serde_json = "1"
+solana-commitment-config = "3"
+solana-hash = "4.6"
+solana-keypair = "3.1"
+solana-signature = "3.4"
+solana-signer = "3"
+solana-system-interface = { version = "3.2", features = ["bincode"] }
+solana-transaction = { version = "4.1", features = ["wincode"] }
+solana-transaction-status-client-types = "4.3"
+# helius-labs/zolana#700, the first SPR with the `DecryptionServiceAes` output.
+spr-client = { git = "https://github.com/helius-labs/zolana.git", rev = "2c1b4b552099f0a21b1600cc948c57b9a98ea6c6" }
+spr-event = { git = "https://github.com/helius-labs/zolana.git", rev = "2c1b4b552099f0a21b1600cc948c57b9a98ea6c6" }
+spr-instruction = { git = "https://github.com/helius-labs/zolana.git", rev = "2c1b4b552099f0a21b1600cc948c57b9a98ea6c6" }
+spr-interface = { git = "https://github.com/helius-labs/zolana.git", rev = "2c1b4b552099f0a21b1600cc948c57b9a98ea6c6" }
+spr-keypair = { git = "https://github.com/helius-labs/zolana.git", rev = "2c1b4b552099f0a21b1600cc948c57b9a98ea6c6" }
+spr-transaction = { git = "https://github.com/helius-labs/zolana.git", rev = "2c1b4b552099f0a21b1600cc948c57b9a98ea6c6" }
+spr-decryption-client = { path = "../../client/rust" }
+spr-decryption-wire = { path = "../../wire" }
+wincode = "0.6"
+
+[profile.test]
+debug = 0
+incremental = false
+
+[[test]]
+name = "transfer"
+path = "transfer.rs"

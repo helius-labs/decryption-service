@@ -1,10 +1,10 @@
-//! Owner Ed25519 address validation, direct `Decrypt` signatures, and `ViewGrant` authorization.
+//! Owner Ed25519 address validation, owner signatures, and `ViewGrant` authorization.
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use spr_decryption_wire::constants::SHA256_LEN;
+use spr_decryption_wire::constants::SHA3_256_LEN;
 use spr_decryption_wire::protocol::{
-    accept_view_grant_window, decrypt_message, view_grant_digest, view_grant_message, Network,
-    ViewGrant, ADDRESS_LEN, ED25519_SIGNATURE_LEN,
+    accept_view_grant_window, decode_ed25519_signature, decrypt_message, view_grant_digest,
+    view_grant_message, ViewGrant, ADDRESS_LEN,
 };
 
 use crate::enclave::release::Release;
@@ -32,62 +32,50 @@ pub(crate) fn address_key(address: &str) -> Result<VerifyingKey, OperationError>
     Ok(key)
 }
 
-/// Returns the verified signer address after checking its strict Ed25519
-/// signature over the network and request digest.
-pub(crate) fn verify_decrypt(
-    signer_address: &str,
-    signature: &[u8; ED25519_SIGNATURE_LEN],
-    network: Network,
-    request_digest: &[u8; SHA256_LEN],
+/// Returns the address in `signer` after strictly checking its signature over the message that
+/// `message` builds for it.
+pub(crate) fn verify_signer(
+    signer: &str,
+    signature: &[u8],
+    message: impl FnOnce(&[u8; ADDRESS_LEN]) -> Vec<u8>,
 ) -> Result<[u8; ADDRESS_LEN], OperationError> {
-    let key = address_key(signer_address)?;
+    let key = address_key(signer)?;
     let address = key.to_bytes();
-    key.verify_strict(
-        &decrypt_message(&address, network, request_digest),
-        &Signature::from_bytes(signature),
-    )
-    .map_err(|_| OperationError::Invalid)?;
+    let signature = decode_ed25519_signature(signature).map_err(|_| OperationError::Invalid)?;
+    key.verify_strict(&message(&address), &Signature::from_bytes(signature))
+        .map_err(|_| OperationError::Invalid)?;
     Ok(address)
 }
 
-/// Resolves the target owner address whose service keys open a `Decrypt` batch.
+/// Resolves the target owner address whose keys open a `Decrypt` batch.
 ///
 /// Without a grant, that address is the signer. With a grant, the signer is
 /// the grantee and the target address is the grant owner.
 pub(crate) struct DecryptAuthorization<'a> {
     pub signer: &'a str,
-    pub signature: &'a [u8; ED25519_SIGNATURE_LEN],
-    pub request_digest: &'a [u8; SHA256_LEN],
+    pub signature: &'a [u8],
+    pub request_digest: &'a [u8; SHA3_256_LEN],
     pub grant: Option<&'a ViewGrant>,
     pub now_ms: u64,
 }
 
 impl DecryptAuthorization<'_> {
     pub(crate) fn address(self, release: &Release) -> Result<[u8; ADDRESS_LEN], OperationError> {
-        let signer = verify_decrypt(
-            self.signer,
-            self.signature,
-            release.network,
-            self.request_digest,
-        )?;
+        let signer = verify_signer(self.signer, self.signature, |signer| {
+            decrypt_message(signer, release.network, self.request_digest)
+        })?;
         let Some(grant) = self.grant else {
             return Ok(signer);
         };
         let grantee = address_key(&grant.grantee)?.to_bytes();
-        let owner_key = address_key(&grant.owner)?;
-        let owner = owner_key.to_bytes();
-        if grantee != signer || owner == grantee || grant.network != release.network {
+        if grantee != signer || grant.owner == grant.grantee || grant.network != release.network {
             return Err(OperationError::Invalid);
         }
         accept_view_grant_window(grant.not_before_ms, grant.expiry_ms, self.now_ms)
             .map_err(|_| OperationError::Invalid)?;
         let digest = view_grant_digest(grant).map_err(|_| OperationError::Invalid)?;
-        owner_key
-            .verify_strict(
-                &view_grant_message(&owner, &digest),
-                &Signature::from_bytes(&grant.signature),
-            )
-            .map_err(|_| OperationError::Invalid)?;
-        Ok(owner)
+        verify_signer(&grant.owner, &grant.signature, |owner| {
+            view_grant_message(owner, &digest)
+        })
     }
 }

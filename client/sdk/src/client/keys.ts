@@ -1,35 +1,30 @@
-import {
-  LocalShieldedKeys,
-  NullifierKey,
-  ShieldedAddress,
-  ViewingKey,
-  type Bytes32,
-  type DecryptRequest,
-  type DeriveRequest,
-  type RequestContext,
-  type ShieldedKeys,
-} from "@heliuslabs/spr";
-import type { Bytes31, X25519PublicKey } from "@heliuslabs/spr/keypair";
-import type { TransactionKeyRequest } from "@heliuslabs/spr/transaction";
-import { hkdf } from "@noble/hashes/hkdf";
-import { sha256 } from "@noble/hashes/sha2";
-
-import { awaitWithSignal } from "../connection/http.js";
-import { SHA256_LEN } from "../wire/constants.js";
+import { awaitWithSignal, type DecryptionServiceRequestOptions } from "../connection/http.js";
+import { requireBytes, requireSlotIndex, type NullifierSecret } from "../crypto/user-keys.js";
+import { SALT_LEN, TAG_LEN } from "../wire/constants.js";
 import { encodeLowerHex, requireHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
 import type { DecryptItem } from "../wire/protocol.js";
 
-const TRANSACTION_KEY_LABEL = new TextEncoder().encode("TSPP/decryption-service/tx_key/v1");
+/** One encrypted output of a transfer. */
+export type EncryptedUtxo = {
+  /** The output's ciphertext, without `sender_index` and `encrypted_utxo_key`. */
+  readonly ciphertext: Uint8Array;
+  /** The 32-byte tag its key was requested with: the sender's owner tag. */
+  readonly tag: Uint8Array;
+  /** The 16-byte salt the transaction publishes. */
+  readonly salt: Uint8Array;
+  /** The output's slot index. */
+  readonly slotIndex: number;
+};
 
-/** One SDK decrypt request on the wire's terms. */
-function decryptItem(request: DecryptRequest): DecryptItem {
+/** One UTXO on the wire's terms. The enclave would refuse a malformed one after the owner signed. */
+function decryptItem(utxo: EncryptedUtxo): DecryptItem {
   return {
-    ciphertext: encodeLowerHex(request.ciphertext),
-    ephemeral_viewing_public_key: encodeLowerHex(request.txViewingPublicKey.toBytes()),
-    salt: encodeLowerHex(request.salt),
-    slot_index: String(request.slotIndex),
-    label: request.label === "transfer" ? "Transfer" : "RingDeposit",
+    ciphertext: encodeLowerHex(utxo.ciphertext),
+    tag: encodeLowerHex(requireBytes(utxo.tag, TAG_LEN, "InvalidUtxo")),
+    salt: encodeLowerHex(requireBytes(utxo.salt, SALT_LEN, "InvalidUtxo")),
+    slot_index: String(requireSlotIndex(utxo.slotIndex)),
+    label: "Transfer",
   };
 }
 
@@ -67,148 +62,107 @@ export function checkHexList(values: unknown, count: number): asserts values is 
   for (const value of values) requireHex(value);
 }
 
-/** One plaintext per item, plus the address's nullifier secret. The keys wipe `nullifierSecret`. */
+/** One plaintext per item, plus the address's nullifier secrets, which the keys wipe. */
 export type OpenedUtxos = {
   readonly plaintexts: readonly Uint8Array[];
-  readonly nullifierSecret: Bytes31;
+  readonly nullifierSecrets: readonly NullifierSecret[];
 };
 
-/** Opens items with the service viewing key. An empty list still returns the nullifier secret. */
-type Decrypt = (items: readonly DecryptItem[], context?: RequestContext) => Promise<OpenedUtxos>;
+export function wipe(secrets: readonly NullifierSecret[]): void {
+  for (const { nullifierSecret } of secrets) nullifierSecret.fill(0);
+}
 
-/** Shielded keys whose UTXOs the decryption service opens. A spend uses the nullifier secret with the SPR prover. */
-export interface DecryptionServiceKeys extends ShieldedKeys {
+/** Opens items with the owner's keys. An empty list still returns the nullifier secrets. */
+type Decrypt = (
+  items: readonly DecryptItem[],
+  options?: DecryptionServiceRequestOptions,
+) => Promise<OpenedUtxos>;
+
+/** Reads the UTXOs of one address through the decryption service. */
+export interface DecryptionServiceKeys {
   /**
-   * A copy of the nullifier secret. The caller wipes it.
-   * The first UTXO decrypt supplies it. A spend that has not opened UTXOs fetches it once.
+   * The plaintexts, in order. A UTXO whose salt starts with a seed version the service does not
+   * know opens to nothing. The cipher has no authentication tag, so recompute each UTXO commitment
+   * and discard a plaintext that does not match.
    */
-  nullifierSecret(): Promise<Bytes31>;
+  decrypt(
+    utxos: readonly EncryptedUtxo[],
+    options?: DecryptionServiceRequestOptions,
+  ): Promise<readonly Uint8Array[]>;
+  /**
+   * A copy of the nullifier secret of each seed version. A UTXO is spent with the one whose
+   * version is the first byte of its salt. The caller wipes them.
+   * The first UTXO decrypt supplies them. A spend that has not opened UTXOs fetches them once.
+   */
+  nullifierSecrets(options?: DecryptionServiceRequestOptions): Promise<readonly NullifierSecret[]>;
   destroy(): void;
 }
 
 /**
- * Delegates decryption to the service and derives from the nullifier secret locally.
- * The secret arrives with the first Decrypt. A concurrent derive waits for that call
+ * Delegates decryption to the service and keeps the nullifier secrets.
+ * They arrive with the first Decrypt. A concurrent read of them waits for that call
  * instead of sending an empty batch of its own.
  */
 export class ServiceKeys implements DecryptionServiceKeys {
-  readonly #address: ShieldedAddress;
   readonly #decrypt: Decrypt;
-  #local: LocalShieldedKeys | undefined;
-  #transactionKey: X25519PublicKey | undefined;
+  #secrets: readonly NullifierSecret[] | undefined;
   #opening: Promise<void> | undefined;
   #destroyed = false;
 
-  constructor(address: ShieldedAddress, decrypt: Decrypt) {
-    this.#address = address;
+  constructor(decrypt: Decrypt) {
     this.#decrypt = decrypt;
   }
 
-  address(): ShieldedAddress {
-    return this.#address;
-  }
-
-  viewingPublicKeys(): readonly X25519PublicKey[] {
-    return [this.#address.viewingPublicKey];
-  }
-
-  async nullifierSecret(): Promise<Bytes31> {
-    const local = await this.#ready();
-    return local.withNullifierKey((key) => key.secretBytes());
-  }
-
-  async decrypt(requests: readonly DecryptRequest[], context?: RequestContext): Promise<readonly Uint8Array[]> {
+  async nullifierSecrets(
+    options?: DecryptionServiceRequestOptions,
+  ): Promise<readonly NullifierSecret[]> {
     this.#checkLive();
-    if (requests.length === 0) return [];
-    const job = this.#decrypt(requests.map(decryptItem), context);
-    const ownsSecret = this.#local === undefined && this.#opening === undefined;
-    if (ownsSecret) this.#claim(job);
+    if (this.#secrets === undefined && this.#opening === undefined) {
+      // A UTXO decrypt started in this turn claims the secrets. Wait for it
+      // before sending an empty batch.
+      await Promise.resolve();
+      this.#checkLive();
+      if (this.#secrets === undefined && this.#opening === undefined) {
+        this.#claim(this.#decrypt([], options));
+      }
+    }
+    if (this.#secrets === undefined) await awaitWithSignal(this.#opening!, options?.signal);
+    this.#checkLive();
+    return this.#secrets!.map(({ seedVersion, nullifierSecret }) => ({
+      seedVersion,
+      nullifierSecret: nullifierSecret.slice(),
+    }));
+  }
+
+  async decrypt(
+    utxos: readonly EncryptedUtxo[],
+    options?: DecryptionServiceRequestOptions,
+  ): Promise<readonly Uint8Array[]> {
+    this.#checkLive();
+    if (utxos.length === 0) return [];
+    const job = this.#decrypt(utxos.map(decryptItem), options);
+    const ownsSecrets = this.#secrets === undefined && this.#opening === undefined;
+    if (ownsSecrets) this.#claim(job);
     const opened = await job;
-    if (!ownsSecret) opened.nullifierSecret.fill(0);
+    if (!ownsSecrets) wipe(opened.nullifierSecrets);
     return opened.plaintexts;
-  }
-
-  async derive(requests: readonly DeriveRequest[], context?: RequestContext): Promise<readonly Bytes32[]> {
-    const local = await this.#ready(context);
-    return local.derive(requests);
-  }
-
-  async transactionKeys(
-    requests: readonly TransactionKeyRequest[],
-    context?: RequestContext,
-  ): Promise<readonly ViewingKey[]> {
-    const local = await this.#ready(context);
-    const transactionKey = this.#transactionKey;
-    if (transactionKey === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
-    return local.transactionKeys(
-      requests.map((request) => ({ ...request, viewingPublicKey: transactionKey })),
-    );
   }
 
   destroy(): void {
     this.#destroyed = true;
-    this.#local?.destroy();
-    this.#local = undefined;
-    this.#transactionKey = undefined;
+    wipe(this.#secrets ?? []);
+    this.#secrets = undefined;
   }
 
   #claim(job: Promise<OpenedUtxos>): void {
     const ready = job.then((opened) => {
-      this.#install(opened.nullifierSecret);
+      if (this.#destroyed) wipe(opened.nullifierSecrets);
+      else this.#secrets = opened.nullifierSecrets;
     });
     this.#opening = ready;
     void ready.catch(() => {
       if (this.#opening === ready) this.#opening = undefined;
     });
-  }
-
-  async #ready(context?: RequestContext): Promise<LocalShieldedKeys> {
-    this.#checkLive();
-    if (this.#local !== undefined) return this.#local;
-    if (this.#opening === undefined) {
-      // A UTXO decrypt started in this turn claims the secret. Wait for it
-      // before sending an empty batch.
-      await Promise.resolve();
-      this.#checkLive();
-      if (this.#local === undefined && this.#opening === undefined) {
-        this.#claim(this.#decrypt([], context));
-      }
-    }
-    const opening = this.#opening;
-    if (opening === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
-    await awaitWithSignal(opening, context?.signal);
-    this.#checkLive();
-    if (this.#local === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
-    return this.#local;
-  }
-
-  #install(secret: Bytes31): void {
-    if (this.#destroyed || this.#local !== undefined) {
-      secret.fill(0);
-      return;
-    }
-    const nullifierKey = NullifierKey.fromSecret(secret);
-    const transactionSeed = hkdf(sha256, secret, undefined, TRANSACTION_KEY_LABEL, SHA256_LEN) as Bytes32;
-    let transactionKey: ViewingKey | undefined;
-    try {
-      transactionKey = ViewingKey.fromBytes(transactionSeed);
-      const transactionPublic = transactionKey.publicKey();
-      this.#local = LocalShieldedKeys.fromKeys({
-        address: ShieldedAddress.fromPublicKeys(
-          this.#address.signingPublicKey,
-          this.#address.nullifierPublicKey,
-          transactionPublic,
-        ),
-        viewingKeys: [transactionKey],
-        nullifierKey,
-      });
-      this.#transactionKey = transactionPublic;
-    } finally {
-      nullifierKey.destroy();
-      transactionKey?.destroy();
-      transactionSeed.fill(0);
-      secret.fill(0);
-    }
   }
 
   #checkLive(): void {

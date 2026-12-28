@@ -41,12 +41,14 @@ const HEALTH_JSON: &[u8] = br#"{"status":"Healthy"}"#;
 enum Route {
     Health,
     Operations,
+    RequestKey,
 }
 
 fn parse_route(path: &str) -> Option<Route> {
     match path {
         "/health" => Some(Route::Health),
         "/v1/decryption/operations" => Some(Route::Operations),
+        "/v1/decryption/request-key" => Some(Route::RequestKey),
         _ => None,
     }
 }
@@ -68,6 +70,15 @@ where
             Ok(_) => response::ok(HEALTH_JSON),
             Err(err) => response::error(err),
         },
+        ("GET", Route::RequestKey) => {
+            let Some(attested) = &service.attested else {
+                return response::error(PublicError::Unavailable);
+            };
+            match read_body_limited(body, 0).await {
+                Ok(_) => response::ok(attested.request_key_answer.clone()),
+                Err(err) => response::error(err),
+            }
+        }
         ("POST", Route::Operations) => handle_operations(service, &parts.headers, body).await,
         _ => response::error(PublicError::MethodNotAllowed),
     }
@@ -94,7 +105,7 @@ where
     B: HttpBody,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
-    let Some(boot_proof) = service.boot_proof.clone() else {
+    let Some(attested) = service.attested.clone() else {
         return response::error(PublicError::Unavailable);
     };
     if !has_json_content_type(headers) {
@@ -117,7 +128,7 @@ where
         let _permit = permit;
         match ops::execute(&service, &body) {
             Ok(encrypted) => {
-                response::ok_no_store(response::compose_operated(&encrypted, &boot_proof))
+                response::ok_no_store(response::compose_operated(&encrypted, &attested.boot_proof))
             }
             Err(error) => response::error(error.into()),
         }

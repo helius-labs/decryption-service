@@ -1,4 +1,4 @@
-//! Protocol conformance: canonical encoding, view-grant digest, P-256, QOS envelope, and pinned
+//! Protocol conformance: canonical encoding, view-grant digest, P-256, user keys, and pinned
 //! network trust (INV-09, INV-11, INV-12, INV-19, INV-20).
 
 use std::path::PathBuf;
@@ -180,6 +180,8 @@ fn network_trust_accepts_the_fixture_and_refuses_each_one_change_variant() {
             "duplicate_member_key",
             "bad_member_key",
             "bad_quorum_key",
+            "bad_request_key",
+            "short_request_key",
             "empty_namespace",
             "empty_alias",
             "mainnet_threshold_1",
@@ -255,14 +257,14 @@ fn network_trust_bounds_are_exact() {
 /// the same `digests.json` entry.
 #[test]
 fn the_view_grant_digest_and_message_are_pinned() {
-    use sha2::{Digest, Sha256};
+    use sha3::{Digest, Sha3_256};
 
-    const DIGEST: &str = "0419634fc96a2612e0dce8445c59c081c2b95f675f040561b421b73c857531db";
+    const DIGEST: &str = "2a6234ec760cad8c70e334ab9bc26ab2b5ed46d7766e1c8586689a3142056869";
     const MESSAGE: &str = concat!(
-        "ff736f6c616e61206f6666636861696e00633f364747049cf5b201551ec5172cbcd6517ff59ad0b38ee572f6fe1b7f8e",
-        "15000107070707070707070707070707070707070707070707070707070707070707076600545350502f646563727970",
-        "74696f6e2d736572766963652f766965772d6772616e742f76312f303431393633346663393661323631326530646365",
-        "38343435633539633038316332623935663637356630343035363162343231623733633835373533316462",
+        "ff736f6c616e61206f6666636861696e00ab7b287201a81f0d2f6a60bc05d75a85a582b9ce2583bee4ade109fbedb759",
+        "56000107070707070707070707070707070707070707070707070707070707070707076600545350502f646563727970",
+        "74696f6e2d736572766963652f766965772d6772616e742f76312f326136323334656337363063616438633730653333",
+        "34616239626332366162326235656434366437373636653163383538363638396133313432303536383639",
     );
 
     verify_committed_fixtures();
@@ -286,9 +288,9 @@ fn the_view_grant_digest_and_message_are_pinned() {
     );
     let mut preimage = b"SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1\0".to_vec();
     preimage.extend_from_slice(unsigned.as_bytes());
-    assert_eq!(encode_lower_hex(&Sha256::digest(&preimage)), DIGEST);
+    assert_eq!(encode_lower_hex(&Sha3_256::digest(&preimage)), DIGEST);
     let mut resigned = grant.clone();
-    resigned.signature = [1; 64];
+    resigned.signature = vec![1; 65];
     assert_eq!(view_grant_digest(&resigned).unwrap(), digest);
 
     let message = view_grant_message(&owner, &digest);
@@ -296,7 +298,7 @@ fn the_view_grant_digest_and_message_are_pinned() {
     assert_eq!(vector["message"], MESSAGE);
     let payload = format!("TSPP/decryption-service/view-grant/v1/{DIGEST}");
     let mut expected = b"\xffsolana offchain\0".to_vec();
-    expected.extend_from_slice(&Sha256::digest(b"TSPP/decryption-service/view-grant/v1"));
+    expected.extend_from_slice(&Sha3_256::digest(b"TSPP/decryption-service/view-grant/v1"));
     expected.extend_from_slice(&[0, 1]);
     expected.extend_from_slice(&owner);
     expected.extend_from_slice(&(payload.len() as u16).to_le_bytes());

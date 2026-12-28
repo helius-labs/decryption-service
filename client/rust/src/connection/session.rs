@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-use qos_p256::encrypt::P256EncryptPair;
 use sha2::{Digest, Sha256};
 use spr_decryption_wire::constants::{
     QOS_P256_PUBLIC_LEN, SEC1_UNCOMPRESSED_LEN, SHA256_LEN, TVC_APP_PROOF_SCHEME,
@@ -13,7 +12,8 @@ use spr_decryption_wire::protocol::{AppProof, Network};
 use spr_decryption_wire::trust::NetworkTrust;
 
 use crate::attestation::{
-    aws_root_der, is_from_the_future, now_ms, verify_boot_proof, BootProof, VerifiedBoot,
+    aws_root_der, is_from_the_future, now_ms, verify_boot_proof, BootProof, ManifestTrust,
+    VerifiedBoot,
 };
 use crate::ClientError;
 
@@ -21,7 +21,8 @@ const DEVNET_TRUST_JSON: &str = include_str!("../../../../wire/trust/devnet.json
 const MAINNET_TRUST_JSON: &str = include_str!("../../../../wire/trust/mainnet.json");
 const MAX_VERIFIED_BOOTS: usize = 64;
 
-/// The trust compiled in for `network`: its namespace, manifest set, and Quorum key.
+/// The trust compiled in for `network`: its namespace, manifest set, Quorum key, and
+/// request key.
 /// [`ErrorCode::TrustNotPinned`] while the network has none.
 pub fn pinned_trust(network: Network) -> Result<NetworkTrust, ClientError> {
     let json = match network {
@@ -126,7 +127,13 @@ impl Session {
         {
             return Ok(verified);
         }
-        let verified = verify_boot_proof(&self.root_der, &app_proof_key, boot, &self.trust, now)?;
+        let verified = verify_boot_proof(
+            &self.root_der,
+            &app_proof_key,
+            boot,
+            ManifestTrust::from(&self.trust),
+            now,
+        )?;
         self.verified_boots().insert(key, verified);
         Ok(verified)
     }
@@ -140,7 +147,9 @@ impl Session {
 
 /// Checks the App Proof signature over the raw payload bytes and returns the replica key that
 /// made it. `bind_operation_proof` then requires the payload to be canonical.
-fn verify_app_signature(proof: &AppProof) -> Result<[u8; QOS_P256_PUBLIC_LEN], TvcError> {
+pub(crate) fn verify_app_signature(
+    proof: &AppProof,
+) -> Result<[u8; QOS_P256_PUBLIC_LEN], TvcError> {
     if proof.scheme != TVC_APP_PROOF_SCHEME {
         return Err(TvcError::new(ErrorCode::TurnkeyEvidenceInvalid));
     }
@@ -155,12 +164,6 @@ fn verify_app_signature(proof: &AppProof) -> Result<[u8; QOS_P256_PUBLIC_LEN], T
         &proof.signature,
     )?;
     Ok(key)
-}
-
-pub(crate) fn response_keypair() -> (P256EncryptPair, Vec<u8>) {
-    let pair = P256EncryptPair::generate();
-    let public = pair.public_key().to_bytes().into_vec();
-    (pair, public)
 }
 
 pub(crate) fn join(endpoint: &str, path: &str) -> String {

@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
 
-import { ViewingKey, type DecryptRequest } from "@heliuslabs/spr";
-import { randomSalt, type X25519PublicKey } from "@heliuslabs/spr/keypair";
-import { generateKeyPairSigner, type KeyPairSigner } from "@solana/kit";
+import { generateKeyPairSigner, type Address, type KeyPairSigner } from "@solana/kit";
 import {
   createDecryptionService,
+  encryptUtxo,
   type DecryptionService,
+  type EncryptedUtxo,
   type NetworkTrust,
 } from "@heliuslabs/spr-decryption-service";
 
@@ -37,21 +37,24 @@ export async function owner(): Promise<KeyPairSigner> {
   return generateKeyPairSigner();
 }
 
-/** One transfer UTXO encrypted to the service viewing key. */
-export function utxoFor(viewingPublicKey: X25519PublicKey, plaintext: Uint8Array, slot: number): DecryptRequest {
-  const sender = ViewingKey.generate();
+/** Encrypts each plaintext to `address`, as a sender does, under one issued key and a slot each. */
+export async function utxosFor(
+  service: DecryptionService,
+  address: Address,
+  plaintexts: readonly Uint8Array[],
+): Promise<EncryptedUtxo[]> {
+  const tag = crypto.getRandomValues(new Uint8Array(32));
+  const { salt, keys } = await service.encryptionKeys([{ address, tag }]);
+  const { utxoKey } = keys[0]!;
   try {
-    const salt = randomSalt();
-    return {
-      ciphertext: sender.encryptSlot(viewingPublicKey, plaintext, salt, slot),
-      viewingPublicKey,
-      txViewingPublicKey: sender.publicKey(),
+    return plaintexts.map((plaintext, slotIndex) => ({
+      ciphertext: encryptUtxo(plaintext, { utxoKey, salt, slotIndex }),
+      tag,
       salt,
-      slotIndex: slot,
-      label: "transfer",
-    };
+      slotIndex,
+    }));
   } finally {
-    sender.destroy();
+    utxoKey.fill(0);
   }
 }
 

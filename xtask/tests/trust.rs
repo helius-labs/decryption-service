@@ -1,19 +1,24 @@
 //! Deployment manifest invariants, the pinned-trust gate, and the `trust` command (INV-21).
 
 use std::fs;
+use std::path::Path;
 
+use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use spr_decryption_wire::encoding::{decode_lower_hex, encode_lower_hex};
+use spr_decryption_client::operator::AttestedRequestKey;
+use spr_decryption_wire::encoding::{decode_lower_hex, decode_lower_hex_array, encode_lower_hex};
 use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::NetworkTrust;
 
 use crate::config::{ReleaseConfig, ReleaseContext};
 use crate::deploy::manifest::{Approved, TurnkeyDeployment};
-use crate::deploy::trust::read_trust;
+use crate::deploy::trust::{pinned_request_key_hash, read_trust};
 use crate::deploy::tvc::expected_pivot_args;
 
-const DEVNET_TRUST_JSON: &str = include_str!("../../wire/trust/devnet.json");
+/// A devnet pin as `trust` writes it, for the operators `release.json` names. Not the live pin,
+/// which is `null` between a change of the enclave's keys and the next `cargo xtask trust`.
+const DEVNET_TRUST_JSON: &str = include_str!("fixtures/devnet-trust.json");
 const RELEASE_ID: &str = "0123456789ab";
 
 pub(super) fn release_config() -> ReleaseConfig {
@@ -44,7 +49,7 @@ pub(super) fn approved_for(trust: &NetworkTrust) -> Approved {
         manifest_nonce: 5,
         share_set_threshold: 2,
         qos_version: "0.12.1".into(),
-        pivot_args: vec![],
+        pivot_args: vec!["--request-key-hash".into(), pinned_request_key_hash(trust)],
         container_url: format!(
             "ghcr.io/helius-labs/decryption-service@sha256:{}",
             "aa".repeat(32)
@@ -60,8 +65,7 @@ fn fixture_manifest() -> Value {
     envelope["manifest"].clone()
 }
 
-/// The fixture manifest carrying the devnet namespace, manifest set, and Quorum key of
-/// `devnet.json`, and the launch arguments `release` expects.
+/// The fixture manifest carrying the namespace, manifest set, and Quorum key of the devnet pin, and the launch arguments `release` expects.
 fn devnet_manifest(release: &ReleaseContext<'_>) -> Value {
     let trust = devnet_trust();
     let mut manifest = fixture_manifest();
@@ -78,7 +82,7 @@ fn devnet_manifest(release: &ReleaseContext<'_>) -> Value {
         "members": members,
     });
     manifest["shareSet"]["threshold"] = json!("2");
-    manifest["pivot"]["args"] = json!(expected_pivot_args(release, RELEASE_ID));
+    manifest["pivot"]["args"] = json!(expected_pivot_args(release, RELEASE_ID, None));
     manifest
 }
 
@@ -97,6 +101,32 @@ fn encoded(manifest: &Value) -> Value {
 
 fn ready() -> (bool, String) {
     (true, "READY".into())
+}
+
+/// What the live replica proves when it runs the deployment being pinned.
+fn live(approved: &Approved) -> Result<AttestedRequestKey> {
+    Ok(AttestedRequestKey {
+        request_public_key: devnet_trust().request_public_key,
+        manifest_hash: decode_lower_hex_array(&approved.manifest_digest)?,
+    })
+}
+
+/// `cargo xtask trust` for a deployment of `manifest` and a replica that answers `request_key`.
+fn write_trust(
+    release: &ReleaseContext<'_>,
+    manifest: &Value,
+    status: (bool, String),
+    request_key: impl Fn(&Approved) -> Result<AttestedRequestKey>,
+    path: &Path,
+) -> Result<()> {
+    let approved = release.approved_for_pinning(
+        &deployment(release, manifest),
+        "deployment",
+        &status,
+        "org",
+        &devnet_trust().quorum_public_key,
+    )?;
+    release.write_trust(&approved, request_key(&approved)?, path)
 }
 
 fn deployment(release: &ReleaseContext<'_>, manifest: &Value) -> TurnkeyDeployment {
@@ -127,6 +157,7 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
         &tagged,
         release_id,
         manifest["pivot"]["hash"].as_str().unwrap(),
+        None,
     );
     assert!(descriptor
         .pivot_args
@@ -136,7 +167,8 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
         .deployment_descriptor(
             &tagged,
             release_id,
-            manifest["pivot"]["hash"].as_str().unwrap()
+            manifest["pivot"]["hash"].as_str().unwrap(),
+            None,
         )
         .pivot_args
         .windows(2)
@@ -208,13 +240,26 @@ fn authentic_deployment_binds_app_runtime_image_and_manifest() {
 
     // `approve_live` verifies declarative pivot args (including `--network`) without rebuilding a Docker descriptor.
     manifest["manifestSet"]["threshold"] = json!("2");
-    manifest["pivot"]["args"] = json!(expected_pivot_args(&mainnet, release_id));
+    manifest["pivot"]["args"] = json!(expected_pivot_args(&mainnet, release_id, None));
     let mut live_api = api.clone();
     live_api["manifest"] = encoded(&manifest);
     serde_json::from_value::<TurnkeyDeployment>(live_api.clone())
         .unwrap()
         .approve_live(&mainnet, "deployment", "org", &key)
         .unwrap();
+
+    // A pinned request key hash is an accepted launch argument, and `check_trust` compares it.
+    let hash = "ab".repeat(32);
+    manifest["pivot"]["args"] = json!(expected_pivot_args(&mainnet, release_id, Some(&hash)));
+    let mut hash_api = api.clone();
+    hash_api["manifest"] = encoded(&manifest);
+    let approved = serde_json::from_value::<TurnkeyDeployment>(hash_api)
+        .unwrap()
+        .approve_live(&mainnet, "deployment", "org", &key)
+        .unwrap();
+    assert!(approved
+        .pivot_args
+        .ends_with(&["--request-key-hash".into(), hash]));
 
     // Wrong network arg must fail `approve_live`.
     assert!(serde_json::from_value::<TurnkeyDeployment>(live_api)
@@ -236,7 +281,7 @@ fn trust_gate_accepts_a_matching_deployment_and_names_each_field_that_differs() 
 
     // What the manifest provides.
     type Change = fn(&mut Approved);
-    let in_manifest: [(&str, Change); 6] = [
+    let in_manifest: [(&str, Change); 8] = [
         ("namespace", |a| a.namespace.push('x')),
         ("manifestSet", |a| a.manifest_set.threshold = 3),
         ("manifestSet", |a| {
@@ -249,6 +294,8 @@ fn trust_gate_accepts_a_matching_deployment_and_names_each_field_that_differs() 
         ("quorumPublicKey", |a| {
             a.quorum_public_key = a.manifest_set.members[0].public_key.clone();
         }),
+        ("--request-key-hash", |a| a.pivot_args.clear()),
+        ("--request-key-hash", |a| a.pivot_args[1] = "00".repeat(32)),
     ];
     for (field, change) in in_manifest {
         let mut deployed = approved.clone();
@@ -291,34 +338,15 @@ fn trust_command_reproduces_devnet_json_from_the_manifest_and_release_json() {
     let config = release_config();
     let devnet = release(&config, Network::Devnet);
     let manifest = devnet_manifest(&devnet);
-    let key = devnet_trust().quorum_public_key;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("trust/devnet.json");
-    devnet
-        .write_trust(
-            &deployment(&devnet, &manifest),
-            "deployment",
-            &ready(),
-            "org",
-            &key,
-            &path,
-        )
-        .unwrap();
+    write_trust(&devnet, &manifest, ready(), live, &path).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), DEVNET_TRUST_JSON);
 
     // The namespace follows the manifest; `release.json` does not name one.
     let mut rotated = manifest.clone();
     rotated["namespace"]["name"] = json!("prod/tvc/other");
-    devnet
-        .write_trust(
-            &deployment(&devnet, &rotated),
-            "deployment",
-            &ready(),
-            "org",
-            &key,
-            &path,
-        )
-        .unwrap();
+    write_trust(&devnet, &rotated, ready(), live, &path).unwrap();
     let written = read_trust(&path, Network::Devnet).unwrap().unwrap();
     let mut expected = devnet_trust();
     expected.namespace = "prod/tvc/other".into();
@@ -332,14 +360,7 @@ fn trust_command_writes_nothing_for_a_manifest_that_fails_the_invariants() {
     let path = dir.path().join("trust.json");
     let key = devnet_trust().quorum_public_key;
     let refused_in = |release: &ReleaseContext<'_>, manifest: &Value, status: (bool, String)| {
-        let result = release.write_trust(
-            &deployment(release, manifest),
-            "deployment",
-            &status,
-            "org",
-            &key,
-            &path,
-        );
+        let result = write_trust(release, manifest, status, live, &path);
         assert!(!path.exists());
         result.unwrap_err().to_string()
     };
@@ -390,16 +411,7 @@ fn trust_command_writes_nothing_for_a_manifest_that_fails_the_invariants() {
     assert!(refused(&mainnet, &single_mainnet).contains("mainnet requires threshold"));
     config.networks.devnet.quorum_threshold = 1;
     let devnet = release(&config, Network::Devnet);
-    devnet
-        .write_trust(
-            &deployment(&devnet, &single),
-            "deployment",
-            &ready(),
-            "org",
-            &key,
-            &path,
-        )
-        .unwrap();
+    write_trust(&devnet, &single, ready(), live, &path).unwrap();
     assert_eq!(
         read_trust(&path, Network::Devnet)
             .unwrap()
@@ -408,4 +420,51 @@ fn trust_command_writes_nothing_for_a_manifest_that_fails_the_invariants() {
             .threshold,
         1
     );
+}
+
+/// The request key comes from the live replica, so nothing is pinned unless that replica runs the
+/// manifest of the deployment the operator named and its key is one.
+#[test]
+fn trust_command_pins_only_a_request_key_the_named_deployment_proved() {
+    let config = release_config();
+    let devnet = release(&config, Network::Devnet);
+    let manifest = devnet_manifest(&devnet);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trust.json");
+    let refused = |request_key: &dyn Fn(&Approved) -> Result<AttestedRequestKey>| {
+        let result = write_trust(&devnet, &manifest, ready(), request_key, &path);
+        assert!(!path.exists());
+        result.unwrap_err().to_string()
+    };
+
+    assert!(refused(&|_| anyhow::bail!("unproven")).contains("unproven"));
+    let other_manifest = |approved: &Approved| {
+        Ok(AttestedRequestKey {
+            manifest_hash: [0; 32],
+            ..live(approved)?
+        })
+    };
+    assert!(refused(&other_manifest).contains("promote the deployment first"));
+    let bad_key = |approved: &Approved| {
+        Ok(AttestedRequestKey {
+            request_public_key: vec![0xff; 1568],
+            ..live(approved)?
+        })
+    };
+    assert!(refused(&bad_key).contains("valid trust pin"));
+}
+
+/// Whatever `wire/trust` holds is what the release tooling and both clients read.
+#[test]
+fn the_committed_pins_are_absent_or_valid_for_release_json() {
+    let config = release_config();
+    let trust_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wire/trust");
+    for network in [Network::Devnet, Network::Mainnet] {
+        let trust = read_trust(&trust_dir.join(format!("{network}.json")), network).unwrap();
+        if let (Network::Devnet, Some(trust)) = (network, trust) {
+            release(&config, network)
+                .check_configured_operators(&trust.manifest_set)
+                .unwrap();
+        }
+    }
 }

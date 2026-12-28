@@ -5,12 +5,14 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use spr_decryption_wire::encoding::encode_lower_hex;
 use xshell::{cmd, Shell};
 
 use crate::config::ReleaseContext;
 use crate::tools::{tvc, tvc_json};
 
 pub(super) const PIVOT_PATH: &str = "/tvc_app";
+pub(super) const REQUEST_KEY_HASH_ARG: &str = "--request-key-hash";
 pub(super) const QOS_INGRESS_PORT: u16 = 3000;
 pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -37,13 +39,14 @@ impl ReleaseContext<'_> {
         image: &str,
         release_id: &str,
         digest: &str,
+        request_key_hash: Option<&str>,
     ) -> Descriptor {
         Descriptor {
             app_id: self.app.app_id.clone(),
             qos_version: self.qos_version().into(),
             pivot_container_image_url: image.into(),
             pivot_path: PIVOT_PATH.into(),
-            pivot_args: expected_pivot_args(self, release_id),
+            pivot_args: expected_pivot_args(self, release_id, request_key_hash),
             expected_pivot_digest: digest.into(),
             dangerous_deploy_debug_mode: false,
             health_check_type: "TVC_HEALTH_CHECK_TYPE_HTTP".into(),
@@ -54,9 +57,14 @@ impl ReleaseContext<'_> {
     }
 }
 
-pub(crate) fn expected_pivot_args(release: &ReleaseContext<'_>, release_id: &str) -> Vec<String> {
+pub(crate) fn expected_pivot_args(
+    release: &ReleaseContext<'_>,
+    release_id: &str,
+    request_key_hash: Option<&str>,
+) -> Vec<String> {
     let port = QOS_INGRESS_PORT.to_string();
-    [
+    let security_domain_id = encode_lower_hex(&release.app.security_domain_id);
+    let mut args = vec![
         "--host",
         "0.0.0.0",
         "--port",
@@ -64,12 +72,14 @@ pub(crate) fn expected_pivot_args(release: &ReleaseContext<'_>, release_id: &str
         "--network",
         release.network.as_str(),
         "--security-domain-id",
-        &spr_decryption_wire::encoding::encode_lower_hex(&release.app.security_domain_id),
+        &security_domain_id,
         "--release-id",
         release_id,
-    ]
-    .map(str::to_owned)
-    .into()
+    ];
+    if let Some(hash) = request_key_hash {
+        args.extend([REQUEST_KEY_HASH_ARG, hash]);
+    }
+    args.into_iter().map(str::to_owned).collect()
 }
 
 pub(crate) fn check_candidate_nonce(candidate_nonce: u32, live_nonce: Option<u32>) -> Result<()> {

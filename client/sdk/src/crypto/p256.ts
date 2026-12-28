@@ -1,6 +1,7 @@
 import { p256 } from "@noble/curves/p256";
 import { sha256 } from "@noble/hashes/sha2";
 import {
+  QOS_P256_PUBLIC_LEN,
   RAW_P256_SIGNATURE_LEN,
   SEC1_COMPRESSED_LEN,
   SEC1_UNCOMPRESSED_LEN,
@@ -20,6 +21,22 @@ export function parseUncompressedSec1(bytes: Uint8Array): Uint8Array {
     throw new DecryptionServiceError("InvalidPublicKey");
   }
   return bytes;
+}
+
+type QosP256Public = {
+  readonly encryption: Uint8Array;
+  readonly signing: Uint8Array;
+};
+
+/** Splits a 130-byte QOS public key into its encryption and signing points. */
+export function parseQosP256Public(bytes: Uint8Array): QosP256Public {
+  if (bytes.length !== QOS_P256_PUBLIC_LEN) {
+    throw new DecryptionServiceError("InvalidPublicKey");
+  }
+  return {
+    encryption: parseUncompressedSec1(bytes.subarray(0, SEC1_UNCOMPRESSED_LEN)),
+    signing: parseUncompressedSec1(bytes.subarray(SEC1_UNCOMPRESSED_LEN)),
+  };
 }
 
 function parseRawLowS(signature: Uint8Array) {

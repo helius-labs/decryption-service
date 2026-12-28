@@ -34,17 +34,14 @@ describe("network trust", () => {
     ["a missing field", (t) => { delete t.namespace; }],
     ["an unknown network", (t) => { t.network = "testnet"; }],
     ["an uppercase Quorum key", (t) => { t.quorumPublicKey = String(t.quorumPublicKey).toUpperCase(); }],
+    ["an uppercase request key", (t) => { t.requestPublicKey = String(t.requestPublicKey).toUpperCase(); }],
+    ["no request key", (t) => { delete t.requestPublicKey; }],
     ["a namespace longer than 128 bytes", (t) => { t.namespace = "n".repeat(129); }],
     ["a fractional threshold", (t) => { (t.manifestSet as { threshold: number }).threshold = 1.5; }],
   ])("rejects %s", (_name, change) => {
     const trust = structuredClone(fixture.valid) as unknown as Record<string, unknown>;
     change(trust);
     expect(() => validateNetworkTrust(trust)).toThrow(expect.objectContaining({ code: "TrustInvalid" }));
-  });
-
-  it("pins a valid devnet trust and fails closed on mainnet, which has none yet", () => {
-    expect(trustFor("devnet")).toMatchObject({ network: "devnet", manifestSet: { threshold: 2 } });
-    expect(() => trustFor("mainnet")).toThrow(expect.objectContaining({ code: "TrustNotPinned" }));
   });
 
   it("refuses a trust that still carries the Quorum key ID or epoch", () => {
@@ -55,12 +52,17 @@ describe("network trust", () => {
     }
   });
 
-  it("exports the pinned trust", () => {
-    const devnet = JSON.parse(
-      readFileSync(new URL("../../../../wire/trust/devnet.json", import.meta.url), "utf8"),
-    ) as NetworkTrust;
-    expect(pinnedTrust("devnet")).toEqual(devnet);
-    expect(() => pinnedTrust("mainnet")).toThrow(expect.objectContaining({ code: "TrustNotPinned" }));
+  it("returns each network's pin from `wire/trust`, and fails closed on a network without one", () => {
+    for (const network of ["devnet", "mainnet"] as const) {
+      const pin = JSON.parse(
+        readFileSync(new URL(`../../../../wire/trust/${network}.json`, import.meta.url), "utf8"),
+      ) as NetworkTrust | null;
+      if (pin === null) {
+        expect(() => pinnedTrust(network)).toThrow(expect.objectContaining({ code: "TrustNotPinned" }));
+      } else {
+        expect(pinnedTrust(network)).toEqual(pin);
+      }
+    }
   });
 
   it("uses a supplied trust only for its own network and only when valid", () => {

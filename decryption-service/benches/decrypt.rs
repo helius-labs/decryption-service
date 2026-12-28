@@ -12,7 +12,7 @@ fn decrypt(c: &mut Criterion) {
     c.bench_function("open one indexer page of transfer ciphertexts", |b| {
         b.iter(|| black_box(page.open()))
     });
-    c.bench_function("decrypt one max-size quorum envelope", |b| {
+    c.bench_function("decrypt one max-size request frame", |b| {
         b.iter(|| black_box(envelope.open()))
     });
 }

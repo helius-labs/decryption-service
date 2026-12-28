@@ -21,6 +21,7 @@ use qos_nsm::NsmProvider;
 use qos_p256::P256Pair;
 use sha2::{Digest, Sha256, Sha384};
 use spr_decryption_wire::encoding::encode_lower_hex;
+use spr_decryption_wire::frame::FrameSecretKey;
 use spr_decryption_wire::protocol::Network;
 use spr_decryption_wire::trust::{ManifestSet as PinnedSet, ManifestSetMember};
 
@@ -96,7 +97,12 @@ pub(crate) fn approved(manifest: &ManifestV2, signers: &[&Operator]) -> Vec<u8> 
     .unwrap()
 }
 
-/// A trust that pins exactly what `manifest` declares.
+/// The request key every trust in these tests pins.
+pub(crate) fn request_key() -> FrameSecretKey {
+    FrameSecretKey::from_seed(&[6; 64])
+}
+
+/// A trust that pins exactly what `manifest` declares, and [`request_key`].
 pub(crate) fn trust_pinning(manifest: &ManifestV2) -> NetworkTrust {
     let trust = NetworkTrust {
         network: Network::Devnet,
@@ -114,6 +120,7 @@ pub(crate) fn trust_pinning(manifest: &ManifestV2) -> NetworkTrust {
                 .collect(),
         },
         quorum_public_key: manifest.namespace.quorum_key.clone(),
+        request_public_key: request_key().public_key().to_bytes(),
     };
     trust.validate().unwrap();
     trust
@@ -225,7 +232,13 @@ impl Replica {
 
     /// Under the mock root.
     fn verify(&self, boot: &BootProof, now_ms: u64) -> Result<VerifiedBoot, TvcError> {
-        verify_boot_proof(MOCK_ROOT_CERT_DER, &self.key, boot, &self.trust, now_ms)
+        verify_boot_proof(
+            MOCK_ROOT_CERT_DER,
+            &self.key,
+            boot,
+            (&self.trust).into(),
+            now_ms,
+        )
     }
 }
 
@@ -290,7 +303,7 @@ fn an_attestation_under_the_trusted_root_is_accepted_and_each_binding_is_enforce
         MOCK_ROOT_CERT_DER,
         &other_key,
         &for_other,
-        &replica.trust,
+        (&replica.trust).into(),
         ATTESTED_MS,
     )
     .expect("the same proof verifies for the key it attests");
@@ -367,7 +380,7 @@ fn the_production_root_refuses_a_document_chained_to_another_root() {
             &aws_root_der().unwrap(),
             &replica.key,
             &boot,
-            &replica.trust,
+            (&replica.trust).into(),
             ATTESTED_MS,
         ),
         "the AWS root",
@@ -415,7 +428,7 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
     };
     let manifest = &envelope.manifest;
     let trust = trust_pinning(manifest);
-    let approved = approved_manifest(MANIFEST_ENVELOPE, &trust).unwrap();
+    let approved = approved_manifest(MANIFEST_ENVELOPE, (&trust).into()).unwrap();
     assert_eq!(approved.hash, canonical_json_hash(manifest));
     let enclave = &manifest.enclave;
     assert_eq!(
@@ -426,7 +439,7 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
     let mut foreign = trust.clone();
     foreign.manifest_set.members[0].alias = "someone-else".into();
     refused(
-        approved_manifest(MANIFEST_ENVELOPE, &foreign).map(|_| ()),
+        approved_manifest(MANIFEST_ENVELOPE, (&foreign).into()).map(|_| ()),
         "another alias",
     );
 
@@ -436,17 +449,20 @@ fn the_pinned_manifest_set_approves_the_boot_manifest() {
     let mut renamed = trust.clone();
     renamed.namespace = "other-namespace".into();
     refused(
-        approved_manifest(&serde_json::to_vec(&parsed).unwrap(), &renamed).map(|_| ()),
+        approved_manifest(&serde_json::to_vec(&parsed).unwrap(), (&renamed).into()).map(|_| ()),
         "a changed manifest",
     );
 
     parsed["manifest"]["namespace"]["name"] = serde_json::json!(manifest.namespace.name.clone());
     parsed["manifestSetApprovals"] = serde_json::json!([]);
     refused(
-        approved_manifest(&serde_json::to_vec(&parsed).unwrap(), &trust).map(|_| ()),
+        approved_manifest(&serde_json::to_vec(&parsed).unwrap(), (&trust).into()).map(|_| ()),
         "no approvals",
     );
-    refused(approved_manifest(b"{}", &trust).map(|_| ()), "no manifest");
+    refused(
+        approved_manifest(b"{}", (&trust).into()).map(|_| ()),
+        "no manifest",
+    );
 }
 
 /// Each envelope here carries valid approvals from the whole pinned set over the manifest as
@@ -457,7 +473,7 @@ fn an_approved_manifest_is_still_refused_for_each_production_rule() {
     let set = [&first, &second];
     let manifest = manifest_under(2, &set);
     let trust = trust_pinning(&manifest);
-    approved_manifest(&approved(&manifest, &set), &trust).unwrap();
+    approved_manifest(&approved(&manifest, &set), (&trust).into()).unwrap();
 
     let cases: [(&str, Edit<ManifestV2>); 4] = [
         ("debug mode", |manifest| manifest.pivot.debug_mode = true),
@@ -482,14 +498,17 @@ fn an_approved_manifest_is_still_refused_for_each_production_rule() {
             .unwrap()
             .check_approvals()
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
-        refused(approved_manifest(&envelope, &trust).map(|_| ()), name);
+        refused(
+            approved_manifest(&envelope, (&trust).into()).map(|_| ()),
+            name,
+        );
     }
 
     // The image is not pinned: an approved manifest for another one is accepted, and its own
     // PCRs are what the attestation must then carry.
     let mut rebuilt = manifest.clone();
     rebuilt.enclave.pcr2[0] ^= 1;
-    let accepted = approved_manifest(&approved(&rebuilt, &set), &trust).unwrap();
+    let accepted = approved_manifest(&approved(&rebuilt, &set), (&trust).into()).unwrap();
     assert_eq!(accepted.pcrs[2], rebuilt.enclave.pcr2);
     assert_eq!(accepted.hash, canonical_json_hash(&rebuilt));
 }
@@ -499,7 +518,7 @@ fn a_manifest_needs_a_threshold_of_approvals_from_the_pinned_set() {
     let (first, second, outsider) = (operator(1), operator(2), operator(3));
     let manifest = manifest_under(2, &[&first, &second]);
     let trust = trust_pinning(&manifest);
-    let check = |envelope: &[u8]| approved_manifest(envelope, &trust).map(|_| ());
+    let check = |envelope: &[u8]| approved_manifest(envelope, (&trust).into()).map(|_| ());
     check(&approved(&manifest, &[&first, &second])).unwrap();
 
     refused(
@@ -582,7 +601,10 @@ fn an_approved_envelope_is_refused_unless_it_is_strict_v2_json() {
     let parsed = VersionedManifestEnvelope::try_from_slice_compat(&v1).unwrap();
     assert!(matches!(parsed, VersionedManifestEnvelope::V1(_)));
     parsed.check_approvals().unwrap();
-    refused(approved_manifest(&v1, &trust).map(|_| ()), "a v1 envelope");
+    refused(
+        approved_manifest(&v1, (&trust).into()).map(|_| ()),
+        "a v1 envelope",
+    );
 
     // The share-set approvals are not checked, so one may carry any alias.
     let v2 = serde_json::to_vec(&ManifestEnvelopeV2 {
@@ -597,11 +619,11 @@ fn an_approved_envelope_is_refused_unless_it_is_strict_v2_json() {
         }],
     })
     .unwrap();
-    approved_manifest(&v2, &trust).unwrap();
+    approved_manifest(&v2, (&trust).into()).unwrap();
 
     let duplicate = [br#"{"shareSetApprovals":[],"#, &v2[1..]].concat();
     refused(
-        approved_manifest(&duplicate, &trust).map(|_| ()),
+        approved_manifest(&duplicate, (&trust).into()).map(|_| ()),
         "a duplicate key",
     );
 
@@ -612,7 +634,7 @@ fn an_approved_envelope_is_refused_unless_it_is_strict_v2_json() {
         .unwrap();
     invalid_utf8[alias + 1] = 0xff;
     refused(
-        approved_manifest(&invalid_utf8, &trust).map(|_| ()),
+        approved_manifest(&invalid_utf8, (&trust).into()).map(|_| ()),
         "invalid UTF-8",
     );
 }

@@ -1,13 +1,14 @@
-// Covers INV-30 (RPC genesis preflight validation before credential loading).
+// Covers INV-30 (network, credential, and trust checks before any request).
 
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { setup } from "../setup.js";
 
-const MAINNET = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
-const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
-const OTHER = "11111111111111111111111111111111";
+const OWNER = "11111111111111111111111111111111";
 
 function setEnv(t: TestContext, values: Record<string, string | undefined>): void {
   for (const [name, value] of Object.entries(values)) {
@@ -28,31 +29,46 @@ test("the demonstration refuses mainnet before contacting any service", async (t
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-const cases = [
-  { name: "rejects mainnet genesis on hosted devnet", genesis: MAINNET, error: /requires a Solana devnet RPC/ },
-  { name: "rejects unexpected genesis on hosted devnet", genesis: OTHER, error: /requires a Solana devnet RPC/ },
-  { name: "accepts hosted devnet genesis before loading Turnkey credentials", genesis: DEVNET, error: /set TURNKEY_ORGANIZATION_ID/ },
-];
+const credentials = {
+  SPR_NETWORK: "devnet",
+  TURNKEY_ORGANIZATION_ID: "organization",
+  TURNKEY_API_PUBLIC_KEY: "public",
+  TURNKEY_API_PRIVATE_KEY: "private",
+  TURNKEY_SOLANA_ADDRESS: OWNER,
+  DECRYPTION_SERVICE_URL: "https://gate.example/",
+  DECRYPTION_SERVICE_API_KEY: undefined,
+  API_KEY: "key",
+};
 
-for (const { name, genesis, error } of cases) {
-  test(name, async (t) => {
-    const rpc = "https://rpc.example/";
-    setEnv(t, {
-      SPR_NETWORK: "devnet",
-      EXAMPLE_ACCEPT_PUBLIC_RECIPIENT: "1",
-      ZOLANA_ENDPOINT: rpc,
-      ZOLANA_INDEXER_URL: "https://indexer.example/",
-      ZOLANA_PROVER_URL: "https://prover.example/",
-      TURNKEY_ORGANIZATION_ID: undefined,
-    });
-    const fetch = t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      assert.equal(String(input), rpc);
-      const body = JSON.parse(String(init?.body)) as { method: string; id: unknown };
-      assert.equal(body.method, "getGenesisHash");
-      return Response.json({ jsonrpc: "2.0", id: body.id, result: genesis });
-    });
+test("setup names each missing credential before contacting any service", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", () => assert.fail("unexpected network request"));
+  for (const name of [
+    "TURNKEY_ORGANIZATION_ID",
+    "TURNKEY_API_PUBLIC_KEY",
+    "TURNKEY_API_PRIVATE_KEY",
+    "TURNKEY_SOLANA_ADDRESS",
+    "DECRYPTION_SERVICE_URL",
+    "API_KEY",
+  ]) {
+    setEnv(t, { ...credentials, [name]: undefined });
+    await assert.rejects(setup(), new RegExp(`set ${name}$`));
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
 
-    await assert.rejects(setup(), error);
-    assert.equal(fetch.mock.callCount(), 1);
-  });
-}
+test("setup takes the deployment's trust from a file and checks it before contacting any service", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", () => assert.fail("unexpected network request"));
+  const directory = await mkdtemp(join(tmpdir(), "turnkey-example-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const path = join(directory, "trust.json");
+  const { valid } = JSON.parse(
+    await readFile(new URL("../../../wire/fixtures/trust.json", import.meta.url), "utf8"),
+  ) as { valid: Record<string, unknown> };
+  setEnv(t, { ...credentials, DECRYPTION_SERVICE_TRUST: path });
+
+  await writeFile(path, JSON.stringify({ ...valid, network: "devnet" }));
+  assert.equal((await setup()).owner.address, OWNER);
+  await writeFile(path, JSON.stringify({ ...valid, network: "devnet", requestPublicKey: "" }));
+  await assert.rejects(setup(), { code: "TrustInvalid" });
+  assert.equal(fetch.mock.callCount(), 0);
+});

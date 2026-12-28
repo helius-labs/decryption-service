@@ -23,33 +23,51 @@ fn code(error: ClientError) -> ErrorCode {
 
 #[test]
 fn the_compiled_in_trust_is_valid_or_absent() {
-    let devnet = pinned_trust(Network::Devnet).expect("the devnet trust file validates");
-    assert_eq!(devnet.network, Network::Devnet);
-    assert_eq!(
-        devnet,
-        parse_strict_json::<NetworkTrust>(DEVNET_TRUST_JSON).unwrap()
-    );
+    // A file is `null` until its network is pinned, and again from a change of the enclave's
+    // keys to the next `cargo xtask trust`.
+    for (network, json) in [
+        (Network::Devnet, DEVNET_TRUST_JSON),
+        (Network::Mainnet, MAINNET_TRUST_JSON),
+    ] {
+        match parse_strict_json::<Option<NetworkTrust>>(json).unwrap() {
+            Some(trust) => assert_eq!(pinned_trust(network).unwrap(), trust),
+            None => assert_eq!(
+                code(pinned_trust(network).unwrap_err()),
+                ErrorCode::TrustNotPinned
+            ),
+        }
+    }
 
-    // A network whose file is `null` has no trust yet. Mainnet's is, until it is pinned.
+    let devnet = trust_pinning(&manifest_under(2, &[&operator(1), &operator(2)]));
+    let devnet_json = serde_json::to_string(&devnet).unwrap();
+    assert_eq!(
+        parse_pinned_trust(&devnet_json, Network::Devnet).unwrap(),
+        devnet
+    );
     assert_eq!(
         code(parse_pinned_trust("null", Network::Devnet).unwrap_err()),
         ErrorCode::TrustNotPinned
     );
-    assert_eq!(MAINNET_TRUST_JSON.trim(), "null");
-    assert_eq!(
-        code(pinned_trust(Network::Mainnet).unwrap_err()),
-        ErrorCode::TrustNotPinned
-    );
 
     assert_eq!(
-        code(parse_pinned_trust(DEVNET_TRUST_JSON, Network::Mainnet).unwrap_err()),
+        code(parse_pinned_trust(&devnet_json, Network::Mainnet).unwrap_err()),
         ErrorCode::NetworkMismatch
     );
-    let no_threshold = DEVNET_TRUST_JSON.replace(r#""threshold": 2"#, r#""threshold": 0"#);
-    assert_ne!(no_threshold, DEVNET_TRUST_JSON);
+    let no_threshold = devnet_json.replace(r#""threshold":2"#, r#""threshold":0"#);
+    assert_ne!(no_threshold, devnet_json);
     assert_eq!(
         code(parse_pinned_trust(&no_threshold, Network::Devnet).unwrap_err()),
         ErrorCode::TrustInvalid
+    );
+    // A pin from before the request key was part of it is refused, not used without one.
+    let mut without_request_key = serde_json::to_value(&devnet).unwrap();
+    without_request_key
+        .as_object_mut()
+        .unwrap()
+        .remove("requestPublicKey");
+    assert_eq!(
+        code(parse_pinned_trust(&without_request_key.to_string(), Network::Devnet).unwrap_err()),
+        ErrorCode::InvalidCanonicalJson
     );
     let mut invalid = devnet;
     invalid.manifest_set.threshold = 0;

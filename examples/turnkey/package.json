@@ -4,14 +4,13 @@
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
-  "description": "Turnkey-signed receive and claim with the attested decryption service",
+  "description": "Turnkey-approved UTXO decryption with the attested decryption service",
   "scripts": {
     "example": "tsx index.ts",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
-    "@heliuslabs/spr": "0.9.0-alpha",
     "@solana/kit": "^8.3.0",
     "@turnkey/sdk-server": "^8.3.0",
     "dotenv": "^17.0.0",

@@ -1,35 +1,14 @@
 import "dotenv/config";
 
+import { readFile } from "node:fs/promises";
+
 import {
-  assertIsFullySignedTransaction,
-  assertIsTransactionWithinSizeLimit,
-  createSignableMessage,
-  getAddressEncoder,
-  getSignatureFromTransaction,
-  sendTransactionWithoutConfirmingFactory,
-  signTransactionWithSigners,
-  type Signature,
-  type Transaction,
-  type TransactionPartialSigner,
-} from "@solana/kit";
-import {
-  LocalKeys,
-  NullifierKey,
-  createSprClient,
-  initializePoseidon,
-  type Bytes32,
-  type SprClientConfig,
-  type WalletKeys,
-} from "@heliuslabs/spr";
-import { NullifierKeyProofAuthority, SignedTeePolicy } from "@heliuslabs/spr/client";
-import { ed25519DerivationMessage } from "@heliuslabs/spr/keypair";
-import type { AssetBalance } from "@heliuslabs/spr/transaction";
-import { createDecryptionService, type DecryptionServiceKeys, type Network } from "@heliuslabs/spr-decryption-service";
+  createDecryptionService,
+  type DecryptionService,
+  type NetworkTrust,
+} from "@heliuslabs/spr-decryption-service";
 
 import { turnkeyClient, turnkeySigner, type OwnerSigner } from "./turnkey.js";
-
-type Client = Awaited<ReturnType<typeof createSprClient>>;
-type ConfirmedTransaction = { readonly signature: Signature; readonly slot: bigint };
 
 function env(name: string): string {
   const value = process.env[name]?.trim();
@@ -37,102 +16,20 @@ function env(name: string): string {
   return value;
 }
 
-const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
-
-function heliusUrl(network: Network, path: string): string {
-  const url = new URL(path, `https://${network}.helius-rpc.com`);
-  url.searchParams.set("api-key", env("API_KEY"));
-  return url.toString();
-}
-
-function clientConfig(network: Network): SprClientConfig {
-  return {
-    solanaRpcUrl: process.env["ZOLANA_ENDPOINT"]?.trim() || heliusUrl(network, "/"),
-    indexerUrl: process.env["ZOLANA_INDEXER_URL"]?.trim() || heliusUrl(network, "/v1/spr"),
-    proverUrl: process.env["ZOLANA_PROVER_URL"]?.trim() || heliusUrl(network, "/v1/spr"),
-    proverTee: SignedTeePolicy.forNetwork(network),
-    proofDataSource: "client",
-  };
-}
-
-export async function setup() {
+export async function setup(): Promise<{ service: DecryptionService; owner: OwnerSigner }> {
   const network = process.env["SPR_NETWORK"]?.trim() || "devnet";
   if (network !== "devnet") throw new Error("the example is limited to devnet");
-  if (process.env["EXAMPLE_ACCEPT_PUBLIC_RECIPIENT"] !== "1") {
-    throw new Error("this flow publishes the recipient's Solana owner tag. Set EXAMPLE_ACCEPT_PUBLIC_RECIPIENT=1 to proceed");
-  }
-  const config = clientConfig(network);
-  await initializePoseidon();
-  const zolana = await createSprClient(config);
-  const genesis = await zolana.solanaRpc.getGenesisHash().send();
-  if (genesis !== DEVNET_GENESIS) {
-    throw new Error("the example requires a Solana devnet RPC");
-  }
 
-  const signer = turnkeySigner(
+  const owner = turnkeySigner(
     turnkeyClient(env("TURNKEY_ORGANIZATION_ID"), env("TURNKEY_API_PUBLIC_KEY"), env("TURNKEY_API_PRIVATE_KEY")),
     env("TURNKEY_SOLANA_ADDRESS"),
   );
+  const trustPath = process.env["DECRYPTION_SERVICE_TRUST"]?.trim();
   const service = createDecryptionService({
     network,
     endpoint: new URL(env("DECRYPTION_SERVICE_URL")),
     apiKey: process.env["DECRYPTION_SERVICE_API_KEY"]?.trim() || env("API_KEY"),
+    ...(trustPath ? { trust: JSON.parse(await readFile(trustPath, "utf8")) as NetworkTrust } : {}),
   });
-  return { zolana, sender: signer, recipient: signer, service };
-}
-
-/** Spends UTXOs `keys` opened. The prover is the SPR client's; the secret comes from the decrypt. */
-export async function serviceSpendKeys(
-  keys: DecryptionServiceKeys,
-  proofService: Client["proofService"],
-): Promise<WalletKeys & { destroy(): void }> {
-  const secret = await keys.nullifierSecret();
-  const nullifier = NullifierKey.fromSecret(secret);
-  secret.fill(0);
-  const authority = new NullifierKeyProofAuthority(nullifier, proofService);
-  nullifier.destroy();
-  return {
-    address: () => keys.address(),
-    viewingPublicKeys: () => keys.viewingPublicKeys(),
-    decrypt: (requests, context) => keys.decrypt(requests, context),
-    derive: (requests, context) => keys.derive(requests, context),
-    transactionKeys: (requests, context) => keys.transactionKeys(requests, context),
-    prove: (inputs, context) => authority.prove(inputs, context),
-    proveMerge: (inputs, context) => authority.proveMerge(inputs, context),
-    destroy: () => authority.destroy(),
-  };
-}
-
-/** Derive wallet-local privacy keys from a Turnkey or local signer. */
-export async function localWalletKeys(owner: OwnerSigner, proofService: Client["proofService"]) {
-  const publicKey = new Uint8Array(getAddressEncoder().encode(owner.address)) as Bytes32;
-  const [signatures] = await owner.signMessages([createSignableMessage(ed25519DerivationMessage(publicKey))]);
-  const derivationSeed = signatures?.[owner.address];
-  if (!derivationSeed) throw new Error("the owner did not sign the derivation message");
-  try {
-    return LocalKeys.fromDerivationSeed({ solanaPublicKey: owner.address, derivationSeed }, proofService);
-  } finally {
-    derivationSeed.fill(0);
-  }
-}
-
-export function expectBalance(stage: string, balance: AssetBalance, amount: bigint, utxos: number): void {
-  if (balance.amount !== amount || balance.utxos.length !== utxos) {
-    throw new Error(`${stage}: expected ${amount} in ${utxos} UTXOs, got ${balance.amount} in ${balance.utxos.length}`);
-  }
-}
-
-export function sendAndConfirmFactory(
-  client: Client,
-  ...signers: TransactionPartialSigner[]
-): (transaction: Transaction) => Promise<ConfirmedTransaction> {
-  const send = sendTransactionWithoutConfirmingFactory({ rpc: client.solanaRpc });
-  return async (transaction) => {
-    const signed = await signTransactionWithSigners(signers, transaction);
-    assertIsFullySignedTransaction(signed);
-    assertIsTransactionWithinSizeLimit(signed);
-    await send(signed, { commitment: client.commitment });
-    const signature = getSignatureFromTransaction(signed);
-    return { signature, slot: await client.confirmTransaction(signature) };
-  };
+  return { service, owner };
 }

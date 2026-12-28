@@ -98,7 +98,7 @@ pub(crate) struct DevnetArgs {
     /// the first `quorumThreshold` operators of release.json).
     #[arg(long = "operator-id")]
     pub(crate) operator_ids: Vec<String>,
-    /// Devnet HTTPS origin for the synthetic PublicKeys + Decrypt check (defaults to
+    /// Devnet HTTPS origin for the synthetic EncryptionKeys + Decrypt + Export check (defaults to
     /// `SPR_E2E_ENDPOINT`; needs `HELIUS_API_KEY`).
     #[arg(long)]
     pub(crate) endpoint: Option<String>,

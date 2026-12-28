@@ -1,6 +1,7 @@
 import { qosJsonHash } from "../../src/attestation/manifest.js";
 import { encodeLowerHex } from "../../src/wire/encoding.js";
 import type { NetworkTrust } from "../../src/wire/trust.js";
+import { frameKeyPair } from "./frame.js";
 import { qosPublic, secret, signP256Message } from "./p256.js";
 
 /** A manifest-set member whose signing key the test holds. */
@@ -36,7 +37,7 @@ export function envelopeB64(manifest: unknown, manifestSetApprovals: readonly un
 /** A two-of-two devnet deployment whose operators the test holds: its trust and the manifest they approve. */
 export function deployment(name: string) {
   const operators = [operator(`${name}-op1`), operator(`${name}-op2`)] as const;
-  const quorumEncryptionSecret = secret(`${name}-quorum-enc`);
+  const requestKey = frameKeyPair(`${name}-request`);
   const trust: NetworkTrust = {
     network: "devnet",
     namespace: `${name}-ns`,
@@ -44,7 +45,8 @@ export function deployment(name: string) {
       threshold: 2,
       members: operators.map(({ alias, pubKey }) => ({ alias, publicKey: pubKey })),
     },
-    quorumPublicKey: qosPublic(quorumEncryptionSecret, secret(`${name}-quorum-sign`)),
+    quorumPublicKey: qosPublic(secret(`${name}-quorum-enc`), secret(`${name}-quorum-sign`)),
+    requestPublicKey: encodeLowerHex(requestKey.publicKey),
   };
   const manifest = () => ({
     version: "v2",
@@ -64,5 +66,5 @@ export function deployment(name: string) {
       env: {} as Record<string, string>,
     },
   });
-  return { operators, trust, manifest, quorumEncryptionSecret };
+  return { operators, trust, manifest, requestSecretKey: requestKey.secretKey };
 }
