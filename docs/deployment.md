@@ -33,7 +33,7 @@ See [Release tracks](spec.md#release-tracks) for which changes need an SDK relea
 
 ## Single reproducible enclave artifact
 
-- **Network-agnostic binary.** `--network devnet|mainnet` is a measured `ManifestV2` launch argument (`pivot.args`) alongside `--security-domain-id` and `--release-id`. Every commit on `main` builds one `linux/amd64` static musl OCI image (`@sha256:...`) and one `/tvc_app` SHA-256; the exact binary verified live on devnet is promoted to mainnet.
+- **Network-agnostic binary.** `--network devnet|mainnet` is a measured `ManifestV2` launch argument (`pivot.args`) alongside `--security-domain-id` and `--release-id`, followed by `--request-key-hash` once the network is pinned. Every commit on `main` builds one `linux/amd64` static musl OCI image (`@sha256:...`) and one `/tvc_app` SHA-256; the exact binary verified live on devnet is promoted to mainnet.
 - **Deterministic build.** `decryption-service/Dockerfile` pins base-image digests, Rust toolchain, `--locked`, `SOURCE_DATE_EPOCH`, and `--remap-path-prefix` so local rebuilds (`--reproduce`) produce the identical `/tvc_app` SHA-256.
 - **Zero-cache SLSA provenance.** `.github/workflows/publish-enclave-image.yml` builds without GitHub build cache or embedded OCI attestations (required by Turnkey's puller), pushes to `ghcr.io/helius-labs/decryption-service:<12-char-sha>@sha256:<digest>`, and publishes a GitHub SLSA v1 provenance attestation (`actions/attest`) bound to `refs/heads/main` and the 40-hex commit SHA.
 
@@ -53,12 +53,12 @@ See [Release tracks](spec.md#release-tracks) for which changes need an SDK relea
 
 - `app_id` and `qos_version` match `decryption-service/deploy/release.json`, and `organization_id` is the operator's Turnkey organization,
 - `debug_mode == false`, `delete == false`, and `manifest.pivot.env.is_empty()`,
-- `manifest.pivot.args` matches the declarative launch args verbatim,
+- `manifest.pivot.args` matches the declarative launch args verbatim, except that `--request-key-hash` is optional,
 - the image is a `@sha256:` reference in the configured repository,
 - `manifest.namespace.quorum_key` equals the Quorum public key in the network's `.app.json`,
 - on mainnet, `manifest.manifest_set.threshold >= 2` and `manifest.share_set.threshold >= 2`.
 
-`stage` and `review` also require the image tag to name the reviewed commit and `manifest.pivot.hash` to equal the `/tvc_app` SHA-256 measured from the published image (SLSA-verified on mainnet, optionally rebuilt with `--reproduce`). `review` requires `manifest.namespace.nonce >= current_live_nonce`. `promote` also requires the manifest's namespace, `manifestSet`, and Quorum key to equal the network's `NetworkTrust`, so a deployment that shipped clients would refuse never goes live; `stage` and `review` only warn, because a rotation must stage the new deployment before `trust` can pin it. After cutover they verify the live enclave against `NetworkTrust` and require its manifest hash to be the target's. Both checks are skipped with a note while the network has no trust file.
+`stage` and `review` also require the image tag to name the reviewed commit and `manifest.pivot.hash` to equal the `/tvc_app` SHA-256 measured from the published image (SLSA-verified on mainnet, optionally rebuilt with `--reproduce`). `review` requires `manifest.namespace.nonce >= current_live_nonce`. `promote` also requires the manifest's namespace, `manifestSet`, and Quorum key to equal the network's `NetworkTrust`, and `--request-key-hash` to be the hash of its request key, so a deployment that shipped clients would refuse never goes live; `stage` and `review` only warn, because a rotation must stage the new deployment before `trust` can pin it. After cutover they verify the live enclave against `NetworkTrust` and require its manifest hash to be the target's. Both checks are skipped with a note while the network has no trust file.
 
 A push to `main` that changes the enclave deploys it to devnet from CI; mainnet upgrades are always run by operators. Neither devnet nor mainnet upgrades open PRs or commit release files. The commands are in [xtask/README.md](../xtask/README.md).
 

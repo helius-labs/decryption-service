@@ -163,11 +163,16 @@ fn operations_open_one_utxo() {
         .expect("other owner");
     assert_ne!(wrong, vec![plaintext.clone()]);
 
-    let seed = client.export_user_seed(&owner).expect("export");
+    let seeds = client.export_user_seeds(&owner).expect("export");
+    let [seed] = seeds.as_slice() else {
+        panic!("one seed version, got {seeds:?}");
+    };
     let own_key = seed.utxo_key(&utxo.tag, &utxo.salt);
     assert_eq!(own_key.decrypt(&utxo.ciphertext, &utxo.salt, 0), plaintext);
     assert_eq!(
-        *seed.nullifier_secret(),
-        keys.nullifier_secret().expect("nullifier secret")
+        [seed.nullifier_secret()],
+        keys.nullifier_secrets()
+            .expect("nullifier secrets")
+            .as_slice()
     );
 }

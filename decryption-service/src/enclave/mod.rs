@@ -19,6 +19,7 @@ use qos_core::{EPHEMERAL_KEY_FILE, MANIFEST_FILE, QUORUM_FILE};
 use qos_nsm::{Nsm, NsmProvider};
 use qos_p256::P256Pair;
 use serde_json::value::RawValue;
+use spr_decryption_wire::crypto::request_key_hash;
 use spr_decryption_wire::frame::FrameSecretKey;
 
 use crate::enclave::attestation::build_boot_proof;
@@ -130,10 +131,19 @@ impl Service {
 
         let service_seed = keys::service_seed(&quorum);
         let request_key = keys::request_key(&service_seed);
+        let request_public_key = request_key.public_key();
+        if release
+            .request_key_hash
+            .is_some_and(|hash| hash != request_key_hash(&request_public_key.to_bytes()))
+        {
+            return Err(io::Error::other(
+                "the request key does not match --request-key-hash",
+            ));
+        }
         let request_key_answer = request_key_answer(
             &ephemeral,
             boot_proof.attestation_timestamp_ms,
-            &request_key.public_key(),
+            &request_public_key,
             &boot_proof.json,
         )
         .map_err(|_| io::Error::other("failed to sign the request key"))?;

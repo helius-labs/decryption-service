@@ -1,8 +1,7 @@
 import {
-  address as solanaAddress,
+  assertIsAddress,
   createSignableMessage,
   getAddressEncoder,
-  type Address,
   type MessagePartialSigner,
 } from "@solana/kit";
 
@@ -35,8 +34,8 @@ const OPERATION_KINDS = {
 } as const;
 const RESULT_KEYS = {
   EncryptionKeys: ["type", "salt", "keys"],
-  Decrypt: ["type", "nullifier_secret", "plaintexts"],
-  Export: ["type", "user_seed"],
+  Decrypt: ["type", "nullifier_secrets", "plaintexts"],
+  Export: ["type", "user_seeds"],
 } as const;
 
 const addressEncoder = getAddressEncoder();
@@ -68,24 +67,19 @@ export async function signOffchainMessage(
   return encodeEd25519Signature(signature);
 }
 
-/** Validates structural grant identity (`grantee`, distinct `owner`, valid Solana address). */
-export function validateGrantIdentity(grant: ViewGrant, signerAddress: string): Address {
-  if (grant.grantee !== signerAddress || grant.owner === grant.grantee) {
-    throw new DecryptionServiceError("InvalidSignature");
-  }
-  return solanaAddress(grant.owner);
-}
-
 const VIEW_GRANT_KEYS = ["owner", "grantee", "network", "not_before_ms", "expiry_ms", "signature"] as const;
 
-/** Validates a caller-supplied grant before fetching keys or signing a `Decrypt`. */
+/** Validates a caller-supplied grant before signing a `Decrypt`. */
 export function validateGrant(
   grant: ViewGrant,
   signerAddress: string,
   trust: NetworkTrust,
 ): void {
   assertExactObjectKeys(grant, VIEW_GRANT_KEYS, "InvalidCanonicalJson");
-  validateGrantIdentity(grant, signerAddress);
+  if (grant.grantee !== signerAddress || grant.owner === grant.grantee) {
+    throw new DecryptionServiceError("InvalidSignature");
+  }
+  assertIsAddress(grant.owner);
   if (grant.network !== trust.network) {
     throw new DecryptionServiceError("NetworkMismatch");
   }

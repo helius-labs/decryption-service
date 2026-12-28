@@ -6,12 +6,11 @@ import {
   type DecryptionServiceTransport,
 } from "../connection/http.js";
 import { createAttestedSession, type DecryptionServiceSession } from "../connection/session.js";
-import { requireBytes, UserSeed } from "../crypto/user-keys.js";
+import { requireBytes, UserSeed, type NullifierSecret } from "../crypto/user-keys.js";
 import {
   MAX_KEY_RECIPIENTS,
   NULLIFIER_SECRET_LEN,
   SALT_LEN,
-  SHA256_LEN,
   TAG_LEN,
   USER_SEED_LEN,
   UTXO_KEY_LEN,
@@ -34,12 +33,12 @@ import {
   executeServiceCall,
   signOffchainMessage,
   validateGrant,
-  validateGrantIdentity,
 } from "./exchange.js";
 import {
   batched,
   checkHexList,
   ServiceKeys,
+  wipe,
   type DecryptionServiceKeys,
   type OpenedUtxos,
 } from "./keys.js";
@@ -58,7 +57,7 @@ export type DecryptionServiceConfig = {
   readonly requestTimeoutMs?: number;
 };
 
-/** An address to send to, and the 32-byte tag the output publishes: the sender's owner tag, or an anonymous output's view tag. */
+/** An address to send to, and the sender's 32-byte owner tag. */
 export type EncryptionKeyRecipient = {
   readonly address: Address;
   readonly tag: Uint8Array;
@@ -66,7 +65,7 @@ export type EncryptionKeyRecipient = {
 
 /** The keys of one send. The caller wipes each `utxoKey`. */
 export type EncryptionKeys = {
-  /** 16 bytes, published as the transaction's salt. */
+  /** 16 bytes, published as the transaction's salt. The first is the seed version. */
   readonly salt: Uint8Array;
   /** In the order of the recipients. */
   readonly keys: readonly {
@@ -89,17 +88,17 @@ export type DecryptionService = {
   /**
    * Keys that read an address's UTXOs. `signer` is the owner, or a grantee named by `options.grant`.
    * Sends nothing. The signer authorizes each later Decrypt, and the first one also returns the
-   * nullifier secret.
+   * nullifier secrets.
    */
   keys(signer: MessagePartialSigner, options?: { readonly grant?: ViewGrant }): DecryptionServiceKeys;
   /**
-   * The owner's user seed, which reads and encrypts the address's UTXOs without the service. An
-   * export cannot be revoked, and a grantee cannot make one.
+   * The owner's user seeds, one per seed version, which read and encrypt the address's UTXOs
+   * without the service. An export cannot be revoked, and a grantee cannot make one.
    */
-  exportUserSeed(
+  exportUserSeeds(
     owner: MessagePartialSigner,
     options?: DecryptionServiceRequestOptions,
-  ): Promise<UserSeed>;
+  ): Promise<readonly UserSeed[]>;
 };
 
 /** The owner signs a view grant of at most 30 minutes for `grantee` on `network`. */
@@ -147,6 +146,21 @@ function keyRecipients(recipients: readonly EncryptionKeyRecipient[]): KeyRecipi
   return wire;
 }
 
+/** A reply's `user_seeds` or `nullifier_secrets`: the hex `name` of each seed version. */
+function bySeedVersion<T>(
+  items: unknown,
+  name: string,
+  length: number,
+  build: (seedVersion: number, secret: Uint8Array) => T,
+): T[] {
+  if (!Array.isArray(items)) throw new DecryptionServiceError("InvalidCanonicalJson");
+  return items.map((item) => {
+    assertExactObjectKeys(item, ["seed_version", name], "InvalidCanonicalJson");
+    if (!Number.isInteger(item.seed_version)) throw new DecryptionServiceError("InvalidCanonicalJson");
+    return build(item.seed_version, requireHex(item[name], length));
+  });
+}
+
 export function decryptionServiceFromSession(
   session: DecryptionServiceSession,
   requestTimeoutMs?: number,
@@ -177,20 +191,19 @@ export function decryptionServiceFromSession(
         assertExactObjectKeys(keys, ["utxo_key", "nullifier_public_key"], "InvalidCanonicalJson");
         return {
           utxoKey: requireHex(keys.utxo_key, UTXO_KEY_LEN),
-          nullifierPublicKey: requireHex(keys.nullifier_public_key, SHA256_LEN),
+          nullifierPublicKey: requireHex(keys.nullifier_public_key, 32),
         };
       }),
     };
   }
 
-  async function exportUserSeed(owner: MessagePartialSigner, signal: AbortSignal): Promise<UserSeed> {
+  async function exportUserSeeds(owner: MessagePartialSigner, signal: AbortSignal): Promise<UserSeed[]> {
     const result = await executeServiceCall(session, { type: "Export", owner }, signal);
-    const seed = requireHex(result.user_seed, USER_SEED_LEN);
-    try {
-      return UserSeed.fromBytes(seed);
-    } finally {
-      seed.fill(0);
-    }
+    return bySeedVersion(result.user_seeds, "user_seed", USER_SEED_LEN, (seedVersion, bytes) => {
+      const seed = UserSeed.fromBytes(seedVersion, bytes);
+      bytes.fill(0);
+      return seed;
+    });
   }
 
   async function decryptItems(
@@ -199,7 +212,7 @@ export function decryptionServiceFromSession(
     signal: AbortSignal,
     grant: ViewGrant | undefined,
   ): Promise<OpenedUtxos> {
-    let secret: Uint8Array | undefined;
+    let nullifierSecrets: readonly NullifierSecret[] = [];
     try {
       const take = async (batch: readonly DecryptItem[]): Promise<readonly Uint8Array[]> => {
         const result = await executeServiceCall(
@@ -213,18 +226,20 @@ export function decryptionServiceFromSession(
           signal,
         );
         checkHexList(result.plaintexts, batch.length);
-        const next = requireHex(result.nullifier_secret, NULLIFIER_SECRET_LEN);
-        secret?.fill(0);
-        secret = next;
+        wipe(nullifierSecrets);
+        nullifierSecrets = bySeedVersion(
+          result.nullifier_secrets,
+          "nullifier_secret",
+          NULLIFIER_SECRET_LEN,
+          (seedVersion, nullifierSecret) => ({ seedVersion, nullifierSecret }),
+        );
         return result.plaintexts.map((plaintext) => decodeLowerHex(plaintext));
       };
       const plaintexts = items.length === 0 ? await take([]) : await batched(items, take);
-      if (secret === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
-      const nullifierSecret = secret;
-      secret = undefined;
-      return { plaintexts, nullifierSecret };
-    } finally {
-      secret?.fill(0);
+      return { plaintexts, nullifierSecrets };
+    } catch (error) {
+      wipe(nullifierSecrets);
+      throw error;
     }
   }
 
@@ -235,17 +250,13 @@ export function decryptionServiceFromSession(
     },
     keys(signer, options) {
       const grant = options?.grant;
-      let owner: Address = signer.address;
-      if (grant !== undefined) {
-        owner = validateGrantIdentity(grant, signer.address);
-        validateGrant(grant, signer.address, session.trust);
-      }
-      return new ServiceKeys(owner, (items, requestOptions) =>
+      if (grant !== undefined) validateGrant(grant, signer.address, session.trust);
+      return new ServiceKeys((items, requestOptions) =>
         withinRequest(requestOptions, (signal) => decryptItems(signer, items, signal, grant)),
       );
     },
-    exportUserSeed(owner, options) {
-      return withinRequest(options, (signal) => exportUserSeed(owner, signal));
+    exportUserSeeds(owner, options) {
+      return withinRequest(options, (signal) => exportUserSeeds(owner, signal));
     },
   };
 }

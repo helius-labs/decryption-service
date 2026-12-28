@@ -25,18 +25,19 @@ use spr_decryption_wire::encoding::{
 };
 use spr_decryption_wire::error::ErrorCode;
 use spr_decryption_wire::frame::{FrameDomain, FramePublicKey, FrameSecretKey};
+use spr_decryption_wire::keys::{NullifierSecret, UserSeed, UtxoKey};
 use spr_decryption_wire::protocol::{
     decode_ed25519_signature, export_message, parse_canonical_service_request,
     service_request_digest, view_grant_digest, view_grant_message, AppProof, DecryptItem,
-    DecryptLabel, DecryptedOutputs, EncryptedRequest, EncryptedResponse, ExportedSeed, IssuedKeys,
+    DecryptLabel, DecryptedOutputs, EncryptedRequest, EncryptedResponse, EncryptionKeys,
     KeyRecipient, Network, RecipientKeys, ServiceOperation, ServiceResult, ViewGrant,
-    MAX_VIEW_GRANT_MS, NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE,
+    MAX_VIEW_GRANT_MS, SERVICE_PROOF_TYPE,
 };
 
 use super::exchange::{
-    decrypt_items_with, export_user_seed, fetch_encryption_keys, ExchangeClient,
+    decrypt_items_with, export_user_seeds, fetch_encryption_keys, ExchangeClient,
 };
-use super::keys::{grant_owner, ServiceKeys, SignViewGrant, Utxo};
+use super::keys::{accept_grant, ServiceKeys, SignViewGrant, Utxo};
 use crate::attestation::tests::{
     approved, manifest_under, mock_root_session, operator, replica_key, request_key, trust_pinning,
     Claims, ATTESTED_MS,
@@ -63,6 +64,15 @@ impl OwnerSigner for Key {
         Ok(self.0.sign(message).to_bytes())
     }
 }
+
+const SECRET: NullifierSecret = NullifierSecret {
+    seed_version: 1,
+    nullifier_secret: [9; 31],
+};
+const SEED: UserSeed = UserSeed {
+    seed_version: 1,
+    user_seed: [5; 32],
+};
 
 /// The stub sessions' clock.
 const NOW_MS: u64 = ATTESTED_MS;
@@ -106,19 +116,16 @@ fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
         )
         .expect("owner signature");
 
-    assert_eq!(
-        grant_owner(&grantee, &grant, &target(), NOW_MS).expect("grant owner"),
-        owner.pubkey()
-    );
+    accept_grant(&grantee, &grant, &target(), NOW_MS).expect("grant");
 
     let other = Key::from_seed(3);
     assert_eq!(
-        code(grant_owner(&other, &grant, &target(), NOW_MS).expect_err("grantee")),
+        code(accept_grant(&other, &grant, &target(), NOW_MS).expect_err("grantee")),
         ErrorCode::InvalidSignature
     );
     assert_eq!(
         code(
-            grant_owner(&grantee, &grant, &target(), NOW_MS + MAX_VIEW_GRANT_MS)
+            accept_grant(&grantee, &grant, &target(), NOW_MS + MAX_VIEW_GRANT_MS)
                 .expect_err("expired")
         ),
         ErrorCode::ExpiredRequest
@@ -127,13 +134,13 @@ fn the_owner_signs_the_grant_and_the_grantee_carries_it() {
     let mut other_network = grant.clone();
     other_network.network = Network::Mainnet;
     assert_eq!(
-        code(grant_owner(&grantee, &other_network, &target(), NOW_MS).expect_err("network")),
+        code(accept_grant(&grantee, &other_network, &target(), NOW_MS).expect_err("network")),
         ErrorCode::NetworkMismatch
     );
 
     // Not yet valid (now < not_before_ms).
     assert_eq!(
-        code(grant_owner(&grantee, &grant, &target(), NOW_MS - 1).expect_err("not yet valid")),
+        code(accept_grant(&grantee, &grant, &target(), NOW_MS - 1).expect_err("not yet valid")),
         ErrorCode::ExpiredRequest
     );
 }
@@ -333,7 +340,7 @@ impl StubServer {
                 ReplyMutation::PlaintextWrongResultVariant,
             ) => ServiceResult::Decrypt(DecryptedOutputs {
                 plaintexts: Vec::new(),
-                nullifier_secret: [9u8; NULLIFIER_SECRET_LEN],
+                nullifier_secrets: vec![SECRET],
             }),
             (ServiceOperation::EncryptionKeys { recipients }, mutation) => {
                 let count = match mutation {
@@ -341,11 +348,11 @@ impl StubServer {
                     ReplyMutation::PlaintextExtraKey => recipients.len() + 1,
                     _ => recipients.len(),
                 };
-                ServiceResult::EncryptionKeys(IssuedKeys {
+                ServiceResult::EncryptionKeys(EncryptionKeys {
                     salt: [3; 16],
                     keys: (0..count)
                         .map(|index| RecipientKeys {
-                            utxo_key: [index as u8; 32],
+                            utxo_key: UtxoKey::from_bytes(&[index as u8; 32]),
                             nullifier_public_key: [4; 32],
                         })
                         .collect(),
@@ -355,7 +362,9 @@ impl StubServer {
                 self.exports
                     .borrow_mut()
                     .push((owner.clone(), signature.clone(), req_digest));
-                ServiceResult::Export(ExportedSeed { user_seed: [5; 32] })
+                ServiceResult::Export {
+                    user_seeds: vec![SEED],
+                }
             }
             (ServiceOperation::Decrypt { items, .. }, _) => {
                 self.batch_sizes.borrow_mut().push(items.len());
@@ -366,7 +375,7 @@ impl StubServer {
                 plaintexts.extend((0..delta).map(|_| vec![0xee]));
                 ServiceResult::Decrypt(DecryptedOutputs {
                     plaintexts,
-                    nullifier_secret: [9u8; NULLIFIER_SECRET_LEN],
+                    nullifier_secrets: vec![SECRET],
                 })
             }
         };
@@ -464,7 +473,7 @@ fn exchange_verifies_reply_proof_envelope_and_rejects_field_tampering() {
         fetch_encryption_keys(ok_server.client(&ok_session), &recipients()).expect("valid reply");
     assert_eq!(issued.salt, [3; 16]);
     assert_eq!(issued.keys.len(), 2);
-    assert_eq!(issued.keys[1].utxo_key, [1; 32]);
+    assert_eq!(issued.keys[1].utxo_key, UtxoKey::from_bytes(&[1; 32]));
     assert_eq!(issued.keys[1].nullifier_public_key, [4; 32]);
 
     let protocol_cases = [
@@ -614,8 +623,8 @@ fn an_export_is_signed_once_over_the_export_message() {
     let server = StubServer::new(ReplyMutation::None);
     let session = server.session();
     let owner = counting(12);
-    let seed = export_user_seed(server.client(&session), &owner).unwrap();
-    assert_eq!(seed.as_bytes(), &[5; 32]);
+    let seeds = export_user_seeds(server.client(&session), &owner).unwrap();
+    assert_eq!(seeds, [SEED]);
     assert_eq!((server.posts(), owner.signs.get()), (1, 1));
 
     let exports = server.exports.borrow();
@@ -635,7 +644,7 @@ fn an_export_is_signed_once_over_the_export_message() {
     let wrong = StubServer::new(ReplyMutation::PlaintextWrongResultVariant);
     let session = wrong.session();
     assert_eq!(
-        code(export_user_seed(wrong.client(&session), &owner).unwrap_err()),
+        code(export_user_seeds(wrong.client(&session), &owner).unwrap_err()),
         ErrorCode::ReplyBindingMismatch
     );
 }
@@ -675,7 +684,7 @@ fn service_keys_splits_batches_before_signing_and_preserves_order() {
     let session = server.session();
     let signer = counting(12);
     let client = server.client(&session);
-    let mut keys = ServiceKeys::new(client, &signer, signer.pubkey(), None);
+    let mut keys = ServiceKeys::new(client, &signer, None);
     let utxos: Vec<Utxo> = (1..=4)
         .map(|tag| utxo_with_payload(tag, QUARTER_OVER))
         .collect();
@@ -687,12 +696,9 @@ fn service_keys_splits_batches_before_signing_and_preserves_order() {
     // Pre-signing ceiling rejected the 4-item batch before prompting the signer.
     assert_eq!(signer.signs.get(), 2);
 
-    // Nullifier secret was cached from the first batch: no extra signature or post.
+    // The nullifier secrets were cached from the first batch: no extra signature or post.
     let posts_before = server.posts();
-    assert_eq!(
-        keys.nullifier_secret().unwrap(),
-        [9u8; NULLIFIER_SECRET_LEN]
-    );
+    assert_eq!(keys.nullifier_secrets().unwrap(), [SECRET]);
     assert_eq!(server.posts(), posts_before);
     assert_eq!(signer.signs.get(), 2);
 
@@ -721,15 +727,15 @@ fn a_reply_with_the_wrong_number_of_plaintexts_is_refused() {
         let session = server.session();
         let signer = counting(12);
         let client = server.client(&session);
-        let mut keys = ServiceKeys::new(client, &signer, signer.pubkey(), None);
+        let mut keys = ServiceKeys::new(client, &signer, None);
 
         server.plaintext_deltas.borrow_mut().push_back(delta);
         let err = keys.decrypt(&utxos).expect_err("miscounted reply");
         assert_eq!(code(err), ErrorCode::ReplyBindingMismatch, "{delta}");
         assert_eq!(*server.batch_sizes.borrow(), vec![4]);
-        // The refused reply's nullifier secret was not kept: the next use fetches one.
+        // The refused reply's nullifier secrets were not kept: the next use fetches them.
         let posts = server.posts();
-        keys.nullifier_secret().unwrap();
+        keys.nullifier_secrets().unwrap();
         assert_eq!(server.posts(), posts + 1);
         // The same batch with every plaintext present opens.
         assert_eq!(keys.decrypt(&utxos).unwrap().len(), utxos.len());
@@ -744,7 +750,7 @@ fn a_reply_with_the_wrong_number_of_plaintexts_is_refused() {
     let session = server.session();
     let signer = counting(12);
     let client = server.client(&session);
-    let mut keys = ServiceKeys::new(client, &signer, signer.pubkey(), None);
+    let mut keys = ServiceKeys::new(client, &signer, None);
     server.plaintext_deltas.borrow_mut().extend([-1, 1]);
     let err = keys.decrypt(&utxos).expect_err("offsetting halves");
     assert_eq!(code(err), ErrorCode::ReplyBindingMismatch);
@@ -824,7 +830,7 @@ fn utxo_item() -> DecryptItem {
     DecryptItem {
         ciphertext: vec![1; 50],
         tag: [2; 32],
-        salt: vec![3; 16],
+        salt: [3; 16],
         slot_index: 0,
         label: DecryptLabel::Transfer,
     }
@@ -1003,7 +1009,7 @@ mod request_key_route {
         no_boot_proof["bootProof"] = Value::Null;
         refused(
             &no_boot_proof,
-            ErrorCode::BootProofUnverified,
+            ErrorCode::InvalidCanonicalJson,
             "no Boot Proof",
         );
         let mut extra = answer(&server, &valid);

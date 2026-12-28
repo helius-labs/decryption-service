@@ -56,15 +56,12 @@ fn signed(
     items: Vec<DecryptItem>,
     grant: Option<ViewGrant>,
 ) -> ServiceRequest {
-    let mut request = request(
-        service,
-        ServiceOperation::Decrypt {
-            signer: base58(signer),
-            signature: Vec::new(),
-            items,
-            grant: grant.map(Box::new),
-        },
-    );
+    let mut request = request(ServiceOperation::Decrypt {
+        signer: base58(signer),
+        signature: Vec::new(),
+        items,
+        grant: grant.map(Box::new),
+    });
     let message = decrypt_message(
         &signer.verifying_key().to_bytes(),
         service.release.network,
@@ -101,7 +98,7 @@ fn a_grantee_opens_the_owners_utxos_during_the_window() {
     );
     assert_eq!(outputs.plaintexts, [b"ten usdc".to_vec()]);
     assert_eq!(
-        NullifierKey::from_secret(outputs.nullifier_secret)
+        NullifierKey::from_secret(outputs.nullifier_secrets[0].nullifier_secret)
             .pubkey()
             .unwrap(),
         nullifier

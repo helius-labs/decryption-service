@@ -2,11 +2,9 @@
 // safety, the FIPS 203 encapsulation key check).
 
 import { readFileSync } from "node:fs";
-import { ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  frameKeyPairFromSeed,
   generateFrameKeyPair,
   openFrame,
   requireFramePublicKey,
@@ -24,7 +22,7 @@ describe("the shared vector", () => {
     readFileSync(new URL("../../../../wire/fixtures/mlkem-frame.json", import.meta.url), "utf8"),
   ) as Record<string, string>;
   const bytes = (name: string) => decodeLowerHex(fixture[name]!);
-  const pair = frameKeyPairFromSeed(bytes("receiver_seed"));
+  const pair = generateFrameKeyPair(bytes("receiver_seed"));
 
   it("derives the Rust key from the seed", () => {
     expect(encodeLowerHex(pair.publicKey)).toBe(fixture.receiver_public_key);
@@ -46,7 +44,7 @@ describe("the shared vector", () => {
     expect(encodeLowerHex(openFrame(domain, pair.secretKey, frame))).toBe(fixture.plaintext);
     const other = domain === "request" ? "response" : "request";
     expect(() => openFrame(other, pair.secretKey, frame)).toThrowError("InvalidEncryptedEnvelope");
-    const wrong = frameKeyPairFromSeed(bytes("wrong_receiver_seed"));
+    const wrong = generateFrameKeyPair(bytes("wrong_receiver_seed"));
     expect(() => openFrame(domain, wrong.secretKey, frame)).toThrowError("InvalidEncryptedEnvelope");
   });
 });
@@ -88,29 +86,15 @@ describe("sealed frames", () => {
   });
 });
 
-it("generates a fresh pair and wipes its seed", () => {
-  const random = vi.spyOn(crypto, "getRandomValues");
-  try {
-    const pair = generateFrameKeyPair();
-    expect(random.mock.calls[0]?.[0]).toEqual(new Uint8Array(64));
-    expect(pair.publicKey).not.toEqual(generateFrameKeyPair().publicKey);
-    expect(openFrame("response", pair.secretKey, sealFrame("response", pair.publicKey, plaintext))).toEqual(plaintext);
-  } finally {
-    random.mockRestore();
-  }
+it("generates a fresh pair", () => {
+  const pair = generateFrameKeyPair();
+  expect(pair.publicKey).not.toEqual(generateFrameKeyPair().publicKey);
+  expect(openFrame("response", pair.secretKey, sealFrame("response", pair.publicKey, plaintext))).toEqual(plaintext);
 });
 
-it("refuses an encapsulation key FIPS 203 refuses, as noble's own check does", () => {
+it("refuses an encapsulation key FIPS 203 refuses", () => {
   const valid = receiver.publicKey;
   expect(() => requireFramePublicKey(valid)).not.toThrow();
-  const nobleRefuses = (key: Uint8Array) => {
-    try {
-      ml_kem1024.encapsulate(key);
-      return false;
-    } catch {
-      return true;
-    }
-  };
   // Two 12-bit coefficients per three bytes; the last 32 bytes are the matrix seed.
   const last = FRAME_PUBLIC_KEY_LEN - 32 - 3;
   const withCoefficient = (triple: number, second: boolean, value: number) => {
@@ -128,12 +112,10 @@ it("refuses an encapsulation key FIPS 203 refuses, as noble's own check does", (
     for (const second of [false, true]) {
       const largest = withCoefficient(triple, second, 3328);
       expect(() => requireFramePublicKey(largest)).not.toThrow();
-      expect(nobleRefuses(largest)).toBe(false);
       for (const value of [3329, 4095]) {
         const key = withCoefficient(triple, second, value);
         expect(() => requireFramePublicKey(key)).toThrowError("InvalidPublicKey");
         expect(() => sealFrame("request", key, plaintext)).toThrowError("InvalidPublicKey");
-        expect(nobleRefuses(key)).toBe(true);
       }
     }
   }

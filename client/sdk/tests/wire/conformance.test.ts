@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256 } from "@noble/hashes/sha2";
+import { sha3_256 } from "@noble/hashes/sha3";
 import { describe, expect, it } from "vitest";
 import {
   canonicalizeJsonValue,
@@ -237,7 +238,7 @@ it("matches the Rust view-grant digest and off-chain message", () => {
   const { signature: _signature, ...unsigned } = grant;
   const te = new TextEncoder();
   expect(
-    encodeLowerHex(sha256(te.encode(`SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1\0${canonicalizeJsonValue(unsigned)}`))),
+    encodeLowerHex(sha3_256(te.encode(`SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1\0${canonicalizeJsonValue(unsigned)}`))),
   ).toBe(digest);
   expect(message.endsWith(encodeLowerHex(te.encode(`TSPP/decryption-service/view-grant/v1/${digest}`)))).toBe(true);
 });

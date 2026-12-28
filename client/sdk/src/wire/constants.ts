@@ -28,7 +28,6 @@ export const FRAME_PUBLIC_KEY_LEN = 1568;
 export const KEM_CIPHERTEXT_LEN = 1568;
 /** KEM ciphertext || AES-GCM tag. The AES-GCM ciphertext is as long as the plaintext. */
 export const FRAME_OVERHEAD = KEM_CIPHERTEXT_LEN + 16;
-export const SHA256_LEN = 32;
 export const SHA384_LEN = 48;
 
 export const MIN_MAINNET_THRESHOLD = 2;

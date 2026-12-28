@@ -14,7 +14,7 @@ low-S `r || s`. An ML-KEM-1024 encapsulation key is the 1568 bytes of FIPS 203,
 and a key that fails its section 7.2 check is refused. A QOS public key is
 `encryption_sec1[65] || signing_sec1[65]`; only the signing half is used.
 
-`H(domain, payload) = SHA256(domain || 0x00 || payload)`.
+`H(domain, payload) = SHA3-256(domain || 0x00 || payload)`.
 
 | Domain | Payload |
 | --- | --- |

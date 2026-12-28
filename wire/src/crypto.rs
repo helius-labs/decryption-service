@@ -1,19 +1,20 @@
-//! Domain-separated SHA-256 digests, SEC1 keys, and low-S P-256 signatures.
+//! Domain-separated SHA3-256 digests, SEC1 keys, and low-S P-256 signatures.
 
 use p256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::PublicKey;
 use sha2::{Digest, Sha256};
+use sha3::Sha3_256;
 
 use crate::constants::{
     RAW_P256_SIGNATURE_LEN, RESULT_DIGEST_DOMAIN, SEC1_COMPRESSED_LEN, SEC1_UNCOMPRESSED_LEN,
-    SHA256_LEN,
+    SHA256_LEN, SHA3_256_LEN,
 };
 use crate::error::{ErrorCode, TvcError};
 
-pub fn domain_separated_hash(domain: &[u8], payload: &[u8]) -> [u8; SHA256_LEN] {
-    let mut hasher = Sha256::new();
+pub fn domain_separated_hash(domain: &[u8], payload: &[u8]) -> [u8; SHA3_256_LEN] {
+    let mut hasher = Sha3_256::new();
     hasher.update(domain);
     hasher.update([0u8]);
     hasher.update(payload);
@@ -21,8 +22,13 @@ pub fn domain_separated_hash(domain: &[u8], payload: &[u8]) -> [u8; SHA256_LEN] 
 }
 
 /// Digest of the encrypted result signed in the operation proof.
-pub fn result_digest(encrypted_result: &[u8]) -> [u8; SHA256_LEN] {
+pub fn result_digest(encrypted_result: &[u8]) -> [u8; SHA3_256_LEN] {
     domain_separated_hash(RESULT_DIGEST_DOMAIN, encrypted_result)
+}
+
+/// What the launch argument `--request-key-hash` pins a release to.
+pub fn request_key_hash(request_public_key: &[u8]) -> [u8; SHA3_256_LEN] {
+    Sha3_256::digest(request_public_key).into()
 }
 
 pub fn parse_uncompressed_sec1(bytes: &[u8]) -> Result<PublicKey, TvcError> {

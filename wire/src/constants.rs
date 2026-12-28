@@ -5,6 +5,7 @@ pub const TVC_APP_PROOF_SCHEME: &str = "SIGNATURE_SCHEME_EPHEMERAL_KEY_P256";
 pub const RESULT_DIGEST_DOMAIN: &[u8] = b"SPR_DECRYPTION_SERVICE_RESULT_V1";
 
 pub const SHA256_LEN: usize = 32;
+pub const SHA3_256_LEN: usize = 32;
 
 pub const SEC1_COMPRESSED_LEN: usize = 33;
 pub const SEC1_UNCOMPRESSED_LEN: usize = 65;

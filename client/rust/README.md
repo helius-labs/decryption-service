@@ -9,10 +9,10 @@ let client = OperationsClient::connect(Network::Devnet, endpoint, api_key, Reqwe
 let send = client.encryption_keys(&[Recipient { address, tag }])?;
 let ciphertext = send.keys[0].utxo_key.encrypt(&plaintext, &send.salt, slot_index);
 
-// The owner: opens UTXOs, or exports the seed that opens them without the service.
+// The owner: opens UTXOs, or exports the seeds that open them without the service.
 let mut keys = client.keys(&owner);
 let plaintexts = keys.decrypt(&utxos)?;
-let seed = client.export_user_seed(&owner)?;
+let seeds = client.export_user_seeds(&owner)?;
 ```
 
 `connect` trusts the `NetworkTrust` compiled in from `wire/trust/<network>.json` (namespace, manifest set, Quorum key, request key); `connect_with_trust` takes one explicitly. A network whose file is `null` fails with `TrustNotPinned`.
@@ -21,7 +21,7 @@ let seed = client.export_user_seed(&owner)?;
 
 - `src/attestation/` — Boot Proof verification: the QOS `ManifestV2` envelope against the pinned trust (ours), then the AWS Nitro attestation through Turnkey's `qos_nsm`.
 - `src/connection/` — `Session` (pinned trust, verified Boot Proof cache) and the bounded HTTPS transport.
-- `src/client/` — `OperationsClient`, encrypted request/reply exchange, `SendKeys`, `ServiceKeys` batching, and `SignViewGrant`.
+- `src/client/` — `OperationsClient`, encrypted request/reply exchange, `ServiceKeys` batching, and `SignViewGrant`.
 - `src/operator.rs` — Feature-gated (`operator`) live endpoint check and request-key fetch for `xtask`.
 - `src/error.rs` — `ClientError` and `OwnerSigner`.
 

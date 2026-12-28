@@ -6,7 +6,7 @@ use super::*;
 fn every_request_draws_a_new_salt_and_new_keys() {
     let service = service();
     let owner = recipient_signer();
-    let request = encryption_keys(&service, vec![recipient(&owner, TAG)]);
+    let request = encryption_keys(vec![recipient(&owner, TAG)]);
     let body = jcs_serialize(&envelope(&service, &request)).unwrap();
     // Replaying the same bytes issues other keys too.
     let [first, second] = [(); 2].map(|()| {
@@ -16,6 +16,7 @@ fn every_request_draws_a_new_salt_and_new_keys() {
             other => panic!("expected an EncryptionKeys result, got {other:?}"),
         }
     });
+    assert_eq!([first.salt[0], second.salt[0]], [SEED_VERSION; 2]);
     assert_ne!(first.salt, second.salt);
     assert_ne!(first.keys[0].utxo_key, second.keys[0].utxo_key);
     assert_eq!(
@@ -51,17 +52,15 @@ fn keys_come_in_request_order_and_separate_addresses_and_tags() {
     // Each key is the one its owner's `Decrypt` derives from the same tag and salt.
     for (signer, index) in [(&owner, 0), (&other, 1), (&owner, 2)] {
         let item = DecryptItem {
-            ciphertext: UtxoKey::from_bytes(&issued.keys[index].utxo_key).encrypt(
-                b"ten usdc",
-                &issued.salt,
-                7,
-            ),
+            ciphertext: issued.keys[index]
+                .utxo_key
+                .encrypt(b"ten usdc", &issued.salt, 7),
             tag: recipients[index].tag,
-            salt: issued.salt.to_vec(),
+            salt: issued.salt,
             slot_index: 7,
             label: DecryptLabel::Transfer,
         };
-        let request = decrypt(&service, signer, NETWORK, vec![item]);
+        let request = decrypt(signer, NETWORK, vec![item]);
         assert_eq!(
             decrypted(&service, &request).plaintexts,
             [b"ten usdc".to_vec()],
@@ -77,12 +76,12 @@ fn a_request_names_1_to_16_distinct_recipients() {
     let distinct = |count: u8| (0..count).map(|i| recipient(&owner, [i; 32])).collect();
     assert_eq!(issued(&service, distinct(1)).keys.len(), 1);
     assert_eq!(issued(&service, distinct(16)).keys.len(), 16);
-    refused(&service, &encryption_keys(&service, Vec::new()));
-    refused(&service, &encryption_keys(&service, distinct(17)));
+    refused(&service, &encryption_keys(Vec::new()));
+    refused(&service, &encryption_keys(distinct(17)));
 
     let mut repeated: Vec<KeyRecipient> = distinct(3);
     repeated.push(repeated[0].clone());
-    refused(&service, &encryption_keys(&service, repeated));
+    refused(&service, &encryption_keys(repeated));
 }
 
 /// One bad address fails the request, whatever its position.
@@ -94,9 +93,6 @@ fn one_bad_address_issues_no_keys() {
         address: "not base58!".into(),
         tag: TAG,
     };
-    refused(
-        &service,
-        &encryption_keys(&service, vec![good.clone(), bad.clone()]),
-    );
-    refused(&service, &encryption_keys(&service, vec![bad, good]));
+    refused(&service, &encryption_keys(vec![good.clone(), bad.clone()]));
+    refused(&service, &encryption_keys(vec![bad, good]));
 }

@@ -10,6 +10,7 @@ export {
   decryptUtxo,
   encryptUtxo,
   UserSeed,
+  type NullifierSecret,
   type UtxoCipherInput,
 } from "./crypto/user-keys.js";
 export { MAX_VIEW_GRANT_MS, type Network, type ViewGrant } from "./wire/protocol.js";

@@ -1,9 +1,10 @@
-//! Enclave QOS v2 manifest loading, argument binding, and debug/env refusal tests (INV-01, INV-23).
+//! Enclave QOS v2 manifest loading, argument binding, and debug/env refusal tests (INV-01, INV-03, INV-23).
 
 use std::fs;
 use std::path::PathBuf;
 
 use qos_core::protocol::services::boot::manifest::ManifestEnvelopeV2;
+use spr_decryption_wire::crypto::request_key_hash;
 use spr_decryption_wire::encoding::encode_lower_hex;
 
 use std::io;
@@ -20,6 +21,7 @@ use crate::enclave::clock::NSM_MAX_STALENESS;
 use crate::enclave::{require_hosted_pivot, Service};
 use crate::ops::keys;
 use crate::tests::testing;
+use crate::Release;
 
 // Synthetic v2 envelope serialized by qos_core 0.12.1's storage writer.
 // The embedded manifest uses the Quorum key derived from seed [0x11; 32].
@@ -40,6 +42,7 @@ fn load(quorum_seed: u8, envelope: &[u8]) -> io::Result<Service> {
 
 fn load_with(quorum_seed: u8, envelope: &[u8], argv: &[String]) -> io::Result<Service> {
     load_with_nsm(
+        testing::release(),
         quorum_seed,
         envelope,
         argv,
@@ -49,6 +52,7 @@ fn load_with(quorum_seed: u8, envelope: &[u8], argv: &[String]) -> io::Result<Se
 }
 
 fn load_with_nsm(
+    release: Release,
     quorum_seed: u8,
     envelope: &[u8],
     argv: &[String],
@@ -68,7 +72,7 @@ fn load_with_nsm(
     fs::write(&manifest, envelope).unwrap();
 
     Service::load_from(
-        testing::release(),
+        release,
         &ephemeral,
         &quorum,
         &manifest,
@@ -105,6 +109,23 @@ fn refuses_a_valid_quorum_key_from_another_manifest() {
         error.to_string(),
         "QOS quorum key does not match the approved manifest"
     );
+}
+
+#[test]
+fn startup_requires_the_request_key_the_launch_arguments_name() {
+    let service = load(0x11, ENVELOPE).unwrap();
+    let hash = request_key_hash(&service.request_key.public_key().to_bytes());
+    let load = |hash| {
+        let mut release = testing::release();
+        release.request_key_hash = Some(hash);
+        let nsm = Arc::new(MockNsm::new());
+        load_with_nsm(release, 0x11, ENVELOPE, &[], nsm, NSM_MAX_STALENESS)
+    };
+    assert!(load(hash).is_ok());
+    let Err(error) = load([0; 32]) else {
+        panic!("startup accepted a request key other than the one named");
+    };
+    assert!(error.to_string().contains("--request-key-hash"), "{error}");
 }
 
 #[test]
@@ -240,8 +261,14 @@ impl NsmProvider for FailingNsm {
 
 #[test]
 fn startup_fails_closed_when_nsm_attestation_fails() {
-    let Err(error) = load_with_nsm(0x11, ENVELOPE, &[], Arc::new(FailingNsm), NSM_MAX_STALENESS)
-    else {
+    let Err(error) = load_with_nsm(
+        testing::release(),
+        0x11,
+        ENVELOPE,
+        &[],
+        Arc::new(FailingNsm),
+        NSM_MAX_STALENESS,
+    ) else {
         panic!("startup succeeded even though NSM failed to attest");
     };
     assert!(error.to_string().contains("NSM"), "{error}");
@@ -323,7 +350,14 @@ impl NsmProvider for MismatchedNsm {
 fn startup_rejects_an_attestation_document_that_does_not_match_its_inputs() {
     let load = |mismatch| {
         let nsm = Arc::new(MismatchedNsm(MockNsm::new(), mismatch));
-        load_with_nsm(0x11, ENVELOPE, &[], nsm, NSM_MAX_STALENESS)
+        load_with_nsm(
+            testing::release(),
+            0x11,
+            ENVELOPE,
+            &[],
+            nsm,
+            NSM_MAX_STALENESS,
+        )
     };
     assert!(load(Mismatch::None).is_ok());
     for mismatch in [

@@ -57,7 +57,7 @@ pub fn send(
     address: [u8; PUBLIC_KEY_LENGTH],
     plaintexts: &[&[u8]],
 ) -> Vec<Utxo> {
-    // A real sender uses its own owner tag, or an anonymous output's view tag.
+    // A real sender uses its own owner tag.
     let recipient = Recipient {
         address,
         tag: [1; 32],

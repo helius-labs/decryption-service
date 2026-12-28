@@ -1,6 +1,6 @@
 // Covers INV-04 (decrypt and export digest & Solana off-chain message parity) and INV-09 (view-grant digest & 30-minute window).
 
-import { sha256 } from "@noble/hashes/sha2";
+import { sha3_256 } from "@noble/hashes/sha3";
 import { describe, expect, it } from "vitest";
 
 import { canonicalizeJsonValue, encodeLowerHex } from "../../src/wire/encoding.js";
@@ -32,9 +32,9 @@ const request: ServiceRequest = {
     }],
   },
 };
-const DIGEST = "a84e755c990ac8f0b0ee25f9ed305f3745b18d68eb880bd87dad7582ee4071ac";
+const DIGEST = "6ae76ddbe19cd745b4a56ba27a4969d8fd807c18e6d070aac832b84d456d0564";
 const MESSAGE =
-  "ff736f6c616e61206f6666636861696e005be1ef179167714826436f2f8f69579bd2bd3f7b3ad3cf18e4a0b6a1a0700e27000107070707070707070707070707070707070707070707070707070707070707076b00545350502f64656372797074696f6e2d736572766963652f646563727970742f76312f6d61696e6e65742f30393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039";
+  "ff736f6c616e61206f6666636861696e009d7cd441e90dce0682bf6bc34361e970abdaecb3abf11d05c17262163d87d5d3000107070707070707070707070707070707070707070707070707070707070707076b00545350502f64656372797074696f6e2d736572766963652f646563727970742f76312f6d61696e6e65742f30393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039";
 
 describe("the decryption service's request", () => {
   it("has the digest the enclave computes, whatever its signature", () => {
@@ -83,19 +83,23 @@ describe("the decryption service's request", () => {
       operation: { type: "Export", owner, signature: signature.repeat(65) },
     });
     const digest = encodeLowerHex(serviceRequestDigest(exported("owner", "00")));
-    expect(digest).toBe("f25a06837bbc3d05e63156b2fabf914bb62abe6cab057e2269ca045ba401d5cd");
+    expect(digest).toBe("23c34891b6498c8b29e045aaec722f2ab21d9736cdea6fc4f9aabe860d831bfc");
     expect(encodeLowerHex(serviceRequestDigest(exported("owner", "01")))).toBe(digest);
     expect(encodeLowerHex(serviceRequestDigest(exported("other", "00")))).not.toBe(digest);
   });
 
-  it("signs an Export under its own label", () => {
+  it("signs an Export under its own label, after a warning", () => {
     const [signer, digest] = [new Uint8Array(32).fill(7), new Uint8Array(32).fill(9)];
     const label = "TSPP/decryption-service/export/v1";
     const te = new TextEncoder();
     const message = encodeLowerHex(exportMessage(signer, "devnet", digest));
-    const prefix = Uint8Array.from([0xff, ...te.encode("solana offchain"), 0, ...sha256(te.encode(label))]);
+    const prefix = Uint8Array.from([0xff, ...te.encode("solana offchain"), 0, ...sha3_256(te.encode(label))]);
     expect(message.startsWith(encodeLowerHex(prefix))).toBe(true);
-    expect(message.endsWith(encodeLowerHex(te.encode(`${label}/devnet/${"09".repeat(32)}`)))).toBe(true);
+    const payload =
+      "WARNING: this exports the key to all past and future private payments to this address. " +
+      "Whoever receives it can read them, and this cannot be undone. " +
+      `${label}/devnet/${"09".repeat(32)}`;
+    expect(message.endsWith(encodeLowerHex(te.encode(payload)))).toBe(true);
     expect(message).not.toBe(encodeLowerHex(decryptMessage(signer, "devnet", digest)));
     expect(message).not.toBe(encodeLowerHex(exportMessage(signer, "mainnet", digest)));
   });

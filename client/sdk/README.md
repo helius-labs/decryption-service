@@ -20,15 +20,15 @@ const ciphertext = encryptUtxo(plaintext, { utxoKey: issued.utxoKey, salt, slotI
 // Recipient: `owner` signs each decrypt.
 const keys = service.keys(owner);
 const [opened] = await keys.decrypt([{ ciphertext, tag, salt, slotIndex: 0 }]);
-const nullifierSecret = await keys.nullifierSecret();
+const nullifierSecrets = await keys.nullifierSecrets();
 keys.destroy();
 ```
 
 `encryptionKeys` takes 1 to 16 distinct (address, tag) pairs and refuses any other list with `InvalidRecipients` before it sends anything. It returns one salt for the call and, per recipient, the UTXO key and the nullifier public key. The recipient needs no registration. Give every ciphertext under one key and salt its own `slotIndex`: two under the same one share a keystream. The UTXO cipher is AES-CTR without a tag, so `decryptUtxo` and `keys.decrypt` return bytes for any input, and a wallet checks each plaintext against its on-chain commitment.
 
-`keys` sends nothing. `keys.decrypt` opens UTXOs in order, and the first call also fetches the nullifier secret, so `nullifierSecret()` afterwards sends nothing. A grantee passes the grant the owner made with `signViewGrant` as `service.keys(grantee, { grant })`. Call `keys.destroy()` when finished.
+`keys` sends nothing. `keys.decrypt` opens UTXOs in order, and the first call also fetches the nullifier secrets, one per seed version, so `nullifierSecrets()` afterwards sends nothing. The first byte of a UTXO's `salt` names its seed version. An unknown version opens to an empty plaintext. A grantee passes the grant the owner made with `signViewGrant` as `service.keys(grantee, { grant })`. Call `keys.destroy()` when finished.
 
-`exportUserSeed(owner)` returns the address's `UserSeed`, which derives its nullifier secret and every UTXO key without the service. The owner signs a separate export message; a grantee cannot export. An exported seed cannot be revoked, so store it as you would a wallet key and call `destroy()` on the copy in memory.
+`exportUserSeeds(owner)` returns the address's `UserSeed` of each seed version, which derives the nullifier secret and every UTXO key of that version without the service. The owner signs a separate export message; a grantee cannot export. An exported seed cannot be revoked, so store it as you would a wallet key and call `destroy()` on the copy in memory.
 
 Requests are encrypted to the ML-KEM-1024 request key in the pinned trust, and each reply to an ML-KEM-1024 key the client generates for that request. `@noble/post-quantum` supplies ML-KEM. JavaScript cannot promise constant-time arithmetic or that wiped keys leave no copies.
 

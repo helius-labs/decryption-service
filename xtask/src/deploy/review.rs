@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 
 use super::image::{normalize_deployment_image, release_label};
 use super::manifest::{Approved, TurnkeyDeployment};
-use super::trust::{no_trust_note, read_trust};
+use super::trust::{no_trust_note, pinned_request_key_hash, read_trust};
 use super::tvc::{
     approve_hosted_deployment, check_candidate_nonce, create_deployment, provision_hosted_share,
     Descriptor,
@@ -130,7 +130,13 @@ impl ReleaseContext<'_> {
     /// The deploy config a deployment of `build` must have, from its verified image.
     fn descriptor_of(&self, build: &BuildArgs) -> Result<Descriptor> {
         let (image, pivot_digest) = self.resolve_and_verify_image(build)?;
-        Ok(self.deployment_descriptor(&image, release_label(&build.commit)?, &pivot_digest))
+        let trust = read_trust(&self.trust_path(), self.network)?;
+        Ok(self.deployment_descriptor(
+            &image,
+            release_label(&build.commit)?,
+            &pivot_digest,
+            trust.as_ref().map(pinned_request_key_hash).as_deref(),
+        ))
     }
 
     /// `stage` and `review` report a trust mismatch; `promote` refuses it.

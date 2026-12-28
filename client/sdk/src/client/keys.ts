@@ -1,7 +1,5 @@
-import type { Address } from "@solana/kit";
-
 import { awaitWithSignal, type DecryptionServiceRequestOptions } from "../connection/http.js";
-import { requireBytes, requireSlotIndex } from "../crypto/user-keys.js";
+import { requireBytes, requireSlotIndex, type NullifierSecret } from "../crypto/user-keys.js";
 import { SALT_LEN, TAG_LEN } from "../wire/constants.js";
 import { encodeLowerHex, requireHex } from "../wire/encoding.js";
 import { DecryptionServiceError } from "../wire/error.js";
@@ -9,9 +7,9 @@ import type { DecryptItem } from "../wire/protocol.js";
 
 /** One encrypted output of a transfer. */
 export type EncryptedUtxo = {
-  /** Without the tag that precedes it in a confidential output. */
+  /** The output's ciphertext, without `sender_index` and `encrypted_utxo_key`. */
   readonly ciphertext: Uint8Array;
-  /** The 32-byte tag its key was requested with: the sender's owner tag, or an anonymous output's view tag. */
+  /** The 32-byte tag its key was requested with: the sender's owner tag. */
   readonly tag: Uint8Array;
   /** The 16-byte salt the transaction publishes. */
   readonly salt: Uint8Array;
@@ -64,13 +62,17 @@ export function checkHexList(values: unknown, count: number): asserts values is 
   for (const value of values) requireHex(value);
 }
 
-/** One plaintext per item, plus the address's nullifier secret. The keys wipe `nullifierSecret`. */
+/** One plaintext per item, plus the address's nullifier secrets, which the keys wipe. */
 export type OpenedUtxos = {
   readonly plaintexts: readonly Uint8Array[];
-  readonly nullifierSecret: Uint8Array;
+  readonly nullifierSecrets: readonly NullifierSecret[];
 };
 
-/** Opens items with the owner's keys. An empty list still returns the nullifier secret. */
+export function wipe(secrets: readonly NullifierSecret[]): void {
+  for (const { nullifierSecret } of secrets) nullifierSecret.fill(0);
+}
+
+/** Opens items with the owner's keys. An empty list still returns the nullifier secrets. */
 type Decrypt = (
   items: readonly DecryptItem[],
   options?: DecryptionServiceRequestOptions,
@@ -78,56 +80,58 @@ type Decrypt = (
 
 /** Reads the UTXOs of one address through the decryption service. */
 export interface DecryptionServiceKeys {
-  /** The address whose UTXOs these keys open: the signer, or the owner that granted it. */
-  readonly owner: Address;
   /**
-   * The plaintexts, in order. The cipher has no authentication tag, so recompute each UTXO
-   * commitment and discard a plaintext that does not match.
+   * The plaintexts, in order. A UTXO whose salt starts with a seed version the service does not
+   * know opens to nothing. The cipher has no authentication tag, so recompute each UTXO commitment
+   * and discard a plaintext that does not match.
    */
   decrypt(
     utxos: readonly EncryptedUtxo[],
     options?: DecryptionServiceRequestOptions,
   ): Promise<readonly Uint8Array[]>;
   /**
-   * A copy of the 31-byte nullifier secret. The caller wipes it.
-   * The first UTXO decrypt supplies it. A spend that has not opened UTXOs fetches it once.
+   * A copy of the nullifier secret of each seed version. A UTXO is spent with the one whose
+   * version is the first byte of its salt. The caller wipes them.
+   * The first UTXO decrypt supplies them. A spend that has not opened UTXOs fetches them once.
    */
-  nullifierSecret(options?: DecryptionServiceRequestOptions): Promise<Uint8Array>;
+  nullifierSecrets(options?: DecryptionServiceRequestOptions): Promise<readonly NullifierSecret[]>;
   destroy(): void;
 }
 
 /**
- * Delegates decryption to the service and keeps the nullifier secret.
- * The secret arrives with the first Decrypt. A concurrent read of it waits for that call
+ * Delegates decryption to the service and keeps the nullifier secrets.
+ * They arrive with the first Decrypt. A concurrent read of them waits for that call
  * instead of sending an empty batch of its own.
  */
 export class ServiceKeys implements DecryptionServiceKeys {
-  readonly owner: Address;
   readonly #decrypt: Decrypt;
-  #secret: Uint8Array | undefined;
+  #secrets: readonly NullifierSecret[] | undefined;
   #opening: Promise<void> | undefined;
   #destroyed = false;
 
-  constructor(owner: Address, decrypt: Decrypt) {
-    this.owner = owner;
+  constructor(decrypt: Decrypt) {
     this.#decrypt = decrypt;
   }
 
-  async nullifierSecret(options?: DecryptionServiceRequestOptions): Promise<Uint8Array> {
+  async nullifierSecrets(
+    options?: DecryptionServiceRequestOptions,
+  ): Promise<readonly NullifierSecret[]> {
     this.#checkLive();
-    if (this.#secret === undefined && this.#opening === undefined) {
-      // A UTXO decrypt started in this turn claims the secret. Wait for it
+    if (this.#secrets === undefined && this.#opening === undefined) {
+      // A UTXO decrypt started in this turn claims the secrets. Wait for it
       // before sending an empty batch.
       await Promise.resolve();
       this.#checkLive();
-      if (this.#secret === undefined && this.#opening === undefined) {
+      if (this.#secrets === undefined && this.#opening === undefined) {
         this.#claim(this.#decrypt([], options));
       }
     }
-    if (this.#secret === undefined) await awaitWithSignal(this.#opening!, options?.signal);
+    if (this.#secrets === undefined) await awaitWithSignal(this.#opening!, options?.signal);
     this.#checkLive();
-    if (this.#secret === undefined) throw new DecryptionServiceError("ReplyBindingMismatch");
-    return this.#secret.slice();
+    return this.#secrets!.map(({ seedVersion, nullifierSecret }) => ({
+      seedVersion,
+      nullifierSecret: nullifierSecret.slice(),
+    }));
   }
 
   async decrypt(
@@ -137,32 +141,28 @@ export class ServiceKeys implements DecryptionServiceKeys {
     this.#checkLive();
     if (utxos.length === 0) return [];
     const job = this.#decrypt(utxos.map(decryptItem), options);
-    const ownsSecret = this.#secret === undefined && this.#opening === undefined;
-    if (ownsSecret) this.#claim(job);
+    const ownsSecrets = this.#secrets === undefined && this.#opening === undefined;
+    if (ownsSecrets) this.#claim(job);
     const opened = await job;
-    if (!ownsSecret) opened.nullifierSecret.fill(0);
+    if (!ownsSecrets) wipe(opened.nullifierSecrets);
     return opened.plaintexts;
   }
 
   destroy(): void {
     this.#destroyed = true;
-    this.#secret?.fill(0);
-    this.#secret = undefined;
+    wipe(this.#secrets ?? []);
+    this.#secrets = undefined;
   }
 
   #claim(job: Promise<OpenedUtxos>): void {
     const ready = job.then((opened) => {
-      this.#install(opened.nullifierSecret);
+      if (this.#destroyed) wipe(opened.nullifierSecrets);
+      else this.#secrets = opened.nullifierSecrets;
     });
     this.#opening = ready;
     void ready.catch(() => {
       if (this.#opening === ready) this.#opening = undefined;
     });
-  }
-
-  #install(secret: Uint8Array): void {
-    if (!this.#destroyed && this.#secret === undefined) this.#secret = secret.slice();
-    secret.fill(0);
   }
 
   #checkLive(): void {

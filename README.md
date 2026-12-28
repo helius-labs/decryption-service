@@ -1,6 +1,6 @@
 # decryption-service
 
-A sender can pay a Solana address before its owner has a shielded wallet. The decryption enclave derives the keys of that address and issues the sender a fresh AES key for each transaction. The owner signs each batch to open. The enclave returns the plaintexts encrypted to an ML-KEM-1024 key the owner's wallet just created. An owner can also export its seed and open its UTXOs without the service.
+A sender can pay a Solana address before its owner has a shielded wallet. The decryption enclave derives the keys of that address and issues the sender a fresh AES key for each transaction. The owner signs each batch to open. The enclave returns the plaintexts encrypted to an ML-KEM-1024 key the owner's wallet just created. An owner can also export its seeds and open its UTXOs without the service.
 
 The transfer publishes the recipient's Solana address. That is how the wallet finds the UTXOs.
 

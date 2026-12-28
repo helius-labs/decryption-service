@@ -47,7 +47,7 @@ fn an_encrypted_result_must_fit_the_response_ceiling() {
     };
     let response_key = FrameSecretKey::generate().public_key();
     let oversized = ServiceResult::Decrypt(DecryptedOutputs {
-        nullifier_secret: [0; 31],
+        nullifier_secrets: Vec::new(),
         plaintexts: vec![vec![0; MAX_ENCRYPTED_RESPONSE_BYTES as usize / 2]],
     });
     assert_eq!(

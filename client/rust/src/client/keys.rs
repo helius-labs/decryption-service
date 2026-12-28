@@ -1,66 +1,30 @@
-//! The keys of one send, and the keys that open an owner's UTXOs. The first `Decrypt` returns
-//! both the plaintexts and the nullifier secret; requesting the secret before opening any UTXO
-//! sends one empty `Decrypt`.
+//! Opening an owner's UTXOs, and view grants. The first `Decrypt` returns both the plaintexts and
+//! the nullifier secrets; requesting the secrets before opening any UTXO sends one empty
+//! `Decrypt`.
 
-use spr_decryption_wire::constants::SHA256_LEN;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-use spr_decryption_wire::keys::UtxoKey;
+use spr_decryption_wire::keys::NullifierSecret;
 use spr_decryption_wire::protocol::{
     accept_view_grant_window, encode_ed25519_signature, view_grant_digest, view_grant_message,
-    DecryptItem, DecryptLabel, DecryptedOutputs, IssuedKeys, Network, ViewGrant, ADDRESS_LEN,
-    NULLIFIER_SECRET_LEN, SALT_LEN, TAG_LEN,
+    DecryptItem, DecryptLabel, DecryptedOutputs, Network, ViewGrant, ADDRESS_LEN, SALT_LEN,
+    TAG_LEN,
 };
 use spr_decryption_wire::trust::NetworkTrust;
-use zeroize::{Zeroize, Zeroizing};
 
 use super::exchange::{decrypt_items_with, ExchangeClient};
 use crate::{ClientError, OwnerSigner};
 
-/// A Solana address to send to, and the tag the sender publishes with the output: its own owner
-/// tag, or the output's view tag in an anonymous transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A Solana address to send to, and the sender's owner tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recipient {
     pub address: [u8; ADDRESS_LEN],
     pub tag: [u8; TAG_LEN],
 }
 
-/// The keys of one transaction. The service never issues them again: use them once, and request
-/// new ones when the transaction is rebuilt.
-#[derive(Debug, Clone)]
-pub struct SendKeys {
-    /// Published as the transaction's salt.
-    pub salt: [u8; SALT_LEN],
-    /// In the order of the recipients asked for.
-    pub keys: Vec<RecipientKey>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RecipientKey {
-    /// Encrypts the recipient's UTXOs, with [`SendKeys::salt`] and each output's slot index.
-    pub utxo_key: UtxoKey,
-    pub nullifier_public_key: [u8; SHA256_LEN],
-}
-
-impl From<IssuedKeys> for SendKeys {
-    fn from(issued: IssuedKeys) -> Self {
-        Self {
-            salt: issued.salt,
-            keys: issued
-                .keys
-                .iter()
-                .map(|keys| RecipientKey {
-                    utxo_key: UtxoKey::from_bytes(&keys.utxo_key),
-                    nullifier_public_key: keys.nullifier_public_key,
-                })
-                .collect(),
-        }
-    }
-}
-
 /// One UTXO the service can open.
 #[derive(Debug, Clone)]
 pub struct Utxo {
-    /// Without the tag that precedes it in a confidential output.
+    /// The output's ciphertext, without `sender_index` and `encrypted_utxo_key`.
     pub ciphertext: Vec<u8>,
     /// The tag its key was requested with.
     pub tag: [u8; TAG_LEN],
@@ -73,36 +37,30 @@ pub struct Utxo {
 pub struct ServiceKeys<'a> {
     client: ExchangeClient<'a>,
     signer: &'a dyn OwnerSigner,
-    owner: [u8; ADDRESS_LEN],
     grant: Option<&'a ViewGrant>,
-    secret: Option<Zeroizing<[u8; NULLIFIER_SECRET_LEN]>>,
+    /// Empty until the first reply.
+    nullifier_secrets: Vec<NullifierSecret>,
 }
 
 impl<'a> ServiceKeys<'a> {
     pub(super) fn new(
         client: ExchangeClient<'a>,
         signer: &'a dyn OwnerSigner,
-        owner: [u8; ADDRESS_LEN],
         grant: Option<&'a ViewGrant>,
     ) -> Self {
         Self {
             client,
             signer,
-            owner,
             grant,
-            secret: None,
+            nullifier_secrets: Vec::new(),
         }
     }
 }
 
 impl ServiceKeys<'_> {
-    /// The address whose UTXOs these keys open: the signer's, or the grant owner's.
-    pub fn owner(&self) -> [u8; ADDRESS_LEN] {
-        self.owner
-    }
-
-    /// Opens `utxos` in order. The reply also carries the nullifier secret.
+    /// Opens `utxos` in order. The reply also carries the nullifier secrets.
     ///
+    /// A UTXO whose salt starts with a seed version the service does not know opens to nothing.
     /// The cipher has no authentication tag: recompute each UTXO commitment from its plaintext
     /// and discard those that do not match the chain.
     pub fn decrypt(&mut self, utxos: &[Utxo]) -> Result<Vec<Vec<u8>>, ClientError> {
@@ -114,33 +72,30 @@ impl ServiceKeys<'_> {
             .map(|utxo| DecryptItem {
                 ciphertext: utxo.ciphertext.clone(),
                 tag: utxo.tag,
-                salt: utxo.salt.to_vec(),
+                salt: utxo.salt,
                 slot_index: utxo.slot_index.into(),
                 label: DecryptLabel::Transfer,
             })
             .collect();
         let mut outputs = self.open(&items)?;
-        self.store_secret(outputs.nullifier_secret);
+        self.nullifier_secrets = std::mem::take(&mut outputs.nullifier_secrets);
         Ok(std::mem::take(&mut outputs.plaintexts))
     }
 
-    /// A copy of the nullifier secret. The caller wipes it.
+    /// The nullifier secret of each seed version. A UTXO is spent with the one whose version is
+    /// the first byte of its salt.
     ///
-    /// The first UTXO decrypt supplies it. A spend that has not opened UTXOs fetches it once.
-    pub fn nullifier_secret(&mut self) -> Result<[u8; NULLIFIER_SECRET_LEN], ClientError> {
-        if let Some(secret) = &self.secret {
-            return Ok(**secret);
+    /// The first UTXO decrypt supplies them. A spend that has not opened UTXOs fetches them once.
+    pub fn nullifier_secrets(&mut self) -> Result<Vec<NullifierSecret>, ClientError> {
+        if self.nullifier_secrets.is_empty() {
+            self.nullifier_secrets = std::mem::take(&mut self.open(&[])?.nullifier_secrets);
         }
-        let outputs = self.open(&[])?;
-        let secret = outputs.nullifier_secret;
-        self.store_secret(secret);
-        Ok(secret)
+        Ok(self.nullifier_secrets.clone())
     }
 
     fn open(&self, items: &[DecryptItem]) -> Result<DecryptedOutputs, ClientError> {
         match decrypt_items_with(self.client, self.signer, items, self.grant) {
-            Ok(mut outputs) if outputs.plaintexts.len() != items.len() => {
-                outputs.nullifier_secret.zeroize();
+            Ok(outputs) if outputs.plaintexts.len() != items.len() => {
                 Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into())
             }
             Err(ClientError::Protocol(error))
@@ -150,18 +105,10 @@ impl ServiceKeys<'_> {
                 let mut left = self.open(&items[..middle])?;
                 let mut right = self.open(&items[middle..])?;
                 left.plaintexts.append(&mut right.plaintexts);
-                right.nullifier_secret.zeroize();
                 Ok(left)
             }
             other => other,
         }
-    }
-
-    fn store_secret(&mut self, mut secret: [u8; NULLIFIER_SECRET_LEN]) {
-        if self.secret.is_none() {
-            self.secret = Some(Zeroizing::new(secret));
-        }
-        secret.zeroize();
     }
 }
 
@@ -194,12 +141,12 @@ impl SignViewGrant {
     }
 }
 
-pub(super) fn grant_owner(
+pub(super) fn accept_grant(
     grantee: &dyn OwnerSigner,
     grant: &ViewGrant,
     trust: &NetworkTrust,
     now_ms: u64,
-) -> Result<[u8; ADDRESS_LEN], ClientError> {
+) -> Result<(), ClientError> {
     let grantee_key = address_bytes(&grant.grantee)?;
     let owner = address_bytes(&grant.owner)?;
     let refusal = if grantee_key != grantee.pubkey() || owner == grantee_key {
@@ -213,7 +160,7 @@ pub(super) fn grant_owner(
         return Err(TvcError::new(code).into());
     }
     accept_view_grant_window(grant.not_before_ms, grant.expiry_ms, now_ms)?;
-    Ok(owner)
+    Ok(())
 }
 
 fn address_bytes(address: &str) -> Result<[u8; ADDRESS_LEN], ClientError> {

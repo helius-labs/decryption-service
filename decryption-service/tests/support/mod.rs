@@ -45,6 +45,7 @@ pub fn release() -> Release {
         network: Network::Devnet,
         security_domain_id: [0x11; 32],
         release_id: "release-test".to_owned(),
+        request_key_hash: None,
     }
 }
 

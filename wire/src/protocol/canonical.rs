@@ -1,29 +1,31 @@
 //! Canonical JSON writers and parsers, body sizing, digests, and off-chain messages.
 
+use std::collections::HashSet;
 use std::io::Write;
 
-use sha2::{Digest, Sha256};
+use sha3::{Digest, Sha3_256};
 
 use super::{
-    AppProof, DecryptItem, EncryptedRequest, EncryptedResponse, KeyRecipient, Network,
-    OperationKind, OperationProofPayload, RequestKeyProofPayload, ServiceOperation, ServiceRequest,
-    ServiceResult, ViewGrant, ADDRESS_LEN, DECRYPT_LABEL, EXPORT_LABEL, MAX_VIEW_GRANT_MS,
-    OWNER_SIGNATURE_LEN, SERVICE_REQUEST_DIGEST_DOMAIN, VIEW_GRANT_DIGEST_DOMAIN, VIEW_GRANT_LABEL,
+    DecryptItem, EncryptedRequest, EncryptedResponse, KeyRecipient, Network, OperationKind,
+    OperationProofPayload, RequestKeyProofPayload, ServiceOperation, ServiceRequest, ServiceResult,
+    ViewGrant, ADDRESS_LEN, DECRYPT_LABEL, EXPORT_LABEL, EXPORT_WARNING, MAX_KEY_RECIPIENTS,
+    MAX_VIEW_GRANT_MS, OWNER_SIGNATURE_LEN, SERVICE_REQUEST_DIGEST_DOMAIN,
+    VIEW_GRANT_DIGEST_DOMAIN, VIEW_GRANT_LABEL,
 };
-use crate::constants::{MAX_ENCRYPTED_REQUEST_BYTES, SHA256_LEN};
+use crate::constants::{MAX_ENCRYPTED_REQUEST_BYTES, SHA3_256_LEN};
 use crate::encoding::{
-    encode_lower_hex, parse_strict_struct, write_decimal_u64_to, write_json_str_to,
+    encode_lower_hex, jcs_serialize, parse_strict_struct, write_decimal_u64_to, write_json_str_to,
     write_lower_hex_to, HashWriter, MatchWriter,
 };
 use crate::error::{ErrorCode, TvcError};
-use crate::frame::frame_len;
+use crate::frame::FRAME_OVERHEAD;
 
 /// Bytes of `{"ciphertext":""}`, the canonical `EncryptedRequest` around its hex ciphertext.
 const ENCRYPTED_REQUEST_WRAPPER_LEN: usize = br#"{"ciphertext":""}"#.len();
 
 /// HTTP body of an `EncryptedRequest` whose ciphertext is a frame around `inner_len` bytes.
 pub fn encrypted_request_http_len(inner_len: usize) -> Result<usize, TvcError> {
-    let hex_len = frame_len(inner_len)
+    let hex_len = (inner_len + FRAME_OVERHEAD)
         .checked_mul(2)
         .ok_or_else(|| TvcError::new(ErrorCode::RequestTooLarge))?;
     ENCRYPTED_REQUEST_WRAPPER_LEN
@@ -42,6 +44,21 @@ pub fn max_inner_len() -> Result<usize, TvcError> {
 fn write_raw(out: &mut impl Write, bytes: &[u8]) -> Result<(), TvcError> {
     out.write_all(bytes)
         .map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))
+}
+
+fn write_list_jcs<W: Write, T>(
+    out: &mut W,
+    items: &[T],
+    write_item: impl Fn(&mut W, &T) -> Result<(), TvcError>,
+) -> Result<(), TvcError> {
+    write_raw(out, b"[")?;
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            write_raw(out, b",")?;
+        }
+        write_item(out, item)?;
+    }
+    write_raw(out, b"]")
 }
 
 fn write_decrypt_item_jcs(out: &mut impl Write, item: &DecryptItem) -> Result<(), TvcError> {
@@ -84,6 +101,7 @@ pub fn write_view_grant_jcs(
 }
 
 /// Borrowed view of a [`ServiceOperation`] for JCS streaming and hashing.
+#[derive(Clone, Copy)]
 pub enum ServiceOperationRef<'a> {
     EncryptionKeys {
         recipients: &'a [KeyRecipient],
@@ -109,25 +127,11 @@ impl ServiceOperationRef<'_> {
         }
     }
 
-    fn without_signature(&self) -> Self {
-        match *self {
-            Self::EncryptionKeys { recipients } => Self::EncryptionKeys { recipients },
-            Self::Decrypt {
-                signer,
-                items,
-                grant,
-                ..
-            } => Self::Decrypt {
-                signer,
-                signature: None,
-                items,
-                grant,
-            },
-            Self::Export { owner, .. } => Self::Export {
-                owner,
-                signature: None,
-            },
+    fn without_signature(mut self) -> Self {
+        if let Self::Decrypt { signature, .. } | Self::Export { signature, .. } = &mut self {
+            *signature = None;
         }
+        self
     }
 }
 
@@ -154,7 +158,7 @@ pub fn write_service_request_ref_jcs(
 /// in a single zero-allocation streaming pass.
 pub fn service_request_ref_digest_and_signed_len(
     request: &ServiceRequestRef<'_>,
-) -> Result<([u8; SHA256_LEN], usize), TvcError> {
+) -> Result<([u8; SHA3_256_LEN], usize), TvcError> {
     struct CountingHashWriter {
         hasher: HashWriter,
         len: usize,
@@ -255,18 +259,15 @@ fn write_service_request_ref_jcs_impl<W: Write>(
     write_raw(out, br#"","operation":{"#)?;
     match request.operation {
         ServiceOperationRef::EncryptionKeys { recipients } => {
-            write_raw(out, br#""recipients":["#)?;
-            for (i, recipient) in recipients.iter().enumerate() {
-                if i > 0 {
-                    write_raw(out, b",")?;
-                }
+            write_raw(out, br#""recipients":"#)?;
+            write_list_jcs(out, recipients, |out, recipient| {
                 write_raw(out, br#"{"address":"#)?;
                 write_json_str_to(out, &recipient.address)?;
                 write_raw(out, br#","tag":""#)?;
                 write_lower_hex_to(out, &recipient.tag)?;
-                write_raw(out, br#""}"#)?;
-            }
-            write_raw(out, br#"],"type":"EncryptionKeys""#)?;
+                write_raw(out, br#""}"#)
+            })?;
+            write_raw(out, br#","type":"EncryptionKeys""#)?;
         }
         ServiceOperationRef::Decrypt {
             signer,
@@ -323,36 +324,15 @@ pub fn write_encrypted_response_jcs(
 ) -> Result<(), TvcError> {
     write_raw(out, br#"{"encrypted_result":""#)?;
     write_lower_hex_to(out, &response.encrypted_result)?;
-    write_raw(out, br#"","tvc_app_proof":"#)?;
-    write_app_proof_jcs(out, &response.tvc_app_proof)?;
-    write_raw(out, b"}")
-}
-
-/// Streams an [`AppProof`] in exact RFC 8785 canonical JSON.
-pub fn write_app_proof_jcs(out: &mut impl Write, proof: &AppProof) -> Result<(), TvcError> {
-    write_raw(out, br#"{"proof_payload":"#)?;
-    write_json_str_to(out, &proof.proof_payload)?;
+    write_raw(out, br#"","tvc_app_proof":{"proof_payload":"#)?;
+    write_json_str_to(out, &response.tvc_app_proof.proof_payload)?;
     write_raw(out, br#","public_key":""#)?;
-    write_lower_hex_to(out, &proof.public_key)?;
+    write_lower_hex_to(out, &response.tvc_app_proof.public_key)?;
     write_raw(out, br#"","scheme":"#)?;
-    write_json_str_to(out, &proof.scheme)?;
+    write_json_str_to(out, &response.tvc_app_proof.scheme)?;
     write_raw(out, br#","signature":""#)?;
-    write_lower_hex_to(out, &proof.signature)?;
-    write_raw(out, br#""}"#)
-}
-
-/// Streams a [`RequestKeyProofPayload`] in exact RFC 8785 canonical JSON.
-pub fn write_request_key_proof_payload_jcs(
-    out: &mut impl Write,
-    payload: &RequestKeyProofPayload,
-) -> Result<(), TvcError> {
-    write_raw(out, br#"{"request_public_key":""#)?;
-    write_lower_hex_to(out, &payload.request_public_key)?;
-    write_raw(out, br#"","timestampMs":""#)?;
-    write_decimal_u64_to(out, payload.timestamp_ms)?;
-    write_raw(out, br#"","type":"#)?;
-    write_json_str_to(out, &payload.r#type)?;
-    write_raw(out, b"}")
+    write_lower_hex_to(out, &response.tvc_app_proof.signature)?;
+    write_raw(out, br#""}}"#)
 }
 
 /// Parses a `RequestKeyProofPayload` and refuses any encoding but its canonical one.
@@ -360,9 +340,7 @@ pub fn parse_canonical_request_key_proof_payload(
     json: &str,
 ) -> Result<RequestKeyProofPayload, TvcError> {
     let payload: RequestKeyProofPayload = parse_strict_struct(json)?;
-    let mut matcher = MatchWriter::new(json);
-    write_request_key_proof_payload_jcs(&mut matcher, &payload)?;
-    if !matcher.is_complete() {
+    if jcs_serialize(&payload)? != json {
         return Err(TvcError::new(ErrorCode::InvalidCanonicalJson));
     }
     Ok(payload)
@@ -407,7 +385,7 @@ pub fn parse_canonical_operation_proof_payload(
 /// directly over the verified canonical slices without re-encoding items.
 pub fn parse_canonical_service_request(
     json: &str,
-) -> Result<(ServiceRequest, [u8; SHA256_LEN]), TvcError> {
+) -> Result<(ServiceRequest, [u8; SHA3_256_LEN]), TvcError> {
     if json.len() > max_inner_len()? {
         return Err(TvcError::new(ErrorCode::RequestTooLarge));
     }
@@ -426,7 +404,7 @@ pub fn parse_canonical_service_request(
     if !matcher.is_complete() {
         return Err(TvcError::new(ErrorCode::InvalidCanonicalJson));
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha3_256::new();
     hasher.update(SERVICE_REQUEST_DIGEST_DOMAIN);
     hasher.update([0u8]);
     let bytes = json.as_bytes();
@@ -460,30 +438,39 @@ pub fn write_service_result_jcs(
 ) -> Result<(), TvcError> {
     match result {
         ServiceResult::EncryptionKeys(issued) => {
-            write_raw(out, br#"{"keys":["#)?;
-            for (i, keys) in issued.keys.iter().enumerate() {
-                if i > 0 {
-                    write_raw(out, b",")?;
-                }
+            write_raw(out, br#"{"keys":"#)?;
+            write_list_jcs(out, &issued.keys, |out, keys| {
                 write_raw(out, br#"{"nullifier_public_key":""#)?;
                 write_lower_hex_to(out, &keys.nullifier_public_key)?;
                 write_raw(out, br#"","utxo_key":""#)?;
-                write_lower_hex_to(out, &keys.utxo_key)?;
-                write_raw(out, br#""}"#)?;
-            }
-            write_raw(out, br#"],"salt":""#)?;
+                write_lower_hex_to(out, keys.utxo_key.as_bytes())?;
+                write_raw(out, br#""}"#)
+            })?;
+            write_raw(out, br#","salt":""#)?;
             write_lower_hex_to(out, &issued.salt)?;
             write_raw(out, br#"","type":"EncryptionKeys"}"#)
         }
-        ServiceResult::Export(exported) => {
-            write_raw(out, br#"{"type":"Export","user_seed":""#)?;
-            write_lower_hex_to(out, &exported.user_seed)?;
-            write_raw(out, br#""}"#)
+        ServiceResult::Export { user_seeds } => {
+            write_raw(out, br#"{"type":"Export","user_seeds":"#)?;
+            write_list_jcs(out, user_seeds, |out, seed| {
+                write_raw(out, br#"{"seed_version":"#)?;
+                write_decimal_u64_to(out, seed.seed_version.into())?;
+                write_raw(out, br#","user_seed":""#)?;
+                write_lower_hex_to(out, &seed.user_seed)?;
+                write_raw(out, br#""}"#)
+            })?;
+            write_raw(out, b"}")
         }
         ServiceResult::Decrypt(outputs) => {
-            write_raw(out, br#"{"nullifier_secret":""#)?;
-            write_lower_hex_to(out, &outputs.nullifier_secret)?;
-            write_raw(out, br#"","plaintexts":["#)?;
+            write_raw(out, br#"{"nullifier_secrets":"#)?;
+            write_list_jcs(out, &outputs.nullifier_secrets, |out, secret| {
+                write_raw(out, br#"{"nullifier_secret":""#)?;
+                write_lower_hex_to(out, &secret.nullifier_secret)?;
+                write_raw(out, br#"","seed_version":"#)?;
+                write_decimal_u64_to(out, secret.seed_version.into())?;
+                write_raw(out, b"}")
+            })?;
+            write_raw(out, br#","plaintexts":["#)?;
             for (i, plaintext) in outputs.plaintexts.iter().enumerate() {
                 if i > 0 {
                     write_raw(out, b",")?;
@@ -498,7 +485,7 @@ pub fn write_service_result_jcs(
 }
 
 /// `H(SERVICE_REQUEST_DIGEST_DOMAIN, JCS(request))`, without the operation's signature.
-pub fn service_request_digest(request: &ServiceRequest) -> Result<[u8; SHA256_LEN], TvcError> {
+pub fn service_request_digest(request: &ServiceRequest) -> Result<[u8; SHA3_256_LEN], TvcError> {
     let mut hasher = HashWriter::new(SERVICE_REQUEST_DIGEST_DOMAIN);
     write_service_request_jcs(&mut hasher, request, false)?;
     Ok(hasher.finalize())
@@ -508,7 +495,7 @@ pub fn service_request_digest(request: &ServiceRequest) -> Result<[u8; SHA256_LE
 pub fn decrypt_message(
     signer: &[u8; ADDRESS_LEN],
     network: Network,
-    request_digest: &[u8; SHA256_LEN],
+    request_digest: &[u8; SHA3_256_LEN],
 ) -> Vec<u8> {
     let payload = format!(
         "{DECRYPT_LABEL}/{network}/{}",
@@ -521,26 +508,38 @@ pub fn decrypt_message(
 pub fn export_message(
     owner: &[u8; ADDRESS_LEN],
     network: Network,
-    request_digest: &[u8; SHA256_LEN],
+    request_digest: &[u8; SHA3_256_LEN],
 ) -> Vec<u8> {
     let payload = format!(
-        "{EXPORT_LABEL}/{network}/{}",
+        "{EXPORT_WARNING} {EXPORT_LABEL}/{network}/{}",
         encode_lower_hex(request_digest)
     );
     offchain_message(EXPORT_LABEL, owner, &payload)
 }
 
 /// `H(VIEW_GRANT_DIGEST_DOMAIN, JCS(grant))`, without the owner's signature.
-pub fn view_grant_digest(grant: &ViewGrant) -> Result<[u8; SHA256_LEN], TvcError> {
+pub fn view_grant_digest(grant: &ViewGrant) -> Result<[u8; SHA3_256_LEN], TvcError> {
     let mut hasher = HashWriter::new(VIEW_GRANT_DIGEST_DOMAIN);
     write_view_grant_jcs(&mut hasher, grant, false)?;
     Ok(hasher.finalize())
 }
 
 /// What the owner signs for a view grant: a Solana off-chain message v0 with one signer.
-pub fn view_grant_message(owner: &[u8; ADDRESS_LEN], grant_digest: &[u8; SHA256_LEN]) -> Vec<u8> {
+pub fn view_grant_message(owner: &[u8; ADDRESS_LEN], grant_digest: &[u8; SHA3_256_LEN]) -> Vec<u8> {
     let payload = format!("{VIEW_GRANT_LABEL}/{}", encode_lower_hex(grant_digest));
     offchain_message(VIEW_GRANT_LABEL, owner, &payload)
+}
+
+/// Accept 1 to [`MAX_KEY_RECIPIENTS`] recipients, with no address and tag repeated.
+pub fn accept_key_recipients(recipients: &[KeyRecipient]) -> Result<(), TvcError> {
+    let distinct: HashSet<_> = recipients.iter().collect();
+    if recipients.is_empty()
+        || recipients.len() > MAX_KEY_RECIPIENTS
+        || distinct.len() != recipients.len()
+    {
+        return Err(TvcError::new(ErrorCode::InvalidRecipients));
+    }
+    Ok(())
 }
 
 /// Accept `now_ms` inside `[not_before_ms, expiry_ms)` when the span is at most [`MAX_VIEW_GRANT_MS`].
@@ -564,7 +563,7 @@ fn offchain_message(label: &str, signer: &[u8; ADDRESS_LEN], payload: &str) -> V
     let mut message = Vec::with_capacity(85 + payload.len());
     message.extend_from_slice(b"\xffsolana offchain");
     message.push(0); // version v0
-    message.extend_from_slice(&Sha256::digest(label.as_bytes()));
+    message.extend_from_slice(&Sha3_256::digest(label.as_bytes()));
     message.push(0); // UTF-8 format
     message.push(1); // signer count
     message.extend_from_slice(signer);

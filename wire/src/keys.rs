@@ -7,11 +7,15 @@ use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
 use hkdf::Hkdf;
+use serde::{Deserialize, Serialize};
 use sha3::Sha3_512;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::encoding::hex;
 use crate::protocol::{NULLIFIER_SECRET_LEN, SALT_LEN, TAG_LEN};
 
+/// The seed version of new keys, in the first byte of every salt.
+pub const SEED_VERSION: u8 = 1;
 pub const USER_SEED_LEN: usize = 32;
 pub const UTXO_KEY_LEN: usize = 32;
 
@@ -30,27 +34,29 @@ pub fn hkdf_sha3_512<const N: usize>(ikm: &[u8], info: &[&[u8]]) -> Zeroizing<[u
     okm
 }
 
-/// The root of one address's keys. Whoever holds it reads every UTXO encrypted to the address.
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
-pub struct UserSeed([u8; USER_SEED_LEN]);
+/// The root of one address's keys. Whoever holds it reads every UTXO encrypted to the address
+/// under its seed version.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct UserSeed {
+    pub seed_version: u8,
+    #[serde(with = "hex")]
+    pub user_seed: [u8; USER_SEED_LEN],
+}
 
 impl UserSeed {
-    pub fn from_bytes(bytes: &[u8; USER_SEED_LEN]) -> Self {
-        Self(*bytes)
-    }
-
-    pub fn as_bytes(&self) -> &[u8; USER_SEED_LEN] {
-        &self.0
-    }
-
-    pub fn nullifier_secret(&self) -> Zeroizing<[u8; NULLIFIER_SECRET_LEN]> {
-        hkdf_sha3_512(&self.0, &[NULLIFIER_KEY_LABEL])
+    pub fn nullifier_secret(&self) -> NullifierSecret {
+        NullifierSecret {
+            seed_version: self.seed_version,
+            nullifier_secret: *hkdf_sha3_512(&self.user_seed, &[NULLIFIER_KEY_LABEL]),
+        }
     }
 
     /// The key of the UTXOs sent to this address under `tag` in the transaction that publishes
-    /// `salt`.
+    /// `salt`. An owner that draws a salt for its own change sets the first byte to
+    /// `seed_version`, or the service cannot open the change.
     pub fn utxo_key(&self, tag: &[u8; TAG_LEN], salt: &[u8; SALT_LEN]) -> UtxoKey {
-        let tag_key: Zeroizing<[u8; 32]> = hkdf_sha3_512(&self.0, &[TAG_KEY_LABEL, tag]);
+        let tag_key: Zeroizing<[u8; 32]> = hkdf_sha3_512(&self.user_seed, &[TAG_KEY_LABEL, tag]);
         UtxoKey(*hkdf_sha3_512(tag_key.as_slice(), &[UTXO_KEY_LABEL, salt]))
     }
 }
@@ -61,9 +67,25 @@ impl std::fmt::Debug for UserSeed {
     }
 }
 
+/// Spends the UTXOs of one address whose salt starts with `seed_version`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct NullifierSecret {
+    pub seed_version: u8,
+    #[serde(with = "hex")]
+    pub nullifier_secret: [u8; NULLIFIER_SECRET_LEN],
+}
+
+impl std::fmt::Debug for NullifierSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NullifierSecret(..)")
+    }
+}
+
 /// Encrypts the UTXOs of one recipient in one transaction.
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
-pub struct UtxoKey([u8; UTXO_KEY_LEN]);
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct UtxoKey(#[serde(with = "hex")] [u8; UTXO_KEY_LEN]);
 
 impl UtxoKey {
     pub fn from_bytes(bytes: &[u8; UTXO_KEY_LEN]) -> Self {

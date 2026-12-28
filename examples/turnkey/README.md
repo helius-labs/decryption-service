@@ -2,7 +2,7 @@
 
 A Turnkey-managed Solana account approves decryption. The example asks the
 service for an encryption key for the account's address, as a sender does,
-encrypts a UTXO locally, then opens it and reads the nullifier secret under one
+encrypts a UTXO locally, then opens it and reads the nullifier secrets under one
 approval the account signs through Turnkey. The [spec](../../docs/spec.md) is that service.
 
 Nothing goes on chain. The released SPR SDK builds outputs for viewing keys, not

@@ -4,7 +4,7 @@
 use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::encoding::jcs_serialize;
 use spr_decryption_wire::frame::{FrameDomain, FrameSecretKey, FRAME_PUBLIC_KEY_LEN};
-use spr_decryption_wire::keys::UserSeed;
+use spr_decryption_wire::keys::{UserSeed, SEED_VERSION};
 use spr_decryption_wire::protocol::{
     max_inner_len, DecryptItem, DecryptLabel, EncryptedRequest, ServiceOperation, ServiceRequest,
     OWNER_SIGNATURE_LEN, SALT_LEN, TAG_LEN,
@@ -21,12 +21,15 @@ pub struct TransferBatch {
 
 impl TransferBatch {
     pub fn new(count: usize) -> Self {
-        let user_seed = UserSeed::from_bytes(&[3; 32]);
-        let (tag, salt) = ([2; TAG_LEN], [1; SALT_LEN]);
+        let user_seed = UserSeed {
+            seed_version: SEED_VERSION,
+            user_seed: [3; 32],
+        };
+        let (tag, salt) = ([2; TAG_LEN], [SEED_VERSION; SALT_LEN]);
         let item = DecryptItem {
             ciphertext: user_seed.utxo_key(&tag, &salt).encrypt(b"amount", &salt, 0),
             tag,
-            salt: salt.to_vec(),
+            salt,
             slot_index: 0,
             label: DecryptLabel::Transfer,
         };
@@ -62,7 +65,7 @@ impl MaxEnvelope {
                 items: vec![DecryptItem {
                     ciphertext: Vec::new(),
                     tag: [0; TAG_LEN],
-                    salt: vec![0; SALT_LEN],
+                    salt: [0; SALT_LEN],
                     slot_index: 0,
                     label: DecryptLabel::Transfer,
                 }],

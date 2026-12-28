@@ -11,11 +11,11 @@ const fixture = JSON.parse(
   readFileSync(new URL("../../../../wire/fixtures/user-keys.json", import.meta.url), "utf8"),
 ) as Record<string, string>;
 const bytes = (name: string) => decodeLowerHex(fixture[name]!);
-const seed = () => UserSeed.fromBytes(bytes("user_seed"));
+const seed = () => UserSeed.fromBytes(1, bytes("user_seed"));
 const input = { utxoKey: bytes("utxo_key"), salt: bytes("salt"), slotIndex: Number(fixture.slot_index) };
 
 it("derives the vector's nullifier secret and UTXO key", () => {
-  expect(encodeLowerHex(seed().nullifierSecret())).toBe(fixture.nullifier_secret);
+  expect(seed().nullifierSecret()).toEqual({ seedVersion: 1, nullifierSecret: bytes("nullifier_secret") });
   expect(encodeLowerHex(seed().utxoKey(bytes("tag"), bytes("salt")))).toBe(fixture.utxo_key);
   expect(encodeLowerHex(seed().toBytes())).toBe(fixture.user_seed);
 });
@@ -38,7 +38,7 @@ it("refuses inputs of the wrong length and a slot outside u32", () => {
   const one = new Uint8Array(1);
   for (const length of [0, 31, 33]) {
     const wrong = new Uint8Array(length);
-    expect(() => UserSeed.fromBytes(wrong)).toThrowError("InvalidUserSeed");
+    expect(() => UserSeed.fromBytes(1, wrong)).toThrowError("InvalidUserSeed");
     expect(() => seed().utxoKey(wrong, bytes("salt"))).toThrowError("InvalidUtxo");
     expect(() => encryptUtxo(one, { ...input, utxoKey: wrong })).toThrowError("InvalidUtxo");
   }
@@ -55,11 +55,11 @@ it("refuses inputs of the wrong length and a slot outside u32", () => {
 
 it("copies the seed in and out, wipes it on destroy, and does not print it", () => {
   const source = bytes("user_seed");
-  const held = UserSeed.fromBytes(source);
+  const held = UserSeed.fromBytes(1, source);
   source.fill(0);
   held.toBytes().fill(0);
   expect(encodeLowerHex(held.toBytes())).toBe(fixture.user_seed);
-  expect(JSON.stringify(held)).toBe("{}");
+  expect(JSON.stringify(held)).toBe('{"seedVersion":1}');
   held.destroy();
   for (const use of [
     () => held.toBytes(),

@@ -26,7 +26,7 @@ use spr_decryption_wire::crypto::{
 use spr_decryption_wire::encoding::{canonicalize_json_value, encode_lower_hex, jcs_serialize};
 use spr_decryption_wire::error::{ErrorCode, TvcError};
 use spr_decryption_wire::frame::{FrameSecretKey, FRAME_KEY_SEED_LEN, FRAME_OVERHEAD};
-use spr_decryption_wire::keys::UserSeed;
+use spr_decryption_wire::keys::{UserSeed, SEED_VERSION};
 use spr_decryption_wire::protocol::{
     encode_ed25519_signature, view_grant_digest, view_grant_message, Network, OperationKind,
     OperationProofPayload, ViewGrant, NULLIFIER_SECRET_LEN, SERVICE_PROOF_TYPE,
@@ -279,7 +279,10 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
         }),
     );
 
-    let user_seed = UserSeed::from_bytes(&[1; 32]);
+    let user_seed = UserSeed {
+        seed_version: SEED_VERSION,
+        user_seed: [1; 32],
+    };
     let (tag, salt, slot_index) = ([2; 32], [3; 16], 5);
     let utxo_plaintext = b"ten usdc, and enough bytes to span two AES blocks";
     let utxo_key = user_seed.utxo_key(&tag, &salt);
@@ -287,8 +290,8 @@ pub fn fixture_files() -> Result<BTreeMap<String, String>, TvcError> {
         "user-keys.json",
         json!({
             "id": "user-keys",
-            "user_seed": encode_lower_hex(user_seed.as_bytes()),
-            "nullifier_secret": encode_lower_hex(user_seed.nullifier_secret().as_slice()),
+            "user_seed": encode_lower_hex(&user_seed.user_seed),
+            "nullifier_secret": encode_lower_hex(&user_seed.nullifier_secret().nullifier_secret),
             "tag": encode_lower_hex(&tag),
             "salt": encode_lower_hex(&salt),
             "slot_index": slot_index.to_string(),

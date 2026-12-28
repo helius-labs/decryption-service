@@ -1,11 +1,10 @@
-use std::collections::HashSet;
-
-use spr_decryption_wire::error::{ErrorCode, TvcError};
-use spr_decryption_wire::protocol::{KeyRecipient, Network, ViewGrant, MAX_KEY_RECIPIENTS};
+use spr_decryption_wire::protocol::{
+    accept_key_recipients, EncryptionKeys, KeyRecipient, Network, ViewGrant,
+};
 use spr_decryption_wire::trust::NetworkTrust;
 
-use super::exchange::{export_user_seed, fetch_encryption_keys, ExchangeClient};
-use super::keys::{grant_owner, Recipient, SendKeys, ServiceKeys};
+use super::exchange::{export_user_seeds, fetch_encryption_keys, ExchangeClient};
+use super::keys::{accept_grant, Recipient, ServiceKeys};
 use crate::connection::{pinned_trust, require_https_origin, Session, Transport};
 use crate::{ClientError, OwnerSigner, UserSeed};
 
@@ -49,14 +48,7 @@ impl<T: Transport> OperationsClient<T> {
 
     /// Keys to encrypt the UTXOs of one transaction to 1 to 16 recipients, none of which needs a
     /// shielded wallet. The same recipient may not appear twice with one tag.
-    pub fn encryption_keys(&self, recipients: &[Recipient]) -> Result<SendKeys, ClientError> {
-        let distinct: HashSet<_> = recipients.iter().collect();
-        if recipients.is_empty()
-            || recipients.len() > MAX_KEY_RECIPIENTS
-            || distinct.len() != recipients.len()
-        {
-            return Err(TvcError::new(ErrorCode::InvalidRecipients).into());
-        }
+    pub fn encryption_keys(&self, recipients: &[Recipient]) -> Result<EncryptionKeys, ClientError> {
         let recipients: Vec<KeyRecipient> = recipients
             .iter()
             .map(|recipient| KeyRecipient {
@@ -64,20 +56,22 @@ impl<T: Transport> OperationsClient<T> {
                 tag: recipient.tag,
             })
             .collect();
-        let (issued, _) = fetch_encryption_keys(self.exchange_client(), &recipients)?;
-        Ok(issued.into())
+        accept_key_recipients(&recipients)?;
+        fetch_encryption_keys(self.exchange_client(), &recipients).map(|(keys, _)| keys)
     }
 
-    /// The seed of `owner`'s keys, for opening its UTXOs without the service. `owner` signs once.
+    /// The seeds of `owner`'s keys, one per seed version, for opening its UTXOs without the
+    /// service. `owner` signs once.
     ///
-    /// An export cannot be revoked: whoever holds the seed reads every UTXO sent to the address.
-    pub fn export_user_seed(&self, owner: &dyn OwnerSigner) -> Result<UserSeed, ClientError> {
-        export_user_seed(self.exchange_client(), owner)
+    /// An export cannot be revoked: whoever holds a seed reads every UTXO encrypted to the address
+    /// under its version.
+    pub fn export_user_seeds(&self, owner: &dyn OwnerSigner) -> Result<Vec<UserSeed>, ClientError> {
+        export_user_seeds(self.exchange_client(), owner)
     }
 
     /// Opens `signer`'s own UTXOs. Sends nothing; `signer` signs each later `Decrypt`.
     pub fn keys<'a>(&'a self, signer: &'a dyn OwnerSigner) -> ServiceKeys<'a> {
-        ServiceKeys::new(self.exchange_client(), signer, signer.pubkey(), None)
+        ServiceKeys::new(self.exchange_client(), signer, None)
     }
 
     /// Opens the UTXOs of the grant's owner. Sends nothing; `grantee` signs each later `Decrypt`.
@@ -87,11 +81,10 @@ impl<T: Transport> OperationsClient<T> {
         grant: &'a ViewGrant,
     ) -> Result<ServiceKeys<'a>, ClientError> {
         let session = &self.session;
-        let owner = grant_owner(grantee, grant, session.trust(), session.now_ms())?;
+        accept_grant(grantee, grant, session.trust(), session.now_ms())?;
         Ok(ServiceKeys::new(
             self.exchange_client(),
             grantee,
-            owner,
             Some(grant),
         ))
     }

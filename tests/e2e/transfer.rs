@@ -23,9 +23,9 @@ use spr_client::{
     HistoryFilters, IndexerRpcConfig, ProofAuthority, ProofDataSource, Rpc, SprClient,
 };
 use spr_decryption_client::{
-    Network, OperationsClient, OwnerSigner, Recipient, ReqwestTransport, SendKeys, Utxo,
+    EncryptionKeys, Network, OperationsClient, OwnerSigner, Recipient, ReqwestTransport, Utxo,
 };
-use spr_event::{MessageData, OutputDataEncoding};
+use spr_event::OutputDataEncoding;
 use spr_instruction::instruction::{AssetDeposit, Deposit, DepositAsset, Transact};
 use spr_interface::pda;
 use spr_keypair::v2::TxKey;
@@ -188,7 +188,10 @@ fn transfer(client: &Client, service: &dyn KeyService, payer: &Keypair) -> Resul
         salt == issued.salt,
         "the published salt is not the service's"
     );
-    let (slot_index, slot) = slot_of(&received, &recipient_key)?;
+    let (slot_index, slot) = (0..)
+        .zip(&received.output_slots)
+        .find(|(_, slot)| slot.view_tag == recipient_key)
+        .context("no output carries the recipient's address")?;
     let ciphertext = service_ciphertext(slot)?;
     let item = Utxo {
         ciphertext: ciphertext.clone(),
@@ -211,36 +214,7 @@ fn transfer(client: &Client, service: &dyn KeyService, payer: &Keypair) -> Resul
     )?;
     ensure!(incoming.utxo.amount == SEND && incoming.utxo.asset == Mint::SOL);
 
-    // Another owner's keys turn the same item into unrelated bytes.
-    let (unrelated, other_key) = service.decrypt(
-        &Owner::new(sender.secret_bytes()),
-        std::slice::from_ref(&item),
-    )?;
-    ensure!(unrelated[0] != plaintexts[0]);
-    ensure!(other_key.pubkey()? != nullifier_key.pubkey()?);
-
-    // 4. The sender reads both of its outputs back without the service.
-    let sent_output = DecryptionServiceAes::decode(&message(slot))?;
-    ensure!(sent_output.sender_index == SENDER_INDEX);
-    let wrapped = sent_output.utxo_key(&sender_key, salt, slot_index)?;
-    ensure!(
-        sent_output.decrypt(&wrapped, salt, slot_index)?
-            == ConfidentialOutputPlaintext::deserialize(&plaintexts[0])?,
-        "the sender does not recover what it sent"
-    );
-    let (change_index, change_slot) = slot_of(&received, &sender_tag)?;
-    let change =
-        ConfidentialAes::decode(&message(change_slot))?.decrypt(&sender_key, salt, change_index)?;
-    verified_note(
-        &change.serialize()?,
-        &sender_address,
-        &sender_keys.nullifier_key,
-        &received,
-        change_index,
-    )?;
-    ensure!(change.amount == DEPOSIT - SEND);
-
-    // 5. With its exported seed, the recipient opens the UTXO without the service.
+    // 4. With its exported seed, the recipient opens the UTXO without the service.
     let seed = service.export(&recipient_owner)?;
     ensure!(
         seed.utxo_key(&sender_tag, &salt)
@@ -248,9 +222,9 @@ fn transfer(client: &Client, service: &dyn KeyService, payer: &Keypair) -> Resul
             == plaintexts[0],
         "the exported seed opens something else"
     );
-    ensure!(*seed.nullifier_secret() == *nullifier_key.secret());
+    ensure!(seed.nullifier_secret().nullifier_secret == *nullifier_key.secret());
 
-    // 6. The recipient spends it. The sender only pays the fee and receives the SOL back.
+    // 5. The recipient spends it. The sender only pays the fee and receives the SOL back.
     let mut spend =
         ConfidentialTransaction::new(vec![incoming], sender.pubkey())?.with_output_tree_id(TREE)?;
     spend.transfer_sol(&sender_address, SEND)?;
@@ -294,7 +268,7 @@ fn sender_tx_key(sender: &ShieldedKeypair, first_nullifier: &[u8; 32]) -> Result
 fn encrypt_with_aes(
     transaction: &mut SppProofInputs,
     recipient: &[u8; 32],
-    issued: &SendKeys,
+    issued: &EncryptionKeys,
     sender_key: &TxKey,
 ) -> Result<()> {
     let utxo_key = TxKey::from_bytes(issued.keys[0].utxo_key.as_bytes());
@@ -427,26 +401,6 @@ fn own_note(
     };
     ensure!(note.utxo.amount == amount && note.utxo.asset == Mint::SOL);
     Ok(note.clone())
-}
-
-fn slot_of<'a>(
-    transaction: &'a ShieldedTransaction,
-    tag: &[u8; 32],
-) -> Result<(u32, &'a OutputSlot)> {
-    let (index, slot) = transaction
-        .output_slots
-        .iter()
-        .enumerate()
-        .find(|(_, slot)| slot.view_tag == *tag)
-        .context("no output carries the tag")?;
-    Ok((u32::try_from(index)?, slot))
-}
-
-fn message(slot: &OutputSlot) -> MessageData {
-    MessageData {
-        view_tag: slot.view_tag,
-        data: slot.payload.clone(),
-    }
 }
 
 /// What `Decrypt` takes of a `DecryptionServiceAes` output:

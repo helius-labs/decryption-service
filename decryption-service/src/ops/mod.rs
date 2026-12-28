@@ -5,13 +5,12 @@ pub(crate) mod cipher;
 pub(crate) mod envelope;
 pub(crate) mod keys;
 
-use std::collections::HashSet;
-
 use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::frame::FramePublicKey;
+use spr_decryption_wire::keys::SEED_VERSION;
 use spr_decryption_wire::protocol::{
-    DecryptedOutputs, ExportedSeed, IssuedKeys, KeyRecipient, RecipientKeys, ServiceOperation,
-    ServiceResult, MAX_KEY_RECIPIENTS, SALT_LEN,
+    accept_key_recipients, export_message, DecryptedOutputs, EncryptionKeys, KeyRecipient,
+    RecipientKeys, ServiceOperation, ServiceResult, SALT_LEN,
 };
 
 use crate::enclave::Service;
@@ -31,10 +30,7 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Operatio
 
     let result = match &request.operation {
         ServiceOperation::EncryptionKeys { recipients } => {
-            // The salt is drawn here and never taken from a request, so no request can ask for
-            // the key of a UTXO that already exists.
-            let salt = *qos_p256::bytes_os_rng::<SALT_LEN>();
-            ServiceResult::EncryptionKeys(issue_keys(service, recipients, salt)?)
+            ServiceResult::EncryptionKeys(issue_keys(service, recipients)?)
         }
         ServiceOperation::Decrypt {
             signer,
@@ -57,16 +53,18 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Operatio
             let user_seed = keys::user_seed(&service.service_seed, &address);
             let plaintexts = open_ciphertexts(&user_seed, items)?;
             ServiceResult::Decrypt(DecryptedOutputs {
-                nullifier_secret: *user_seed.nullifier_secret(),
+                nullifier_secrets: vec![user_seed.nullifier_secret()],
                 plaintexts,
             })
         }
         ServiceOperation::Export { owner, signature } => {
-            let address =
-                auth::verify_export(owner, signature, service.release.network, &request_digest)?;
-            ServiceResult::Export(ExportedSeed {
-                user_seed: *keys::user_seed(&service.service_seed, &address).as_bytes(),
-            })
+            // There is no grant for a user seed: only the owner itself exports it.
+            let address = auth::verify_signer(owner, signature, |owner| {
+                export_message(owner, service.release.network, &request_digest)
+            })?;
+            ServiceResult::Export {
+                user_seeds: vec![keys::user_seed(&service.service_seed, &address)],
+            }
         }
     };
     seal_response(
@@ -82,27 +80,22 @@ pub(crate) fn execute(service: &Service, body: &[u8]) -> Result<String, Operatio
 fn issue_keys(
     service: &Service,
     recipients: &[KeyRecipient],
-    salt: [u8; SALT_LEN],
-) -> Result<IssuedKeys, OperationError> {
-    let mut seen = HashSet::new();
-    if recipients.is_empty()
-        || recipients.len() > MAX_KEY_RECIPIENTS
-        || !recipients
-            .iter()
-            .all(|recipient| seen.insert((&recipient.address, &recipient.tag)))
-    {
-        return Err(OperationError::Invalid);
-    }
+) -> Result<EncryptionKeys, OperationError> {
+    accept_key_recipients(recipients).map_err(|_| OperationError::Invalid)?;
+    // The salt is drawn here and never taken from a request, so no request can ask for the key of
+    // a UTXO that already exists.
+    let mut salt = *qos_p256::bytes_os_rng::<SALT_LEN>();
+    salt[0] = SEED_VERSION;
     let keys = recipients
         .iter()
         .map(|recipient| {
             let address = auth::address_key(&recipient.address)?.to_bytes();
             let user_seed = keys::user_seed(&service.service_seed, &address);
             Ok(RecipientKeys {
-                utxo_key: *user_seed.utxo_key(&recipient.tag, &salt).as_bytes(),
+                utxo_key: user_seed.utxo_key(&recipient.tag, &salt),
                 nullifier_public_key: keys::nullifier_public_key(&user_seed)?,
             })
         })
         .collect::<Result<_, OperationError>>()?;
-    Ok(IssuedKeys { salt, keys })
+    Ok(EncryptionKeys { salt, keys })
 }

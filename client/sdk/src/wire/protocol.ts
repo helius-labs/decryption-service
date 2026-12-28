@@ -1,4 +1,4 @@
-import { sha256 } from "@noble/hashes/sha2";
+import { sha3_256 } from "@noble/hashes/sha3";
 import { concatBytes } from "@noble/hashes/utils";
 
 import {
@@ -14,6 +14,9 @@ export const SERVICE_PROOF_TYPE = "spr.decryption_service.v1";
 const SERVICE_REQUEST_DIGEST_DOMAIN = "SPR_DECRYPTION_SERVICE_REQUEST_V1";
 const DECRYPT_LABEL = "TSPP/decryption-service/decrypt/v1";
 const EXPORT_LABEL = "TSPP/decryption-service/export/v1";
+/** Shown to the owner in front of `EXPORT_LABEL`. */
+const EXPORT_WARNING =
+  "WARNING: this exports the key to all past and future private payments to this address. Whoever receives it can read them, and this cannot be undone.";
 const VIEW_GRANT_LABEL = "TSPP/decryption-service/view-grant/v1";
 const VIEW_GRANT_DIGEST_DOMAIN = "SPR_DECRYPTION_SERVICE_VIEW_GRANT_V1";
 /** Longest accepted view-grant window. The enclave stores nothing, so expiry is the only revocation. */
@@ -42,7 +45,7 @@ export type OperationKind = "ServiceEncryptionKeys" | "ServiceDecrypt" | "Servic
  * cipher's output, which the caller decodes; the enclave interprets nothing.
  */
 export type DecryptItem = {
-  /** Without the tag that precedes it in a confidential output. */
+  /** The output's ciphertext, without `sender_index` and `encrypted_utxo_key`. */
   ciphertext: string;
   /** The tag the UTXO key was requested with. */
   tag: string;
@@ -52,7 +55,7 @@ export type DecryptItem = {
   label: "Transfer";
 };
 
-/** A base58 address to send to, and the tag the sender publishes with the output. */
+/** A base58 address to send to, and the sender's owner tag. */
 export type KeyRecipient = {
   readonly address: string;
   readonly tag: string;
@@ -95,7 +98,7 @@ export type ServiceRequest = {
 export type ServiceResult =
   | {
       readonly type: "EncryptionKeys";
-      /** Published as the transaction's salt. */
+      /** Published as the transaction's salt. Its first byte is the seed version. */
       readonly salt: string;
       /** In the order of the request's `recipients`. */
       readonly keys: readonly {
@@ -105,14 +108,22 @@ export type ServiceResult =
     }
   | {
       readonly type: "Decrypt";
-      readonly nullifier_secret: string;
-      /** In the order of the request's `items`. */
+      /** One per seed version. */
+      readonly nullifier_secrets: readonly {
+        readonly seed_version: number;
+        readonly nullifier_secret: string;
+      }[];
+      /** In the order of the request's `items`. Empty for an item with an unknown seed version. */
       readonly plaintexts: readonly string[];
     }
-  | { readonly type: "Export"; readonly user_seed: string };
+  | {
+      readonly type: "Export";
+      /** One per seed version. */
+      readonly user_seeds: readonly { readonly seed_version: number; readonly user_seed: string }[];
+    };
 
 function domainSeparatedHash(domain: string, payload: Uint8Array): Uint8Array {
-  return sha256(concatBytes(te.encode(domain), Uint8Array.of(0), payload));
+  return sha3_256(concatBytes(te.encode(domain), Uint8Array.of(0), payload));
 }
 
 export function resultDigest(encryptedResult: Uint8Array): Uint8Array {
@@ -172,7 +183,9 @@ export function exportMessage(
   network: Network,
   requestDigest: Uint8Array,
 ): Uint8Array {
-  const payload = te.encode(`${EXPORT_LABEL}/${network}/${encodeLowerHex(requestDigest)}`);
+  const payload = te.encode(
+    `${EXPORT_WARNING} ${EXPORT_LABEL}/${network}/${encodeLowerHex(requestDigest)}`,
+  );
   return offchainMessage(EXPORT_LABEL, owner, payload);
 }
 
@@ -219,7 +232,7 @@ function offchainMessage(label: string, signer: Uint8Array, payload: Uint8Array)
     Uint8Array.of(0xff),
     SOLANA_OFFCHAIN_PREFIX,
     Uint8Array.of(0),
-    sha256(te.encode(label)),
+    sha3_256(te.encode(label)),
     Uint8Array.of(0, 1),
     signer,
     Uint8Array.of(payload.length & 0xff, payload.length >> 8),

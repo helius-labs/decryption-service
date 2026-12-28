@@ -2,28 +2,35 @@
 
 use crate::encoding::{jcs_serialize, parse_strict_json, parse_strict_struct};
 use crate::error::ErrorCode;
+use crate::keys::{NullifierSecret, UserSeed, UtxoKey};
 use crate::protocol::{
     parse_canonical_operation_proof_payload, parse_canonical_request_key_proof_payload,
     parse_canonical_service_request, parse_canonical_service_result, write_encrypted_request_jcs,
-    write_encrypted_response_jcs, write_operation_proof_payload_jcs,
-    write_request_key_proof_payload_jcs, write_service_request_jcs, write_service_result_jcs,
-    write_view_grant_jcs, AppProof, DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedRequest,
-    EncryptedResponse, ExportedSeed, IssuedKeys, KeyRecipient, Network, OperationKind,
-    OperationProofPayload, RecipientKeys, RequestKeyProofPayload, ServiceOperation, ServiceRequest,
-    ServiceResult, ViewGrant,
+    write_encrypted_response_jcs, write_operation_proof_payload_jcs, write_service_request_jcs,
+    write_service_result_jcs, write_view_grant_jcs, AppProof, DecryptItem, DecryptLabel,
+    DecryptedOutputs, EncryptedRequest, EncryptedResponse, EncryptionKeys, KeyRecipient, Network,
+    OperationKind, OperationProofPayload, RecipientKeys, RequestKeyProofPayload, ServiceOperation,
+    ServiceRequest, ServiceResult, ViewGrant,
 };
 
 #[test]
 fn results_encode_plaintexts_as_lowercase_hex_strings() {
     let decrypt = ServiceResult::Decrypt(DecryptedOutputs {
-        nullifier_secret: [0xab; 31],
+        nullifier_secrets: vec![NullifierSecret {
+            seed_version: 1,
+            nullifier_secret: [0xab; 31],
+        }],
         plaintexts: vec![vec![1, 2], Vec::new()],
     });
     let json = serde_json::to_string(&decrypt).unwrap();
     assert_eq!(
         json,
         format!(
-            r#"{{"type":"Decrypt","nullifier_secret":"{}","plaintexts":["0102",""]}}"#,
+            concat!(
+                r#"{{"type":"Decrypt","#,
+                r#""nullifier_secrets":[{{"seed_version":1,"nullifier_secret":"{}"}}],"#,
+                r#""plaintexts":["0102",""]}}"#
+            ),
             "ab".repeat(31)
         )
     );
@@ -100,7 +107,7 @@ fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
     let item = DecryptItem {
         ciphertext: vec![1, 2, 3],
         tag: [4; 32],
-        salt: vec![5; 32],
+        salt: [5; 16],
         slot_index: 9,
         label: DecryptLabel::Transfer,
     };
@@ -168,24 +175,34 @@ fn streaming_jcs_writers_match_general_jcs_for_all_wire_structs() {
     }
 
     for result in [
-        ServiceResult::EncryptionKeys(IssuedKeys {
+        ServiceResult::EncryptionKeys(EncryptionKeys {
             salt: [0x11; 16],
             keys: vec![
                 RecipientKeys {
-                    utxo_key: [0x12; 32],
+                    utxo_key: UtxoKey::from_bytes(&[0x12; 32]),
                     nullifier_public_key: [0x22; 32],
                 },
                 RecipientKeys {
-                    utxo_key: [0x13; 32],
+                    utxo_key: UtxoKey::from_bytes(&[0x13; 32]),
                     nullifier_public_key: [0x23; 32],
                 },
             ],
         }),
-        ServiceResult::Export(ExportedSeed {
-            user_seed: [0x44; 32],
-        }),
+        ServiceResult::Export {
+            user_seeds: [1, 2]
+                .map(|seed_version| UserSeed {
+                    seed_version,
+                    user_seed: [0x44; 32],
+                })
+                .to_vec(),
+        },
         ServiceResult::Decrypt(DecryptedOutputs {
-            nullifier_secret: [0x33; 31],
+            nullifier_secrets: [1, 2]
+                .map(|seed_version| NullifierSecret {
+                    seed_version,
+                    nullifier_secret: [0x33; 31],
+                })
+                .to_vec(),
             plaintexts: vec![vec![0x01, 0x02], Vec::new(), vec![0xff]],
         }),
     ] {
@@ -284,9 +301,6 @@ fn the_request_key_payload_is_canonical_and_strict() {
         r#"{"request_public_key":"ababab","timestampMs":"7","#,
         r#""type":"spr.decryption_service.request_key.v1"}"#,
     );
-    let mut written = Vec::new();
-    write_request_key_proof_payload_jcs(&mut written, &payload).unwrap();
-    assert_eq!(String::from_utf8(written).unwrap(), canonical);
     assert_eq!(jcs_serialize(&payload).unwrap(), canonical);
     assert_eq!(
         parse_canonical_request_key_proof_payload(canonical).unwrap(),
@@ -309,20 +323,26 @@ fn the_request_key_payload_is_canonical_and_strict() {
 #[test]
 fn results_do_not_print_secrets() {
     for result in [
-        ServiceResult::EncryptionKeys(IssuedKeys {
+        ServiceResult::EncryptionKeys(EncryptionKeys {
             salt: [0; 16],
             keys: vec![RecipientKeys {
-                utxo_key: [77; 32],
-                nullifier_public_key: [77; 32],
+                utxo_key: UtxoKey::from_bytes(&[77; 32]),
+                nullifier_public_key: [0; 32],
             }],
         }),
         ServiceResult::Decrypt(DecryptedOutputs {
-            nullifier_secret: [77; 31],
+            nullifier_secrets: vec![NullifierSecret {
+                seed_version: 1,
+                nullifier_secret: [77; 31],
+            }],
             plaintexts: vec![vec![77]],
         }),
-        ServiceResult::Export(ExportedSeed {
-            user_seed: [77; 32],
-        }),
+        ServiceResult::Export {
+            user_seeds: vec![UserSeed {
+                seed_version: 1,
+                user_seed: [77; 32],
+            }],
+        },
     ] {
         assert!(!format!("{result:?}").contains("77"));
     }

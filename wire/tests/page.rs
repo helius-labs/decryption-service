@@ -6,7 +6,8 @@ use spr_decryption_wire::constants::{
 };
 use spr_decryption_wire::encoding::jcs_serialize;
 use spr_decryption_wire::error::{ErrorCode, TvcError};
-use spr_decryption_wire::frame::{frame_len, FRAME_PUBLIC_KEY_LEN};
+use spr_decryption_wire::frame::{FRAME_OVERHEAD, FRAME_PUBLIC_KEY_LEN};
+use spr_decryption_wire::keys::{NullifierSecret, SEED_VERSION};
 use spr_decryption_wire::protocol::{
     encrypted_request_http_len, max_inner_len, parse_canonical_service_request, AppProof,
     DecryptItem, DecryptLabel, DecryptedOutputs, EncryptedResponse, KeyRecipient, OperationKind,
@@ -31,7 +32,7 @@ pub fn page_decrypt_request() -> ServiceRequest {
     let item = DecryptItem {
         ciphertext: vec![0; EMPTY_RECIPIENT_CIPHERTEXT_LEN],
         tag: [0; TAG_LEN],
-        salt: vec![0; SALT_LEN],
+        salt: [0; SALT_LEN],
         slot_index: u64::MAX,
         label: DecryptLabel::Transfer,
     };
@@ -50,7 +51,10 @@ pub fn page_decrypt_request() -> ServiceRequest {
 /// Canonical result for the same page: 50-byte plaintexts and the nullifier secret.
 fn page_decrypt_result() -> ServiceResult {
     ServiceResult::Decrypt(DecryptedOutputs {
-        nullifier_secret: [0; NULLIFIER_SECRET_LEN],
+        nullifier_secrets: vec![NullifierSecret {
+            seed_version: SEED_VERSION,
+            nullifier_secret: [0; NULLIFIER_SECRET_LEN],
+        }],
         plaintexts: vec![vec![0; EMPTY_RECIPIENT_CIPHERTEXT_LEN]; UTXOS_PER_SIGNATURE],
     })
 }
@@ -74,7 +78,7 @@ fn page_encrypted_response_len() -> Result<usize, TvcError> {
         timestamp_ms: u64::MAX,
     })?;
     let response = EncryptedResponse {
-        encrypted_result: vec![0; frame_len(result.len())],
+        encrypted_result: vec![0; result.len() + FRAME_OVERHEAD],
         tvc_app_proof: AppProof {
             scheme: TVC_APP_PROOF_SCHEME.to_owned(),
             public_key: vec![0x04; QOS_P256_PUBLIC_LEN],
@@ -100,7 +104,7 @@ fn an_empty_page_fits_under_the_cap_and_the_reply_is_smaller() {
         response <= request,
         "page reply {response} exceeds the request body {request}"
     );
-    assert!(frame_len(reply.len()) as u64 <= MAX_ENCRYPTED_RESPONSE_BYTES);
+    assert!((reply.len() + FRAME_OVERHEAD) as u64 <= MAX_ENCRYPTED_RESPONSE_BYTES);
 }
 
 #[test]

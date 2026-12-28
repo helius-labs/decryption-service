@@ -5,10 +5,10 @@ use serde_json::Value;
 use spr_decryption_wire::encoding::{decode_lower_hex, jcs_serialize};
 use spr_decryption_wire::error::ErrorCode;
 use spr_decryption_wire::frame::{
-    frame_len, FrameDomain, FramePublicKey, FrameSecretKey, FRAME_OVERHEAD, FRAME_PUBLIC_KEY_LEN,
+    FrameDomain, FramePublicKey, FrameSecretKey, FRAME_OVERHEAD, FRAME_PUBLIC_KEY_LEN,
     KEM_CIPHERTEXT_LEN,
 };
-use spr_decryption_wire::keys::{UserSeed, UtxoKey};
+use spr_decryption_wire::keys::{NullifierSecret, UserSeed, UtxoKey, SEED_VERSION};
 use spr_decryption_wire::protocol::{encrypted_request_http_len, EncryptedRequest};
 
 fn bytes(value: &Value) -> Vec<u8> {
@@ -36,7 +36,7 @@ fn the_committed_frames_open_with_their_key_and_domain_only() {
         receiver.public_key().to_bytes(),
         bytes(&fixture["receiver_public_key"])
     );
-    assert_eq!(request.len(), frame_len(plaintext.len()));
+    assert_eq!(request.len(), plaintext.len() + FRAME_OVERHEAD);
 
     for (domain, own, other) in [
         (FrameDomain::Request, &request, &response),
@@ -99,7 +99,7 @@ fn frame_and_body_sizing_match_sealed_frames() {
         };
         let ciphertext = seal();
         assert_ne!(ciphertext, seal(), "each frame has its own shared secret");
-        assert_eq!(ciphertext.len(), frame_len(plaintext_len));
+        assert_eq!(ciphertext.len(), plaintext_len + FRAME_OVERHEAD);
         assert_eq!(
             receiver
                 .open(FrameDomain::Request, &ciphertext)
@@ -174,14 +174,20 @@ fn user_keys_and_the_utxo_cipher_match_an_independent_implementation() {
         assert_eq!(fixture[field], value, "{field}");
     }
 
-    let seed = UserSeed::from_bytes(&array(&fixture["user_seed"]));
+    let seed = UserSeed {
+        seed_version: SEED_VERSION,
+        user_seed: array(&fixture["user_seed"]),
+    };
     let (tag, salt) = (array(&fixture["tag"]), array(&fixture["salt"]));
     let slot = fixture["slot_index"].as_str().unwrap().parse().unwrap();
     let plaintext = bytes(&fixture["plaintext"]);
     let ciphertext = bytes(&fixture["ciphertext"]);
     assert_eq!(
-        *seed.nullifier_secret(),
-        array(&fixture["nullifier_secret"])
+        seed.nullifier_secret(),
+        NullifierSecret {
+            seed_version: SEED_VERSION,
+            nullifier_secret: array(&fixture["nullifier_secret"]),
+        }
     );
     let key = seed.utxo_key(&tag, &salt);
     assert_eq!(key, UtxoKey::from_bytes(&array(&fixture["utxo_key"])));

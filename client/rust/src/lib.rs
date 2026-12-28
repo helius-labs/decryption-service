@@ -2,8 +2,9 @@
 //!
 //! A sender calls [`OperationsClient::encryption_keys`] for the keys of one transaction. An
 //! owner opens its UTXOs through `keys`, a grantee through `keys_for`, both via [`ServiceKeys`].
-//! [`OperationsClient::export_user_seed`] returns the [`UserSeed`] an owner needs to do without
-//! the service. [`SignViewGrant`] creates an owner-signed view grant for up to 30 minutes.
+//! [`OperationsClient::export_user_seeds`] returns what an owner needs to do without the service:
+//! one [`UserSeed`] per seed version. [`SignViewGrant`] creates an owner-signed view grant for up
+//! to 30 minutes.
 //!
 //! Requests are encrypted to the request key pinned for the network, and replies to a fresh
 //! ML-KEM-1024 key. Every reply carries the replica's Boot Proof and is checked against the
@@ -22,11 +23,9 @@ mod error;
 #[cfg(feature = "operator")]
 pub mod operator;
 
-pub use client::{
-    OperationsClient, Recipient, RecipientKey, SendKeys, ServiceKeys, SignViewGrant, Utxo,
-};
+pub use client::{OperationsClient, Recipient, ServiceKeys, SignViewGrant, Utxo};
 pub use connection::{pinned_trust, ReqwestTransport, Transport};
 pub use error::{ClientError, OwnerSigner};
-pub use spr_decryption_wire::keys::{UserSeed, UtxoKey};
-pub use spr_decryption_wire::protocol::{Network, ViewGrant};
+pub use spr_decryption_wire::keys::{NullifierSecret, UserSeed, UtxoKey};
+pub use spr_decryption_wire::protocol::{EncryptionKeys, Network, RecipientKeys, ViewGrant};
 pub use spr_decryption_wire::trust::NetworkTrust;

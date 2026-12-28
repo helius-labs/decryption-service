@@ -130,11 +130,6 @@ impl FrameSecretKey {
     }
 }
 
-/// Bytes of a frame around `plaintext_len` bytes.
-pub const fn frame_len(plaintext_len: usize) -> usize {
-    plaintext_len + FRAME_OVERHEAD
-}
-
 fn frame_okm(
     shared_secret: &[u8; 32],
     domain: FrameDomain,

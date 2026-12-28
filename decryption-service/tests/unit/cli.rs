@@ -41,6 +41,17 @@ fn launch_arguments_require_a_host_and_a_port() {
         assert_eq!(error.kind(), ErrorKind::ValueValidation, "{invalid:?}");
     }
 
+    let hash = "22".repeat(32);
+    let args: Vec<_> = ARGS
+        .into_iter()
+        .chain([("--request-key-hash", hash.as_str())])
+        .collect();
+    assert_eq!(cli.release.request_key_hash, None);
+    assert_eq!(
+        parse(&args).unwrap().release.request_key_hash,
+        Some([0x22; 32])
+    );
+
     // The arguments a release no longer takes are refused, so an old manifest cannot start it.
     for removed in [
         ("--quorum-key-id", "quorum-test"),

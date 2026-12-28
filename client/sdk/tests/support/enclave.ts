@@ -14,6 +14,7 @@ import {
 import { signP256Message } from "./p256.js";
 
 const te = new TextEncoder();
+const SEED_VERSION = 1;
 const OPERATION_KINDS = {
   EncryptionKeys: "ServiceEncryptionKeys",
   Decrypt: "ServiceDecrypt",
@@ -22,7 +23,7 @@ const OPERATION_KINDS = {
 
 /** The user seed the test enclave derives for a base58 address. */
 export function testUserSeed(address: string): UserSeed {
-  return UserSeed.fromBytes(sha256(te.encode(`user-seed/${address}`)));
+  return UserSeed.fromBytes(SEED_VERSION, sha256(te.encode(`user-seed/${address}`)));
 }
 
 /** The request inside an encrypted request body. */
@@ -38,6 +39,7 @@ export function resultOf({ operation }: ServiceRequest): ServiceResult {
   switch (operation.type) {
     case "EncryptionKeys": {
       const salt = new Uint8Array(16).fill(0x5a);
+      salt[0] = SEED_VERSION;
       return {
         type: "EncryptionKeys",
         salt: encodeLowerHex(salt),
@@ -51,9 +53,12 @@ export function resultOf({ operation }: ServiceRequest): ServiceResult {
       const seed = testUserSeed(operation.grant?.owner ?? operation.signer);
       return {
         type: "Decrypt",
-        nullifier_secret: encodeLowerHex(seed.nullifierSecret()),
+        nullifier_secrets: [
+          { seed_version: SEED_VERSION, nullifier_secret: encodeLowerHex(seed.nullifierSecret().nullifierSecret) },
+        ],
         plaintexts: operation.items.map((item) => {
           const salt = decodeLowerHex(item.salt);
+          if (salt[0] !== SEED_VERSION) return "";
           const utxoKey = seed.utxoKey(decodeLowerHex(item.tag), salt);
           const slotIndex = Number(item.slot_index);
           return encodeLowerHex(decryptUtxo(decodeLowerHex(item.ciphertext), { utxoKey, salt, slotIndex }));
@@ -61,7 +66,12 @@ export function resultOf({ operation }: ServiceRequest): ServiceResult {
       };
     }
     case "Export":
-      return { type: "Export", user_seed: encodeLowerHex(testUserSeed(operation.owner).toBytes()) };
+      return {
+        type: "Export",
+        user_seeds: [
+          { seed_version: SEED_VERSION, user_seed: encodeLowerHex(testUserSeed(operation.owner).toBytes()) },
+        ],
+      };
   }
 }
 

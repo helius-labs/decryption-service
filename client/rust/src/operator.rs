@@ -55,7 +55,7 @@ pub fn fetch_request_key(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RequestKeyAnswer {
     app_proof: AppProof,
-    boot_proof: Option<WireBootProof>,
+    boot_proof: WireBootProof,
 }
 
 pub(crate) fn verify_request_key(
@@ -67,7 +67,8 @@ pub(crate) fn verify_request_key(
     let text =
         std::str::from_utf8(body).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
     let answer: RequestKeyAnswer = parse_strict_struct(text)?;
-    let boot = decode_boot_proof(answer.boot_proof.as_ref())?;
+    let boot = decode_boot_proof(&answer.boot_proof)
+        .ok_or(TvcError::new(ErrorCode::BootProofUnverified))?;
     let app_proof_key = verify_app_signature(&answer.app_proof)?;
     let verified = verify_boot_proof(root_der, &app_proof_key, &boot, trust, now_ms)?;
     let payload = parse_canonical_request_key_proof_payload(&answer.app_proof.proof_payload)?;
@@ -83,8 +84,8 @@ pub(crate) fn verify_request_key(
 
 /// Posts one `EncryptionKeys` probe to `POST <endpoint>/v1/decryption/operations` with no API key
 /// and verifies the reply exactly as a client pinned to `trust` does: Boot Proof, App Proof, and
-/// a result only a holder of the pinned request key could have produced. Returns the hash of the manifest
-/// the replica runs, for the caller to compare with the deployment it expects.
+/// a result only a holder of the pinned request key could have produced. Returns the hash of the
+/// manifest the replica runs, for the caller to compare with the deployment it expects.
 pub fn verify_live_replica(
     endpoint: &str,
     trust: &NetworkTrust,

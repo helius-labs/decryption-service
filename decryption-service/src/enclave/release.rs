@@ -9,14 +9,18 @@ pub struct Release {
     #[arg(long)]
     pub network: Network,
 
-    #[arg(long, value_parser = security_domain_id)]
+    #[arg(long, value_parser = bytes32)]
     pub security_domain_id: [u8; 32],
 
     #[arg(long, value_parser = nonempty)]
     pub release_id: String,
+
+    /// SHA3-256 of the request public key the release must derive.
+    #[arg(long, value_parser = bytes32)]
+    pub request_key_hash: Option<[u8; 32]>,
 }
 
-fn security_domain_id(value: &str) -> Result<[u8; 32], String> {
+fn bytes32(value: &str) -> Result<[u8; 32], String> {
     decode_lower_hex_array(value)
         .map_err(|_| "must be exactly 32 bytes of lowercase unprefixed hex".to_owned())
 }

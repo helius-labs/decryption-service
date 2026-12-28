@@ -18,7 +18,7 @@ fn replicas_under_the_same_quorum_key_derive_the_same_keys() {
     // Quorum key.
     let items = vec![transfer_output(&first, &owner, b"ten usdc", 0)];
     let opened = |service: &Service| {
-        decrypted(service, &decrypt(service, &owner, NETWORK, items.clone()))
+        decrypted(service, &decrypt(&owner, NETWORK, items.clone()))
             .plaintexts
             .clone()
     };
@@ -29,7 +29,7 @@ fn replicas_under_the_same_quorum_key_derive_the_same_keys() {
 #[test]
 fn a_request_is_bound_to_the_quorum_key() {
     let service = service();
-    let base = encryption_keys(&service, vec![recipient(&recipient_signer(), TAG)]);
+    let base = encryption_keys(vec![recipient(&recipient_signer(), TAG)]);
     assert!(call(&service, &base).is_ok());
 
     // The signed request names its version, and the digest a signer approves covers it.
@@ -76,7 +76,7 @@ fn a_request_is_bound_to_the_quorum_key() {
 #[tokio::test]
 async fn the_router_serves_operations() {
     let service = std::sync::Arc::new(testing::with_boot_proof(service()));
-    let request = encryption_keys(&service, vec![recipient(&recipient_signer(), TAG)]);
+    let request = encryption_keys(vec![recipient(&recipient_signer(), TAG)]);
     let body = jcs_serialize(&envelope(&service, &request)).unwrap();
     let response = testing::send(
         &service,

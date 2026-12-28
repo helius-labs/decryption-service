@@ -299,7 +299,8 @@ fn replicas_are_optional_bounded_per_network_and_sent_only_when_set() {
             config: &config,
             app: &config.networks.devnet,
         };
-        serde_json::to_value(context.deployment_descriptor("image", "release", "digest")).unwrap()
+        serde_json::to_value(context.deployment_descriptor("image", "release", "digest", None))
+            .unwrap()
     };
     assert_eq!(descriptor(Some(1))["replicas"], 1);
     // Absent, so Turnkey applies its default.

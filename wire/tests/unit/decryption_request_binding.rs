@@ -1,6 +1,6 @@
 //! Decryption request digest, Solana off-chain message, strict parsing, and view-grant window tests (INV-04, INV-09).
 
-use sha2::{Digest, Sha256};
+use sha3::{Digest, Sha3_256};
 
 use crate::encoding::{encode_lower_hex, jcs_serialize};
 use crate::protocol::{
@@ -26,7 +26,7 @@ fn decrypt(signature: Vec<u8>, slot_index: u64) -> ServiceOperation {
         items: vec![DecryptItem {
             ciphertext: vec![1, 2, 3],
             tag: [4; 32],
-            salt: vec![0; 16],
+            salt: [0; 16],
             slot_index,
             label: DecryptLabel::Transfer,
         }],
@@ -41,7 +41,7 @@ fn the_decrypt_message_is_a_solana_offchain_message() {
         "09".repeat(32)
     );
     let mut expected = b"\xffsolana offchain\0".to_vec();
-    expected.extend_from_slice(&Sha256::digest(b"TSPP/decryption-service/decrypt/v1"));
+    expected.extend_from_slice(&Sha3_256::digest(b"TSPP/decryption-service/decrypt/v1"));
     expected.extend_from_slice(&[0, 1]);
     expected.extend_from_slice(&[7; 32]);
     expected.extend_from_slice(&(payload.len() as u16).to_le_bytes());
@@ -51,8 +51,8 @@ fn the_decrypt_message_is_a_solana_offchain_message() {
     assert_eq!(
         encode_lower_hex(&message),
         concat!(
-            "ff736f6c616e61206f6666636861696e005be1ef179167714826436f2f8f69579bd2bd3f7b3ad3cf18e4a0b6a1a0700e",
-            "27000107070707070707070707070707070707070707070707070707070707070707076b00545350502f646563727970",
+            "ff736f6c616e61206f6666636861696e009d7cd441e90dce0682bf6bc34361e970abdaecb3abf11d05c17262163d87d5",
+            "d3000107070707070707070707070707070707070707070707070707070707070707076b00545350502f646563727970",
             "74696f6e2d736572766963652f646563727970742f76312f6d61696e6e65742f30393039303930393039303930393039",
             "303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039"
         )
@@ -70,7 +70,7 @@ fn the_request_digest_covers_everything_but_the_signature() {
     // The TypeScript client checks the same vector.
     assert_eq!(
         encode_lower_hex(&digest),
-        "a84e755c990ac8f0b0ee25f9ed305f3745b18d68eb880bd87dad7582ee4071ac"
+        "6ae76ddbe19cd745b4a56ba27a4969d8fd807c18e6d070aac832b84d456d0564"
     );
     assert_eq!(
         digest,
@@ -115,6 +115,19 @@ fn the_view_grant_window_is_half_open_and_at_most_thirty_minutes() {
 }
 
 #[test]
+fn a_salt_is_16_bytes() {
+    let request = request(decrypt(vec![0; 65], 0));
+    for len in [0, 15, 17] {
+        let mut wire = serde_json::to_value(&request).unwrap();
+        wire["operation"]["items"][0]["salt"] = serde_json::json!("01".repeat(len));
+        assert!(
+            parse_canonical_service_request(&jcs_serialize(&wire).unwrap()).is_err(),
+            "{len}"
+        );
+    }
+}
+
+#[test]
 fn decrypt_items_reject_prerelease_fields() {
     let request = request(decrypt(vec![0; 65], 0));
     let mut wire = serde_json::to_value(&request).unwrap();
@@ -149,14 +162,16 @@ fn a_request_refuses_the_fields_removed_from_the_wire() {
 
 /// Each owner message has its own application domain, so no signature carries over.
 #[test]
-fn the_export_message_names_its_own_domain_and_network() {
+fn the_export_message_warns_and_names_its_own_domain_and_network() {
     let message = export_message(&[7; 32], Network::Devnet, &[9; 32]);
     let payload = format!(
-        "TSPP/decryption-service/export/v1/devnet/{}",
+        "WARNING: this exports the key to all past and future private payments to this address. \
+         Whoever receives it can read them, and this cannot be undone. \
+         TSPP/decryption-service/export/v1/devnet/{}",
         "09".repeat(32)
     );
     let mut expected = b"\xffsolana offchain\0".to_vec();
-    expected.extend_from_slice(&Sha256::digest(b"TSPP/decryption-service/export/v1"));
+    expected.extend_from_slice(&Sha3_256::digest(b"TSPP/decryption-service/export/v1"));
     expected.extend_from_slice(&[0, 1]);
     expected.extend_from_slice(&[7; 32]);
     expected.extend_from_slice(&(payload.len() as u16).to_le_bytes());
@@ -184,7 +199,7 @@ fn an_export_digest_leaves_out_the_signature_and_covers_the_owner() {
     // The TypeScript client checks the same vector.
     assert_eq!(
         encode_lower_hex(&digest),
-        "f25a06837bbc3d05e63156b2fabf914bb62abe6cab057e2269ca045ba401d5cd"
+        "23c34891b6498c8b29e045aaec722f2ab21d9736cdea6fc4f9aabe860d831bfc"
     );
     assert_eq!(digest, service_request_digest(&export("owner", 1)).unwrap());
     assert_ne!(digest, service_request_digest(&export("other", 0)).unwrap());

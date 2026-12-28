@@ -7,21 +7,14 @@ fn a_decrypt_needs_the_owner_signature_over_this_request_and_network() {
     let service = service();
     let owner = recipient_signer();
     let items = vec![transfer_output(&service, &owner, b"ten usdc", 0)];
-    let valid = decrypt(&service, &owner, NETWORK, items.clone());
+    let valid = decrypt(&owner, NETWORK, items.clone());
     assert!(call(&service, &valid).is_ok());
 
-    refused(
-        &service,
-        &decrypt(&service, &owner, other(NETWORK), items.clone()),
-    );
+    refused(&service, &decrypt(&owner, other(NETWORK), items.clone()));
 
     let mainnet = service_with_quorum_seed_and_network(1, Network::Mainnet);
-    assert!(call(
-        &mainnet,
-        &decrypt(&mainnet, &owner, Network::Mainnet, items.clone())
-    )
-    .is_ok());
-    refused(&mainnet, &decrypt(&mainnet, &owner, Network::Devnet, items));
+    assert!(call(&mainnet, &decrypt(&owner, Network::Mainnet, items.clone())).is_ok());
+    refused(&mainnet, &decrypt(&owner, Network::Devnet, items));
 
     type Edit = fn(&mut ServiceRequest);
     let edits: [(&str, Edit); 8] = [
@@ -75,7 +68,6 @@ fn a_signature_binds_the_batch_order_and_length() {
     let service = service();
     let owner = recipient_signer();
     let request = decrypt(
-        &service,
         &owner,
         NETWORK,
         vec![
@@ -105,7 +97,7 @@ fn request_items(request: &mut ServiceRequest) -> &mut [DecryptItem] {
 fn even_an_empty_batch_requires_the_owners_signature() {
     let service = service();
     let owner = recipient_signer();
-    let mut request = decrypt(&service, &owner, NETWORK, Vec::new());
+    let mut request = decrypt(&owner, NETWORK, Vec::new());
     let message = decrypt_message(
         &owner.verifying_key().to_bytes(),
         NETWORK,
@@ -182,7 +174,7 @@ fn only_an_address_a_key_can_sign_for_has_keys() {
                 grant: None,
             },
         ] {
-            refused(&service, &request(&service, operation));
+            refused(&service, &request(operation));
         }
     }
 }

@@ -1,38 +1,47 @@
 //! Where the test gets decryption-service keys: the deployed enclave, or a stand-in for a local
 //! network, which has none.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use spr_client::ClientError as SprError;
 use spr_decryption_client::{
-    ClientError, OperationsClient, OwnerSigner, Recipient, RecipientKey, SendKeys, Transport,
-    UserSeed, Utxo,
+    ClientError, EncryptionKeys, OperationsClient, OwnerSigner, Recipient, RecipientKeys,
+    Transport, UserSeed, Utxo,
 };
-use spr_decryption_wire::keys::hkdf_sha3_512;
+use spr_decryption_wire::keys::{hkdf_sha3_512, SEED_VERSION};
 use spr_keypair::{random_salt, NullifierKey};
 
 /// Plaintexts in order, and the owner's nullifier secret.
 pub type Opened = (Vec<Vec<u8>>, NullifierKey);
 
 pub trait KeyService {
-    fn encryption_keys(&self, recipient: Recipient) -> Result<SendKeys>;
+    fn encryption_keys(&self, recipient: Recipient) -> Result<EncryptionKeys>;
     fn decrypt(&self, owner: &dyn OwnerSigner, utxos: &[Utxo]) -> Result<Opened>;
     fn export(&self, owner: &dyn OwnerSigner) -> Result<UserSeed>;
 }
 
 impl<T: Transport> KeyService for OperationsClient<T> {
-    fn encryption_keys(&self, recipient: Recipient) -> Result<SendKeys> {
+    fn encryption_keys(&self, recipient: Recipient) -> Result<EncryptionKeys> {
         OperationsClient::encryption_keys(self, &[recipient]).context("EncryptionKeys")
     }
 
     fn decrypt(&self, owner: &dyn OwnerSigner, utxos: &[Utxo]) -> Result<Opened> {
         let mut keys = self.keys(owner);
         let plaintexts = keys.decrypt(utxos).context("Decrypt")?;
-        let secret = keys.nullifier_secret().context("nullifier secret")?;
-        Ok((plaintexts, NullifierKey::from_secret(secret)))
+        let secrets = keys.nullifier_secrets().context("nullifier secrets")?;
+        let [secret] = &secrets[..] else {
+            bail!("expected one seed version");
+        };
+        Ok((
+            plaintexts,
+            NullifierKey::from_secret(secret.nullifier_secret),
+        ))
     }
 
     fn export(&self, owner: &dyn OwnerSigner) -> Result<UserSeed> {
-        self.export_user_seed(owner).context("Export")
+        let seeds = self.export_user_seeds(owner).context("Export")?;
+        <[UserSeed; 1]>::try_from(seeds)
+            .map(|[seed]| seed)
+            .map_err(|_| anyhow!("expected one seed version"))
     }
 }
 
@@ -43,21 +52,27 @@ pub struct LocalKeys;
 
 impl LocalKeys {
     fn user_seed(&self, address: &[u8; 32]) -> UserSeed {
-        UserSeed::from_bytes(&hkdf_sha3_512(b"local network seed", &[address]))
+        UserSeed {
+            seed_version: SEED_VERSION,
+            user_seed: *hkdf_sha3_512(b"local network seed", &[address]),
+        }
     }
 }
 
 impl KeyService for LocalKeys {
-    fn encryption_keys(&self, recipient: Recipient) -> Result<SendKeys> {
-        let salt = random_salt();
+    fn encryption_keys(&self, recipient: Recipient) -> Result<EncryptionKeys> {
+        let mut salt = random_salt();
+        salt[0] = SEED_VERSION;
         let seed = self.user_seed(&recipient.address);
-        Ok(SendKeys {
+        Ok(EncryptionKeys {
             salt,
-            keys: vec![RecipientKey {
+            keys: vec![RecipientKeys {
                 utxo_key: seed.utxo_key(&recipient.tag, &salt),
-                nullifier_public_key: NullifierKey::from_secret(*seed.nullifier_secret())
-                    .pubkey()
-                    .map_err(SprError::from)?,
+                nullifier_public_key: NullifierKey::from_secret(
+                    seed.nullifier_secret().nullifier_secret,
+                )
+                .pubkey()
+                .map_err(SprError::from)?,
             }],
         })
     }
@@ -76,7 +91,7 @@ impl KeyService for LocalKeys {
             .collect();
         Ok((
             plaintexts,
-            NullifierKey::from_secret(*seed.nullifier_secret()),
+            NullifierKey::from_secret(seed.nullifier_secret().nullifier_secret),
         ))
     }
 

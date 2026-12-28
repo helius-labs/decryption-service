@@ -144,9 +144,10 @@ it("returns one key per recipient, in order, that encrypts what the owner then o
   const plaintext = new TextEncoder().encode("ten usdc");
   const ciphertext = encryptUtxo(plaintext, { utxoKey: issued[1]!.utxoKey, salt, slotIndex: 3 });
   const keys = service.keys(owner);
-  expect(keys.owner).toBe(owner.address);
-  expect(await keys.decrypt([{ ciphertext, tag: otherTag, salt, slotIndex: 3 }])).toEqual([plaintext]);
-  expect(await keys.nullifierSecret()).toEqual(testUserSeed(owner.address).nullifierSecret());
+  const utxo = { ciphertext, tag: otherTag, salt, slotIndex: 3 };
+  const unknownVersion = { ...utxo, salt: salt.slice().fill(2, 0, 1) };
+  expect(await keys.decrypt([utxo, unknownVersion])).toEqual([plaintext, new Uint8Array()]);
+  expect(await keys.nullifierSecrets()).toEqual([testUserSeed(owner.address).nullifierSecret()]);
   expect(requests).toHaveLength(2);
 
   // The owner signed the Decrypt message for exactly this request.
@@ -211,13 +212,15 @@ it("requires a well-formed key per recipient in an EncryptionKeys reply", async 
   }
 });
 
-it("exports the seed of the owner that signed the Export message", async () => {
+it("exports the seeds of the owner that signed the Export message", async () => {
   const { session, answer } = fixture();
   const service = decryptionServiceFromSession(session);
   const owner = keyPairSigner(6);
   const { requests } = answer();
-  const seed = await service.exportUserSeed(owner);
-  expect(seed.toBytes()).toEqual(testUserSeed(owner.address).toBytes());
+  const [seed, ...others] = await service.exportUserSeeds(owner);
+  expect(others).toEqual([]);
+  expect(seed!.seedVersion).toBe(1);
+  expect(seed!.toBytes()).toEqual(testUserSeed(owner.address).toBytes());
 
   const request = requests[0]!;
   if (request.operation.type !== "Export") throw new Error("expected an Export");
@@ -231,13 +234,16 @@ it("exports the seed of the owner that signed the Export message", async () => {
   expect(signs(decryptMessage(owner.publicKey, "devnet", digest))).toBe(false);
 
   for (const [result, code] of [
-    [{ type: "Export", user_seed: "11".repeat(31) }, "InvalidHex"],
-    [{ type: "Export", user_seed: "11".repeat(32), extra: 1 }, "UnknownJsonField"],
+    [{ type: "Export", user_seeds: [{ seed_version: 1, user_seed: "11".repeat(31) }] }, "InvalidHex"],
+    [{ type: "Export", user_seeds: [{ seed_version: "1", user_seed: "11".repeat(32) }] }, "InvalidCanonicalJson"],
+    [{ type: "Export", user_seeds: [{ user_seed: "11".repeat(32) }] }, "InvalidCanonicalJson"],
+    [{ type: "Export", user_seeds: "11".repeat(32) }, "InvalidCanonicalJson"],
+    [{ type: "Export", user_seeds: [], extra: 1 }, "UnknownJsonField"],
     [{ type: "Export" }, "InvalidCanonicalJson"],
-    [{ type: "Decrypt", user_seed: "11".repeat(32) }, "ReplyBindingMismatch"],
+    [{ type: "Decrypt", user_seeds: [] }, "ReplyBindingMismatch"],
   ] as const) {
     answer(result);
-    await expect(service.exportUserSeed(owner), JSON.stringify(result)).rejects.toMatchObject({ code });
+    await expect(service.exportUserSeeds(owner), JSON.stringify(result)).rejects.toMatchObject({ code });
   }
 });
 
@@ -246,7 +252,7 @@ it("sends no export when the owner returns no signature of its own", async () =>
   const service = decryptionServiceFromSession(session);
   for (const signatures of [[], [{ [granteeAddress]: signatureBytes(new Uint8Array(64)) }]]) {
     const owner = { address: ownerAddress, signMessages: vi.fn(async () => signatures) };
-    await expect(service.exportUserSeed(owner)).rejects.toBeInstanceOf(Error);
+    await expect(service.exportUserSeeds(owner)).rejects.toBeInstanceOf(Error);
     expect(owner.signMessages).toHaveBeenCalledOnce();
   }
   expect(fetch).not.toHaveBeenCalled();
@@ -359,7 +365,7 @@ it.each(["caller", "client"])("uses one %s deadline across all decrypt batches",
           return {
             type: "Decrypt",
             plaintexts: Array<string>(500).fill("01"),
-            nullifier_secret: encodeLowerHex(secret),
+            nullifier_secrets: [{ seed_version: 1, nullifier_secret: encodeLowerHex(secret) }],
           };
         })
         .mockImplementationOnce(async (_session, _operation, signal) =>
@@ -414,7 +420,7 @@ it("requires one hex plaintext per item in a decrypt reply", async () => {
       operation.mockResolvedValueOnce({
         type: "Decrypt",
         plaintexts: plaintexts as string[],
-        nullifier_secret: encodeLowerHex(secret),
+        nullifier_secrets: [{ seed_version: 1, nullifier_secret: encodeLowerHex(secret) }],
       });
       return keys.decrypt([request, request]);
     };
@@ -538,9 +544,8 @@ it("carries the owner's grant in a request the grantee signs", async () => {
   });
   const { requests } = answer();
   const keys = service.keys(grantee, { grant });
-  expect(keys.owner).toBe(owner.address);
   expect(fetch).not.toHaveBeenCalled();
-  expect(await keys.nullifierSecret()).toEqual(testUserSeed(owner.address).nullifierSecret());
+  expect(await keys.nullifierSecrets()).toEqual([testUserSeed(owner.address).nullifierSecret()]);
   expect(requests[0]!.operation).toMatchObject({ type: "Decrypt", signer: grantee.address, items: [], grant });
   expect(grantee.signMessages).toHaveBeenCalledOnce();
   keys.destroy();

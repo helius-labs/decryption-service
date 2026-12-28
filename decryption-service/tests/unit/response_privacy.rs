@@ -11,7 +11,6 @@ fn replay_keeps_the_signed_response_key_and_cannot_retarget_the_result() {
     let service = service();
     let owner = recipient_signer();
     let request = decrypt(
-        &service,
         &owner,
         NETWORK,
         vec![transfer_output(&service, &owner, b"ten usdc", 0)],
@@ -39,7 +38,7 @@ fn replay_keeps_the_signed_response_key_and_cannot_retarget_the_result() {
 #[test]
 fn a_response_key_must_pass_the_fips_203_check() {
     let service = service();
-    let mut request = encryption_keys(&service, vec![recipient(&recipient_signer(), TAG)]);
+    let mut request = encryption_keys(vec![recipient(&recipient_signer(), TAG)]);
     assert!(call(&service, &request).is_ok());
     let valid = response_public_key_bytes(&RESPONSE_SECRET);
     let mut above_the_modulus = valid.clone();

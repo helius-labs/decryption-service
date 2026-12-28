@@ -40,36 +40,49 @@ export function requireSlotIndex(slotIndex: number): number {
   return slotIndex;
 }
 
+/** Spends the UTXOs of one address whose salt starts with `seedVersion`. */
+export type NullifierSecret = {
+  readonly seedVersion: number;
+  /** 31 bytes. */
+  readonly nullifierSecret: Uint8Array;
+};
+
 /**
  * The root of one address's keys, which an owner exports once. Whoever holds it reads every UTXO
- * encrypted to the address, and it cannot be revoked.
+ * encrypted to the address under its seed version, and it cannot be revoked.
  */
 export class UserSeed {
+  readonly seedVersion: number;
   readonly #seed: Uint8Array;
   #destroyed = false;
 
-  private constructor(seed: Uint8Array) {
+  private constructor(seedVersion: number, seed: Uint8Array) {
+    this.seedVersion = seedVersion;
     this.#seed = seed;
   }
 
   /** Copies `bytes`; the caller wipes its own. */
-  static fromBytes(bytes: Uint8Array): UserSeed {
-    return new UserSeed(requireBytes(bytes, USER_SEED_LEN, "InvalidUserSeed").slice());
+  static fromBytes(seedVersion: number, bytes: Uint8Array): UserSeed {
+    return new UserSeed(seedVersion, requireBytes(bytes, USER_SEED_LEN, "InvalidUserSeed").slice());
   }
 
-  /** A copy of the seed, for storage. The caller wipes it. */
+  /** A copy of the seed, to store with `seedVersion`. The caller wipes it. */
   toBytes(): Uint8Array {
     return this.#live().slice();
   }
 
-  /** The secret that spends the address's UTXOs. The caller wipes it. */
-  nullifierSecret(): Uint8Array {
-    return hkdfSha3(this.#live(), NULLIFIER_KEY_LABEL, NULLIFIER_SECRET_LEN);
+  /** The caller wipes it. */
+  nullifierSecret(): NullifierSecret {
+    return {
+      seedVersion: this.seedVersion,
+      nullifierSecret: hkdfSha3(this.#live(), NULLIFIER_KEY_LABEL, NULLIFIER_SECRET_LEN),
+    };
   }
 
   /**
    * The key of the UTXOs sent to this address under `tag` in the transaction that publishes
-   * `salt`. The caller wipes it.
+   * `salt`. The caller wipes it. An owner that draws a salt for its own change sets the first byte
+   * to `seedVersion`, or the service cannot open the change.
    */
   utxoKey(tag: Uint8Array, salt: Uint8Array): Uint8Array {
     const seed = this.#live();

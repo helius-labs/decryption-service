@@ -65,10 +65,11 @@ it.skipIf(!endpoint || !apiKey)(
       expect(() => openFrame("response", stranger, first.sealed)).toThrow();
       expect(() => openFrame("response", stranger, second.sealed)).toThrow();
 
-      const seed = await service.exportUserSeed(owner);
+      const seeds = await service.exportUserSeeds(owner);
+      expect(seeds.map((seed) => seed.nullifierSecret())).toEqual(await keys.nullifierSecrets());
+      const seed = seeds.find(({ seedVersion }) => seedVersion === salt[0])!;
       expect(seed.utxoKey(tag, salt)).toEqual(issued!.utxoKey);
-      expect(seed.nullifierSecret()).toEqual(await keys.nullifierSecret());
-      seed.destroy();
+      seeds.forEach((exported) => exported.destroy());
 
       const otherKeys = service.keys(other);
       try {

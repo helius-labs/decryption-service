@@ -35,7 +35,7 @@ fn derivation_vectors() {
         "77a8cc0588d7dedd9195238129214ac0f3a204d6b7618acc048077cb152247ab"
     );
     assert_eq!(
-        encode_lower_hex(user_seed(&seed, &[7; 32]).as_bytes()),
+        encode_lower_hex(&user_seed(&seed, &[7; 32]).user_seed),
         "c989e9eac27a426776143d1a83b4a2f0d68f61d8c7a43c786d1c0cded0173432"
     );
     let key_generation_seed = decode_lower_hex_array(concat!(
@@ -52,6 +52,6 @@ fn derivation_vectors() {
 #[test]
 fn the_nullifier_public_key_is_the_one_of_the_secret() {
     let seed = user_seed(&Zeroizing::new([7; 32]), &[1; 32]);
-    let key = spr_keypair::NullifierKey::from_secret(*seed.nullifier_secret());
+    let key = spr_keypair::NullifierKey::from_secret(seed.nullifier_secret().nullifier_secret);
     assert_eq!(nullifier_public_key(&seed).unwrap(), key.pubkey().unwrap());
 }

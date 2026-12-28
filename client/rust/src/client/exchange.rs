@@ -2,6 +2,7 @@ use base64::Engine;
 use serde::Deserialize;
 use spr_decryption_wire::constants::{
     API_VERSION, MAX_ENCRYPTED_REQUEST_BYTES, MAX_ENCRYPTED_RESPONSE_BYTES, SHA256_LEN,
+    SHA3_256_LEN,
 };
 use spr_decryption_wire::crypto::result_digest;
 use spr_decryption_wire::encoding::{decode_lower_hex_array, parse_strict_struct};
@@ -12,17 +13,14 @@ use spr_decryption_wire::protocol::{
     parse_canonical_operation_proof_payload, parse_canonical_service_result,
     service_request_ref_digest_and_signed_len, write_encrypted_request_jcs,
     write_service_request_ref_jcs, AppProof, DecryptItem, DecryptedOutputs, EncryptedRequest,
-    EncryptedResponse, IssuedKeys, KeyRecipient, Network, OperationKind, ServiceOperationRef,
-    ServiceRequestRef, ServiceResult, ViewGrant, ADDRESS_LEN, SERVICE_PROOF_TYPE,
+    EncryptedResponse, EncryptionKeys, KeyRecipient, OperationKind, ServiceOperationRef,
+    ServiceRequestRef, ServiceResult, ViewGrant, SERVICE_PROOF_TYPE,
 };
 
-use super::keys::grant_owner;
+use super::keys::accept_grant;
 use crate::attestation::BootProof;
 use crate::connection::{join, Session, Transport};
 use crate::{ClientError, OwnerSigner, UserSeed};
-
-/// Builds what an owner signs for one operation.
-type Message = fn(&[u8; ADDRESS_LEN], Network, &[u8; SHA256_LEN]) -> Vec<u8>;
 
 /// The encrypted result in hex, with room for the proofs around it.
 const RESPONSE_HTTP_LIMIT: usize = MAX_ENCRYPTED_RESPONSE_BYTES as usize * 2 + 65_536 + 512 * 1024;
@@ -39,7 +37,7 @@ pub(crate) struct ExchangeClient<'a> {
 pub(crate) fn fetch_encryption_keys(
     client: ExchangeClient<'_>,
     recipients: &[KeyRecipient],
-) -> Result<(IssuedKeys, [u8; SHA256_LEN]), ClientError> {
+) -> Result<(EncryptionKeys, [u8; SHA256_LEN]), ClientError> {
     let operation = ServiceOperationRef::EncryptionKeys { recipients };
     match exchange(client, operation, None)? {
         (ServiceResult::EncryptionKeys(issued), manifest_hash)
@@ -51,17 +49,17 @@ pub(crate) fn fetch_encryption_keys(
     }
 }
 
-pub(super) fn export_user_seed(
+pub(super) fn export_user_seeds(
     client: ExchangeClient<'_>,
     owner: &dyn OwnerSigner,
-) -> Result<UserSeed, ClientError> {
+) -> Result<Vec<UserSeed>, ClientError> {
     let address = bs58::encode(owner.pubkey()).into_string();
     let operation = ServiceOperationRef::Export {
         owner: &address,
         signature: None,
     };
     match exchange(client, operation, Some(owner))?.0 {
-        ServiceResult::Export(exported) => Ok(UserSeed::from_bytes(&exported.user_seed)),
+        ServiceResult::Export { user_seeds } => Ok(user_seeds),
         _ => Err(TvcError::new(ErrorCode::ReplyBindingMismatch).into()),
     }
 }
@@ -73,7 +71,7 @@ pub(super) fn decrypt_items_with(
     grant: Option<&ViewGrant>,
 ) -> Result<DecryptedOutputs, ClientError> {
     if let Some(grant) = grant {
-        grant_owner(
+        accept_grant(
             signer,
             grant,
             client.session.trust(),
@@ -116,7 +114,7 @@ fn open_service_result(
 
 fn bind_operation_proof(
     proof: &AppProof,
-    request_digest: &[u8; SHA256_LEN],
+    request_digest: &[u8; SHA3_256_LEN],
     encrypted_result: &[u8],
     operation: OperationKind,
 ) -> Result<(), ClientError> {
@@ -152,13 +150,7 @@ struct OperationAnswer {
     boot_proof: Option<WireBootProof>,
 }
 
-/// An absent, null or undecodable Boot Proof is [`ErrorCode::BootProofUnverified`].
-pub(crate) fn decode_boot_proof(wire: Option<&WireBootProof>) -> Result<BootProof, TvcError> {
-    wire.and_then(decode_boot_proof_fields)
-        .ok_or(TvcError::new(ErrorCode::BootProofUnverified))
-}
-
-fn decode_boot_proof_fields(wire: &WireBootProof) -> Option<BootProof> {
+pub(crate) fn decode_boot_proof(wire: &WireBootProof) -> Option<BootProof> {
     let base64 = base64::engine::general_purpose::STANDARD;
     Some(BootProof {
         attestation: base64.decode(&wire.aws_attestation_doc_b64).ok()?,
@@ -173,7 +165,11 @@ pub(crate) fn parse_operation_answer(
     let text =
         std::str::from_utf8(body).map_err(|_| TvcError::new(ErrorCode::InvalidCanonicalJson))?;
     let answer: OperationAnswer = parse_strict_struct(text)?;
-    let boot = decode_boot_proof(answer.boot_proof.as_ref())?;
+    let boot = answer
+        .boot_proof
+        .as_ref()
+        .and_then(decode_boot_proof)
+        .ok_or(TvcError::new(ErrorCode::BootProofUnverified))?;
     Ok((answer.response, boot))
 }
 
@@ -205,18 +201,20 @@ pub(crate) fn exchange(
     }
 
     if let Some(signer) = signer {
-        let (message, slot) = match &mut request.operation {
+        let address = signer.pubkey();
+        let (message, signature) = match &mut request.operation {
             ServiceOperationRef::Decrypt { signature, .. } => {
-                (decrypt_message as Message, signature)
+                (decrypt_message(&address, trust.network, &digest), signature)
             }
-            ServiceOperationRef::Export { signature, .. } => (export_message as Message, signature),
+            ServiceOperationRef::Export { signature, .. } => {
+                (export_message(&address, trust.network, &digest), signature)
+            }
             ServiceOperationRef::EncryptionKeys { .. } => {
-                return Err(ClientError::InvalidServiceConfig);
+                unreachable!("nobody signs an EncryptionKeys")
             }
         };
-        let message = message(&signer.pubkey(), trust.network, &digest);
         signature_bytes = encode_ed25519_signature(&signer.sign_offchain(&message)?);
-        *slot = Some(&signature_bytes);
+        *signature = Some(&signature_bytes);
     }
 
     let mut inner = Vec::with_capacity(inner_len);

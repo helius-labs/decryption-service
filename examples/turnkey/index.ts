@@ -13,18 +13,18 @@ async function main(): Promise<void> {
   const ciphertext = encryptUtxo(plaintext, { utxoKey, salt, slotIndex: 0 });
   utxoKey.fill(0);
 
-  // The owner's side: Turnkey signs one decrypt approval, which also yields the nullifier secret.
+  // The owner's side: Turnkey signs one decrypt approval, which also yields the nullifier secrets.
   const keys = service.keys(owner);
   try {
     const [opened] = await keys.decrypt([{ ciphertext, tag, salt, slotIndex: 0 }]);
     if (opened === undefined || !Buffer.from(opened).equals(plaintext)) {
       throw new Error("the service returned a different plaintext");
     }
-    const secret = await keys.nullifierSecret();
+    const secrets = await keys.nullifierSecrets();
     console.log(
-      `ok owner=${owner.address} plaintext=${new TextDecoder().decode(opened)} nullifier_secret_len=${secret.length}`,
+      `ok owner=${owner.address} plaintext=${new TextDecoder().decode(opened)} nullifier_secrets=${secrets.length}`,
     );
-    secret.fill(0);
+    for (const { nullifierSecret } of secrets) nullifierSecret.fill(0);
   } finally {
     keys.destroy();
   }

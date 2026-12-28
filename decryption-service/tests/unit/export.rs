@@ -4,7 +4,10 @@ use super::*;
 
 fn exported(service: &Service, request: &ServiceRequest) -> UserSeed {
     match call(service, request).unwrap() {
-        ServiceResult::Export(exported) => UserSeed::from_bytes(&exported.user_seed),
+        ServiceResult::Export { mut user_seeds } => {
+            assert_eq!(user_seeds.len(), 1);
+            user_seeds.remove(0)
+        }
         other => panic!("expected an Export result, got {other:?}"),
     }
 }
@@ -15,37 +18,33 @@ fn an_exported_seed_opens_the_owners_utxos() {
     let service = service();
     let owner = recipient_signer();
     let output = transfer_output(&service, &owner, b"ten usdc", 3);
-    let seed = exported(&service, &export(&service, &owner, NETWORK));
+    let seed = exported(&service, &export(&owner, NETWORK));
 
-    let salt: [u8; 16] = output.salt.as_slice().try_into().unwrap();
+    assert_eq!(seed.seed_version, SEED_VERSION);
     assert_eq!(
-        seed.utxo_key(&output.tag, &salt)
-            .decrypt(&output.ciphertext, &salt, 3),
+        seed.utxo_key(&output.tag, &output.salt)
+            .decrypt(&output.ciphertext, &output.salt, 3),
         b"ten usdc"
     );
-    let outputs = decrypted(&service, &decrypt(&service, &owner, NETWORK, vec![output]));
-    assert_eq!(*seed.nullifier_secret(), outputs.nullifier_secret);
+    let outputs = decrypted(&service, &decrypt(&owner, NETWORK, vec![output]));
+    assert_eq!(outputs.nullifier_secrets, [seed.nullifier_secret()]);
 
     // Change the owner encrypts with its seed opens through the service too.
+    let salt = [seed.seed_version; 16];
     let change = DecryptItem {
-        ciphertext: seed
-            .utxo_key(&TAG, &[8; 16])
-            .encrypt(b"change", &[8; 16], 0),
+        ciphertext: seed.utxo_key(&TAG, &salt).encrypt(b"change", &salt, 0),
         tag: TAG,
-        salt: vec![8; 16],
+        salt,
         slot_index: 0,
         label: DecryptLabel::Transfer,
     };
     assert_eq!(
-        decrypted(&service, &decrypt(&service, &owner, NETWORK, vec![change])).plaintexts,
+        decrypted(&service, &decrypt(&owner, NETWORK, vec![change])).plaintexts,
         [b"change".to_vec()]
     );
 
     let stranger = SigningKey::from_bytes(&[9; 32]);
-    assert_ne!(
-        exported(&service, &export(&service, &stranger, NETWORK)),
-        seed
-    );
+    assert_ne!(exported(&service, &export(&stranger, NETWORK)), seed);
 }
 
 #[test]
@@ -53,9 +52,9 @@ fn an_export_needs_the_owners_signature_over_this_request_and_network() {
     let service = service();
     let owner = recipient_signer();
     let stranger = SigningKey::from_bytes(&[9; 32]);
-    let valid = export(&service, &owner, NETWORK);
+    let valid = export(&owner, NETWORK);
     assert!(call(&service, &valid).is_ok());
-    refused(&service, &export(&service, &owner, other(NETWORK)));
+    refused(&service, &export(&owner, other(NETWORK)));
 
     let with = |edit: &dyn Fn(&mut String, &mut Vec<u8>)| {
         let mut request = valid.clone();
@@ -94,7 +93,7 @@ fn an_export_needs_the_owners_signature_over_this_request_and_network() {
 #[test]
 fn a_grant_cannot_be_attached_to_an_export() {
     let service = service();
-    let request = export(&service, &recipient_signer(), NETWORK);
+    let request = export(&recipient_signer(), NETWORK);
     let mut wire = serde_json::to_value(&request).unwrap();
     wire["operation"]["grant"] = serde_json::json!({});
     let body = testing::encrypt_request(&service, &jcs_serialize(&wire).unwrap());

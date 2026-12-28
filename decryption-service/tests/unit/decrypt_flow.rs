@@ -4,10 +4,10 @@ use http::{Request, StatusCode};
 use qos_p256::P256Pair;
 use spr_decryption_wire::constants::API_VERSION;
 use spr_decryption_wire::encoding::{jcs_serialize, parse_strict_json};
-use spr_decryption_wire::keys::{UserSeed, UtxoKey};
+use spr_decryption_wire::keys::{UserSeed, SEED_VERSION};
 use spr_decryption_wire::protocol::{
     decrypt_message, export_message, service_request_digest, DecryptItem, DecryptLabel,
-    DecryptedOutputs, EncryptedRequest, IssuedKeys, KeyRecipient, Network, ServiceOperation,
+    DecryptedOutputs, EncryptedRequest, EncryptionKeys, KeyRecipient, Network, ServiceOperation,
     ServiceRequest, ServiceResult, SERVICE_PROOF_TYPE,
 };
 use spr_keypair::NullifierKey;
@@ -54,7 +54,7 @@ fn service() -> Service {
     service_with_quorum_seed(1)
 }
 
-fn request(_service: &Service, operation: ServiceOperation) -> ServiceRequest {
+fn request(operation: ServiceOperation) -> ServiceRequest {
     ServiceRequest {
         version: API_VERSION,
         client_response_public_key: response_public_key_bytes(&RESPONSE_SECRET),
@@ -116,12 +116,12 @@ fn recipient(owner: &SigningKey, tag: [u8; 32]) -> KeyRecipient {
     }
 }
 
-fn encryption_keys(service: &Service, recipients: Vec<KeyRecipient>) -> ServiceRequest {
-    request(service, ServiceOperation::EncryptionKeys { recipients })
+fn encryption_keys(recipients: Vec<KeyRecipient>) -> ServiceRequest {
+    request(ServiceOperation::EncryptionKeys { recipients })
 }
 
-fn issued(service: &Service, recipients: Vec<KeyRecipient>) -> IssuedKeys {
-    match call(service, &encryption_keys(service, recipients)).unwrap() {
+fn issued(service: &Service, recipients: Vec<KeyRecipient>) -> EncryptionKeys {
+    match call(service, &encryption_keys(recipients)).unwrap() {
         ServiceResult::EncryptionKeys(issued) => issued,
         other => panic!("expected an EncryptionKeys result, got {other:?}"),
     }
@@ -137,14 +137,11 @@ fn nullifier_public_key(service: &Service, owner: &SigningKey) -> [u8; 32] {
 }
 
 /// An `Export` that `owner` signed for `network`.
-fn export(service: &Service, owner: &SigningKey, network: Network) -> ServiceRequest {
-    let mut request = request(
-        service,
-        ServiceOperation::Export {
-            owner: base58(owner),
-            signature: Vec::new(),
-        },
-    );
+fn export(owner: &SigningKey, network: Network) -> ServiceRequest {
+    let mut request = request(ServiceOperation::Export {
+        owner: base58(owner),
+        signature: Vec::new(),
+    });
     let message = export_message(
         &owner.verifying_key().to_bytes(),
         network,
@@ -158,21 +155,13 @@ fn export(service: &Service, owner: &SigningKey, network: Network) -> ServiceReq
 }
 
 /// A `Decrypt` request for `items` that `owner` signed for `network`.
-fn decrypt(
-    service: &Service,
-    owner: &SigningKey,
-    network: Network,
-    items: Vec<DecryptItem>,
-) -> ServiceRequest {
-    let mut request = request(
-        service,
-        ServiceOperation::Decrypt {
-            signer: base58(owner),
-            signature: Vec::new(),
-            items,
-            grant: None,
-        },
-    );
+fn decrypt(owner: &SigningKey, network: Network, items: Vec<DecryptItem>) -> ServiceRequest {
+    let mut request = request(ServiceOperation::Decrypt {
+        signer: base58(owner),
+        signature: Vec::new(),
+        items,
+        grant: None,
+    });
     let message = decrypt_message(
         &owner.verifying_key().to_bytes(),
         network,
@@ -194,13 +183,11 @@ fn transfer_output(
 ) -> DecryptItem {
     let issued = issued(service, vec![recipient(owner, TAG)]);
     DecryptItem {
-        ciphertext: UtxoKey::from_bytes(&issued.keys[0].utxo_key).encrypt(
-            plaintext,
-            &issued.salt,
-            slot,
-        ),
+        ciphertext: issued.keys[0]
+            .utxo_key
+            .encrypt(plaintext, &issued.salt, slot),
         tag: TAG,
-        salt: issued.salt.to_vec(),
+        salt: issued.salt,
         slot_index: slot.into(),
         label: DecryptLabel::Transfer,
     }
