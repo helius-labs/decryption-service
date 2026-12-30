@@ -18,4 +18,8 @@ export type {
   DecryptionServiceRequestOptions,
   DecryptionServiceTransport,
 } from "./connection/http.js";
-export { DecryptionServiceError, DecryptionServiceHttpError } from "./wire/error.js";
+export {
+  DecryptionServiceError,
+  DecryptionServiceHttpError,
+  InvalidDecryptItemError,
+} from "./wire/error.js";

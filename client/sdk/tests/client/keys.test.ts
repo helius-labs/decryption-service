@@ -8,10 +8,11 @@ import {
   initializePoseidon,
   type Bytes32,
 } from "@heliuslabs/spr";
-import { X25519Keypair, type Bytes31 } from "@heliuslabs/spr/keypair";
+import { X25519Keypair, X25519PublicKey, type Bytes31 } from "@heliuslabs/spr/keypair";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import { decodeLowerHex, encodeLowerHex } from "../../src/wire/encoding.js";
+import { InvalidDecryptItemError } from "../../src/wire/error.js";
 import type { DecryptItem } from "../../src/wire/protocol.js";
 import { ServiceKeys, type OpenedUtxos } from "../../src/client/keys.js";
 
@@ -140,5 +141,71 @@ describe("the keys of an address under the service", () => {
     } finally {
       install.mockRestore();
     }
+  });
+
+  it("validates each decrypt item before calling the service, including the five low-order X25519 points", async () => {
+    const lowOrderU = [
+      new Uint8Array(32),
+      Uint8Array.of(1, ...new Uint8Array(31)),
+      Uint8Array.of(
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+      ),
+      Uint8Array.of(
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+      ),
+      Uint8Array.of(
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+      ),
+    ];
+    const { address, decrypt, keys: held } = keys(bytes(5, 31) as Bytes31);
+    const valid = () => ({
+      ciphertext: bytes(7, 50),
+      viewingPublicKey: address.viewingPublicKey,
+      txViewingPublicKey: X25519Keypair.generate().publicKey(),
+      salt: bytes(0, 16) as never,
+      slotIndex: 0,
+      label: "transfer" as const,
+    });
+
+    for (const u of lowOrderU) {
+      const tagged = new Uint8Array(33);
+      tagged[0] = 4;
+      tagged.set(u, 1);
+      const lowOrderKey = X25519PublicKey.fromBytes(tagged);
+      await expect(
+        held.decrypt([valid(), { ...valid(), txViewingPublicKey: lowOrderKey }]),
+      ).rejects.toSatisfy(
+        (error: unknown) =>
+          error instanceof InvalidDecryptItemError &&
+          error.code === "InvalidDecryptItem" &&
+          error.index === 1,
+      );
+    }
+
+    await expect(
+      held.decrypt([{ ...valid(), salt: bytes(0, 15) as never }]),
+    ).rejects.toSatisfy(
+      (error: unknown) => error instanceof InvalidDecryptItemError && error.index === 0,
+    );
+
+    await expect(
+      held.decrypt([valid(), { ...valid(), slotIndex: 0x1_0000_0000 }]),
+    ).rejects.toSatisfy(
+      (error: unknown) => error instanceof InvalidDecryptItemError && error.index === 1,
+    );
+
+    await expect(
+      held.decrypt([{ ...valid(), label: "ringDeposit", slotIndex: 1 }]),
+    ).rejects.toSatisfy(
+      (error: unknown) => error instanceof InvalidDecryptItemError && error.index === 0,
+    );
+
+    expect(decrypt).not.toHaveBeenCalled();
   });
 });

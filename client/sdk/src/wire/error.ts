@@ -13,3 +13,12 @@ export class DecryptionServiceHttpError extends DecryptionServiceError {
     this.name = "DecryptionServiceHttpError";
   }
 }
+
+/** A decrypt batch item failed local validation before signing or sending. */
+export class InvalidDecryptItemError extends DecryptionServiceError {
+  constructor(readonly index: number) {
+    super("InvalidDecryptItem");
+    this.name = "InvalidDecryptItemError";
+    this.message = `InvalidDecryptItem(${index})`;
+  }
+}
