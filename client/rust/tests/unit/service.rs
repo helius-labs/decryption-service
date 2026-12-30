@@ -544,9 +544,11 @@ impl OwnerSigner for CountingSigner {
 }
 
 fn utxo_with_payload(tag: u8, len: usize) -> Utxo {
+    let mut ephemeral_viewing_public_key = [2u8; X25519_PUBLIC_KEY_LEN];
+    ephemeral_viewing_public_key[0] = 4;
     Utxo {
         ciphertext: vec![tag; len],
-        ephemeral_viewing_public_key: [2u8; X25519_PUBLIC_KEY_LEN],
+        ephemeral_viewing_public_key,
         salt: vec![3u8; 16],
         slot_index: u64::from(tag),
         label: DecryptLabel::Transfer,
@@ -814,4 +816,97 @@ fn the_operator_probe_verifies_the_endpoint_and_returns_the_manifest_it_runs() {
         Err(ClientError::InvalidServiceConfig)
     ));
     assert_eq!(server.posts(), 3);
+}
+
+const LOW_ORDER_X25519_U_COORDINATES: [[u8; 32]; 5] = [
+    [0u8; 32],
+    [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ],
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+];
+
+fn tagged_x25519(u: [u8; 32]) -> [u8; X25519_PUBLIC_KEY_LEN] {
+    let mut bytes = [0u8; X25519_PUBLIC_KEY_LEN];
+    bytes[0] = 4;
+    bytes[1..].copy_from_slice(&u);
+    bytes
+}
+
+#[test]
+fn service_keys_validates_items_before_signing() {
+    let server = StubServer::new(ReplyMutation::None);
+    let session = server.session();
+    let signer = counting(15);
+    let client = server.client(&session);
+    let address = fetch_address(client, &signer.pubkey()).unwrap();
+    let posts_after_address = server.posts();
+    let mut keys = ServiceKeys::new(client, &signer, address, None);
+
+    for (case, u) in LOW_ORDER_X25519_U_COORDINATES.iter().enumerate() {
+        let mut bad = utxo_with_payload(2, 16);
+        bad.ephemeral_viewing_public_key = tagged_x25519(*u);
+        assert!(
+            X25519Pubkey::from_bytes(bad.ephemeral_viewing_public_key).is_ok(),
+            "low-order point {case} passes from_bytes"
+        );
+        let err = keys
+            .decrypt(&[utxo_with_payload(1, 16), bad])
+            .expect_err("low-order key must be rejected");
+        assert!(
+            matches!(err, ClientError::InvalidDecryptItem { index: 1 }),
+            "case {case}: expected InvalidDecryptItem {{ index: 1 }}, got {err}"
+        );
+        assert_eq!(err.to_string(), "InvalidDecryptItem(1)");
+    }
+
+    let mut bad_tag = utxo_with_payload(1, 16);
+    bad_tag.ephemeral_viewing_public_key[0] = 2;
+    assert!(matches!(
+        keys.decrypt(&[bad_tag]).expect_err("bad key tag"),
+        ClientError::InvalidDecryptItem { index: 0 }
+    ));
+
+    let mut bad_salt = utxo_with_payload(1, 16);
+    bad_salt.salt = vec![3u8; 15];
+    assert!(matches!(
+        keys.decrypt(&[utxo_with_payload(1, 16), bad_salt])
+            .expect_err("bad salt length"),
+        ClientError::InvalidDecryptItem { index: 1 }
+    ));
+
+    let mut bad_transfer_slot = utxo_with_payload(1, 16);
+    bad_transfer_slot.slot_index = u64::from(u32::MAX) + 1;
+    assert!(matches!(
+        keys.decrypt(&[bad_transfer_slot])
+            .expect_err("transfer slot overflow"),
+        ClientError::InvalidDecryptItem { index: 0 }
+    ));
+
+    let mut bad_deposit_slot = utxo_with_payload(1, 16);
+    bad_deposit_slot.label = DecryptLabel::RingDeposit;
+    bad_deposit_slot.slot_index = 1;
+    assert!(matches!(
+        keys.decrypt(&[utxo_with_payload(1, 16), bad_deposit_slot])
+            .expect_err("non-zero ring deposit slot"),
+        ClientError::InvalidDecryptItem { index: 1 }
+    ));
+
+    assert_eq!(signer.signs.get(), 0);
+    assert_eq!(server.posts(), posts_after_address);
 }

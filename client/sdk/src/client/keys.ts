@@ -9,7 +9,12 @@ import {
   type RequestContext,
   type ShieldedKeys,
 } from "@heliuslabs/spr";
-import type { Bytes31, X25519PublicKey } from "@heliuslabs/spr/keypair";
+import {
+  SALT_LENGTH,
+  X25519Keypair,
+  X25519PublicKey,
+  type Bytes31,
+} from "@heliuslabs/spr/keypair";
 import type { TransactionKeyRequest } from "@heliuslabs/spr/transaction";
 import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha2";
@@ -17,10 +22,47 @@ import { sha256 } from "@noble/hashes/sha2";
 import { awaitWithSignal } from "../connection/http.js";
 import { SHA256_LEN } from "../wire/constants.js";
 import { encodeLowerHex, requireHex } from "../wire/encoding.js";
-import { DecryptionServiceError } from "../wire/error.js";
+import { DecryptionServiceError, InvalidDecryptItemError } from "../wire/error.js";
 import type { DecryptItem } from "../wire/protocol.js";
 
 const TRANSACTION_KEY_LABEL = new TextEncoder().encode("TSPP/decryption-service/tx_key/v1");
+const SMALL_ORDER_PROBE = new Uint8Array(32).fill(1);
+const MAX_U32 = 0xffff_ffff;
+
+function validateDecryptRequest(request: DecryptRequest, index: number): void {
+  let key: X25519PublicKey;
+  try {
+    key = X25519PublicKey.fromBytes(request.txViewingPublicKey.toBytes());
+  } catch {
+    throw new InvalidDecryptItemError(index);
+  }
+  const probe = X25519Keypair.fromBytes(SMALL_ORDER_PROBE);
+  try {
+    probe.ecdh(key).fill(0);
+  } catch {
+    throw new InvalidDecryptItemError(index);
+  } finally {
+    probe.destroy();
+  }
+  if (!(request.salt instanceof Uint8Array) || request.salt.length !== SALT_LENGTH) {
+    throw new InvalidDecryptItemError(index);
+  }
+  if (request.label === "transfer") {
+    if (
+      !Number.isInteger(request.slotIndex) ||
+      request.slotIndex < 0 ||
+      request.slotIndex > MAX_U32
+    ) {
+      throw new InvalidDecryptItemError(index);
+    }
+  } else if (request.label === "ringDeposit") {
+    if (request.slotIndex !== 0) {
+      throw new InvalidDecryptItemError(index);
+    }
+  } else {
+    throw new InvalidDecryptItemError(index);
+  }
+}
 
 /** One SDK decrypt request on the wire's terms. */
 function decryptItem(request: DecryptRequest): DecryptItem {
@@ -120,6 +162,9 @@ export class ServiceKeys implements DecryptionServiceKeys {
   async decrypt(requests: readonly DecryptRequest[], context?: RequestContext): Promise<readonly Uint8Array[]> {
     this.#checkLive();
     if (requests.length === 0) return [];
+    for (let index = 0; index < requests.length; index++) {
+      validateDecryptRequest(requests[index]!, index);
+    }
     const job = this.#decrypt(requests.map(decryptItem), context);
     const ownsSecret = this.#local === undefined && this.#opening === undefined;
     if (ownsSecret) this.#claim(job);

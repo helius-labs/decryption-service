@@ -12,7 +12,8 @@ use spr_decryption_wire::protocol::{
     X25519_PUBLIC_KEY_LEN,
 };
 use spr_decryption_wire::trust::NetworkTrust;
-use spr_keypair::ShieldedAddress;
+use spr_keypair::viewing_key::Salt;
+use spr_keypair::{ShieldedAddress, ViewingKey, X25519Pubkey};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::exchange::{decrypt_items_with, ExchangeClient};
@@ -65,6 +66,9 @@ impl ServiceKeys<'_> {
     pub fn decrypt(&mut self, utxos: &[Utxo]) -> Result<Vec<Vec<u8>>, ClientError> {
         if utxos.is_empty() {
             return Ok(Vec::new());
+        }
+        for (index, utxo) in utxos.iter().enumerate() {
+            validate_utxo(index, utxo)?;
         }
         let items: Vec<DecryptItem> = utxos
             .iter()
@@ -131,6 +135,25 @@ impl ServiceKeys<'_> {
         }
         secret.zeroize();
     }
+}
+
+fn validate_utxo(index: usize, utxo: &Utxo) -> Result<(), ClientError> {
+    let invalid = || ClientError::InvalidDecryptItem { index };
+    let sender_key =
+        X25519Pubkey::from_bytes(utxo.ephemeral_viewing_public_key).map_err(|_| invalid())?;
+    // X25519 maps every low-order point to all-zero under any clamped scalar,
+    // so probing with a fixed scalar rejects the same keys the enclave's ECDH refuses.
+    let probe = ViewingKey::from_bytes(&[1u8; 32]);
+    probe.ecdh(&sender_key).map_err(|_| invalid())?;
+    let _salt: Salt = utxo.salt.as_slice().try_into().map_err(|_| invalid())?;
+    match utxo.label {
+        DecryptLabel::Transfer => {
+            u32::try_from(utxo.slot_index).map_err(|_| invalid())?;
+        }
+        DecryptLabel::RingDeposit if utxo.slot_index == 0 => {}
+        DecryptLabel::RingDeposit => return Err(invalid()),
+    }
+    Ok(())
 }
 
 /// The owner signs this for `grantee`. The window is at most 30 minutes.

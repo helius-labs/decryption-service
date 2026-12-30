@@ -29,6 +29,11 @@ pub enum ClientError {
     InvalidEnvelope,
     /// The HTTPS origin or API key cannot be used.
     InvalidServiceConfig,
+    /// One item in a decrypt batch cannot be opened by the service.
+    InvalidDecryptItem {
+        /// Zero-based index of the invalid item in the input batch.
+        index: usize,
+    },
 }
 
 impl Display for ClientError {
@@ -42,6 +47,7 @@ impl Display for ClientError {
             Self::ResponseTooLarge => f.write_str("ResponseTooLarge"),
             Self::InvalidEnvelope => f.write_str("InvalidEncryptedEnvelope"),
             Self::InvalidServiceConfig => f.write_str("InvalidServiceConfig"),
+            Self::InvalidDecryptItem { index } => write!(f, "InvalidDecryptItem({index})"),
         }
     }
 }
